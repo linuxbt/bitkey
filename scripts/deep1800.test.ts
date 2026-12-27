@@ -48,7 +48,7 @@ test('2 admin auto-promote only active users, audited', () => {
 test('3/11 backup DO heartbeat race + actor recheck', () => {
   const runner = read('src/durable/backup-transfer-runner.ts');
   assert.ok(runner.includes('touchInFlight'));
-  assert.ok(runner.includes('await this.touchInFlight.catch'));
+  assert.ok(runner.includes('await this.touchInFlight.promise.catch'));
   assert.equal(runner.split("actor.role !== 'admin' || actor.status !== 'active'").length - 1, 3);
 });
 
@@ -95,7 +95,7 @@ test('10 audit provider normalized; 23 banned-device audit action', () => {
 
 test('12/13 audit prune re-read; backup runtime future clamp', () => {
   assert.ok(read('src/services/audit-events.ts')
-    .includes('getConfigValue(AUDIT_LOG_SETTINGS_KEY) === serialized'));
+    .includes('const guard = { key: AUDIT_LOG_SETTINGS_KEY, value: current.raw };')); // prune batches guarded on re-read raw
   assert.ok(read('src/services/backup-config.ts').includes('nowMs + 5 * 60 * 1000'));
 });
 
@@ -153,7 +153,7 @@ test('20 recovery code recorded only after saveUser', () => {
 });
 
 test('21 otpauth digits/period other than 6/30 refused at enrollment', () => {
-  const secret = 'JBSWY3DPEHPK3PXP'.repeat(2);
+  const secret = 'JBSWY3DPEHPK3PXPGEZDGNBVGY3TQOJQ'; // non-periodic (repeat is low-entropy now)
   assert.equal(isTotpSecretStrongEnough(secret), true);
   assert.equal(isTotpSecretStrongEnough(`otpauth://totp/x?secret=${secret}&digits=6&period=30`), true);
   assert.equal(isTotpSecretStrongEnough(`otpauth://totp/x?secret=${secret}&digits=8`), false);

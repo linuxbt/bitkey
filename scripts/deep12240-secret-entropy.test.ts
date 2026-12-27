@@ -16,7 +16,7 @@ const RSA2048_SPKI = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr8mE313D3ObmAj
 // short-pattern values, while random hex/base64 secrets and the
 // exact 8-distinct boundary pass.
 
-const wrappedKey = `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`;
+const wrappedKey = `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(80, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`; // canonical segments (deep43440)
 
 function register(env: Partial<Env>, adminSetupKey: string) {
   return handleRegister(new Request('https://vault.example.test/api/accounts/register', {
@@ -26,7 +26,7 @@ function register(env: Partial<Env>, adminSetupKey: string) {
       email: 'owner@example.test',
       masterPasswordHash: `${'A'.repeat(43)}=`,
       key: wrappedKey,
-      keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.AA==' },
+      keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` },
       adminSetupKey,
     }),
   }), { DB: {}, ACCOUNT_ENCRYPTION_KEY: randomBytes(32).toString('base64'), ...env } as unknown as Env);
@@ -65,7 +65,7 @@ test('first-admin setup refuses low-diversity ADMIN_SETUP_KEY and JWT_SECRET', a
   for (const [jwtSecret, key] of [
     [randomHex(), randomHex()],
     [randomBase64(), randomBase64()],
-    [randomHex(), 'abcdefgh'.repeat(4)],
+    [randomHex(), 'acegbdfhhfdgbecabehadgcffcgdaheb'], // exactly 8 distinct, non-periodic
   ]) {
     const response = await register(
       { JWT_SECRET: jwtSecret, ADMIN_SETUP_KEY: key }, key);

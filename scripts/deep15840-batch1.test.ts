@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -45,9 +45,9 @@ const OWNER = 'owner';
 const enc = (seed: number) =>
   `2.${Buffer.alloc(16, seed).toString('base64')}|${Buffer.alloc(32, seed).toString('base64')}|${Buffer.alloc(32, seed + 1).toString('base64')}`;
 const diverseKey = (step: number, offset: number) =>
-  Buffer.from(Array.from({ length: 32 }, (_, i) => (i * step + offset) % 256)).toString('base64');
+  createHash('sha256').update(`diverse-${step}-${offset}`).digest().toString('base64'); // arithmetic progression is low-entropy now
 const wrappedKey = (a: string, b: string, c: string) =>
-  `2.${a.repeat(22)}==|${b.repeat(107)}=|${c.repeat(43)}=`;
+  `2.${Buffer.alloc(16, a.charCodeAt(0)).toString('base64')}|${Buffer.alloc(80, b.charCodeAt(0)).toString('base64')}|${Buffer.alloc(32, c.charCodeAt(0)).toString('base64')}`; // canonical segments
 
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -119,7 +119,7 @@ const registerBody = (extra: Record<string, unknown> = {}) => ({
   email: 'new@example.test',
   masterPasswordHash: `${'A'.repeat(43)}=`,
   key: wrappedKey('A', 'B', 'C'),
-  keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.AA==' },
+  keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` },
   ...extra,
 });
 
@@ -218,7 +218,7 @@ test('deep15840 2: api-key view / keys no-op / no-factor disclose sampled, real 
   const f = await fixture(ctx);
   const user = {
     id: OWNER, email: 'owner@example.test', masterPasswordHash: 'hash',
-    key: wrappedKey('A', 'B', 'C'), privateKey: '7.AA==', publicKey: 'A'.repeat(392),
+    key: wrappedKey('A', 'B', 'C'), privateKey: `7.${Buffer.alloc(80, 4).toString('base64')}`, publicKey: RSA2048_SPKI,
     accountSignatures: null, apiKey: 'stored-hash',
     totpSecret: null, totpRecoveryCode: null,
     yubikeyKey1: null, yubikeyKey2: null, yubikeyKey3: null,
@@ -256,8 +256,8 @@ test('deep15840 2: api-key view / keys no-op / no-factor disclose sampled, real 
   const sameKeys = {
     masterPasswordHash: 'hash',
     key: wrappedKey('A', 'B', 'C'),
-    encryptedPrivateKey: '7.AA==',
-    publicKey: 'A'.repeat(392),
+    encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}`,
+    publicKey: RSA2048_SPKI,
   };
   for (let i = 0; i < 2; i += 1) {
     assert.equal((await handleSetKeys(

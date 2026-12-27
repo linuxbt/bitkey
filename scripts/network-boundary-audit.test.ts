@@ -7,6 +7,12 @@ import { handleBootstrapTwoFactorYubiKeyConfig, handlePutTwoFactorYubiKey } from
 import { AuthService } from '../src/services/auth';
 import { StorageService } from '../src/services/storage';
 import { handlePublicRoute } from '../src/router-public';
+import {
+  createAttachmentUploadToken,
+  createFileDownloadToken,
+  createSendFileDownloadToken,
+  createSendFileUploadToken,
+} from '../src/utils/jwt';
 import type { Env, User } from '../src/types';
 
 const allowedHosts = 'backup.example.test, S3.EXAMPLE.TEST';
@@ -212,30 +218,35 @@ test('YubiKey setup requires possession of a new key while allowing existing pub
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) } } as unknown as Env;
-  const submit = (key1: string, recoveryCode = 'recovery') => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
-    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1, recoveryCode }),
+  const submit = (key1: string, recoveryCode = 'recovery', extra: Record<string, unknown> = {}) => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
+    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1, recoveryCode, ...extra }),
   }), env, user.id);
-  // A new public ID without a full OTP is rejected and not enrolled. The
-  // single save is the one-time recovery-code rotation from step-up, and
-  // the replacement must be surfaced on the failure response.
+  // A new public ID without a full OTP is rejected before step-up, so
+  // the one-time recovery code is not burned and nothing is enrolled.
   const rejected = await submit('dddddddddddd');
   assert.equal(rejected.status, 400);
-  assert.equal(save.mock.callCount(), 1);
+  assert.equal(save.mock.callCount(), 0);
   assert.equal(user.yubikeyKey1, 'cccccccccccc');
-  const rotated = rejected.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.equal(rejected.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+  assert.equal(user.totpRecoveryCode, 'recovery');
+  // Resubmitting the identical key slots + NFC flag is a no-op: no
+  // step-up, no save, no rotation.
+  const noop = await submit(user.yubikeyKey1!);
+  assert.equal(noop.status, 200);
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal(user.totpRecoveryCode, 'recovery');
+  // A real change (NFC on) with the still-valid code takes step-up:
+  // rotation save + enrollment save, replacement surfaced.
+  const accepted = await submit(user.yubikeyKey1!, 'recovery', { nfc: true });
+  assert.equal(accepted.status, 200);
+  assert.equal(save.mock.callCount(), 2);
+  const rotated = accepted.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated && rotated !== 'recovery');
   assert.equal(user.totpRecoveryCode, rotated);
-  // The consumed code cannot be replayed for the retry.
-  assert.equal((await submit(user.yubikeyKey1!)).status, 400);
-  assert.equal(save.mock.callCount(), 1);
-  // An existing public ID may be resubmitted with the rotated code; that
-  // step-up rotates again (save 2) before the enrollment save (save 3).
-  const accepted = await submit(user.yubikeyKey1!, rotated);
-  assert.equal(accepted.status, 200);
-  assert.equal(save.mock.callCount(), 3);
-  const rotatedAgain = accepted.headers.get('X-NodeWarden-New-Recovery-Code');
-  assert.ok(rotatedAgain && rotatedAgain !== rotated);
-  assert.equal(user.totpRecoveryCode, rotatedAgain);
+  assert.equal(user.yubikeyNfc, true);
+  // The consumed code cannot be replayed for the next change.
+  assert.equal((await submit(user.yubikeyKey1!, 'recovery', { nfc: false })).status, 400);
+  assert.equal(save.mock.callCount(), 2);
 });
 
 test('an administrator with fresh proof and OTP can configure global Yubico credentials', async ctx => {
@@ -250,25 +261,48 @@ test('an administrator with fresh proof and OTP can configure global Yubico cred
   const db = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }), batch: async (rows: unknown[]) => { writes += rows.length; } };
   const response = await handleBootstrapTwoFactorYubiKeyConfig(new Request('https://vault.test/api/two-factor/yubikey/bootstrap', {
     method: 'POST', body: JSON.stringify({ masterPasswordHash: 'proof', otp: 'c'.repeat(44) }),
-  }), { DB: db } as unknown as Env, 'admin');
+   }), {
+    DB: db,
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
+  } as unknown as Env, 'admin');
   assert.equal(response.status, 200);
   assert.equal(outbound.mock.callCount(), 1);
   assert.equal(writes, 2);
 });
 
 test('token and signed upload/download routes enforce public budgets before handlers', async () => {
+  // Signed routes precheck the token signature before deducting the
+  // public bucket (forged tokens must not burn it), so reaching the
+  // budget requires a genuinely signed token for the exact ids.
+  const secret = crypto.randomUUID() + crypto.randomUUID();
+  const env = { JWT_SECRET: secret } as Env;
   const paths = [
     ['POST', '/identity/connect/token'],
-    ['GET', '/api/attachments/a/b'],
-    ['PUT', '/api/ciphers/a/attachment/b?token=token'],
-    ['POST', '/api/sends/a/file/b?token=token'],
-    ['GET', '/api/sends/a/b'],
+    ['GET', `/api/attachments/a/b?token=${await createFileDownloadToken('a', 'b', secret, 'stamp')}`],
+    ['PUT', `/api/ciphers/a/attachment/b?token=${await createAttachmentUploadToken('u', 'a', 'b', secret, 'stamp')}`],
+    ['POST', `/api/sends/a/file/b?token=${await createSendFileUploadToken('u', 'a', 'b', secret, 'stamp')}`],
+    ['GET', `/api/sends/a/b?token=${await createSendFileDownloadToken('a', 'b', secret)}`],
   ];
   for (const [method, path] of paths) {
     const request = new Request('https://vault.test' + path, { method });
     let calls = 0;
-    const response = await handlePublicRoute(request, {} as Env, new URL(request.url).pathname, method, async () => { calls++; return new Response(null, { status: 429 }); });
+    const response = await handlePublicRoute(request, env, new URL(request.url).pathname, method, async () => { calls++; return new Response(null, { status: 429 }); });
     assert.equal(response?.status, 429, path);
     assert.equal(calls, 1, path);
+  }
+  // Forged/missing tokens are refused before any budget deduction.
+  for (const [method, path] of [
+    ['GET', '/api/attachments/a/b'],
+    ['GET', '/api/attachments/a/b?token=forged'],
+    ['PUT', '/api/ciphers/a/attachment/b?token=forged'],
+    ['POST', '/api/sends/a/file/b?token=forged'],
+    ['GET', '/api/sends/a/b?token=forged'],
+  ]) {
+    const request = new Request('https://vault.test' + path, { method });
+    let calls = 0;
+    const response = await handlePublicRoute(request, env, new URL(request.url).pathname, method, async () => { calls++; return new Response(null, { status: 429 }); });
+    assert.equal(response?.status, 401, path);
+    assert.equal(calls, 0, path);
   }
 });

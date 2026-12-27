@@ -387,12 +387,15 @@ test('webauthn challenges: concurrent issuance cannot overshoot the cap', async 
   const before = (sqlite.prepare('SELECT COUNT(*) AS c FROM webauthn_challenges').get() as any).c;
   assert.equal(before, MAX_LIVE_PASSKEY_CHALLENGES - 1);
 
-  // deep1320: the unauthenticated sub-cap (256) is already exceeded
-  // by the prefill, so no burst issuance fits; the global cap holds.
+  // deep2400: a full scope evicts its oldest live challenges
+  // instead of refusing issuance (two IPs must not lock out Passkey
+  // login), so the burst succeeds by eviction — but neither the
+  // unauthenticated sub-cap (256) nor the global cap is overshot.
   const results = await Promise.all(
     Array.from({ length: 10 }, (_, i) => saveAccountPasskeyChallenge(db, challenge(`burst-${i}`)))
   );
-  assert.equal(results.filter(Boolean).length, 0, 'unauthenticated sub-cap blocks the burst');
+  assert.ok(results.filter(Boolean).length >= 1, 'eviction lets issuance proceed');
   const after = (sqlite.prepare('SELECT COUNT(*) AS c FROM webauthn_challenges').get() as any).c;
-  assert.equal(after, MAX_LIVE_PASSKEY_CHALLENGES - 1);
+  assert.ok(after <= 256, `unauthenticated sub-cap holds after burst (got ${after})`);
+  assert.ok(after <= MAX_LIVE_PASSKEY_CHALLENGES, 'global cap holds');
 });

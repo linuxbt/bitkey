@@ -14,7 +14,16 @@ const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 // are always canonical.
 function isCanonicalBase64(value: string): boolean {
   if (value.length % 4 !== 0) return false;
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
+  // Linear scan, not a grouped-repeat regex: that form overflowed
+  // the stack on multi-megabyte envelopes. Same acceptance:
+  // alphabet chars only, '=' padding (at most two) only at the end.
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  for (let i = 0; i < value.length - padding; i += 1) {
+    const code = value.charCodeAt(i);
+    const alphabet = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 43 || code === 47;
+    if (!alphabet) return false;
+  }
   if (value.endsWith('==')) {
     return BASE64_ALPHABET.indexOf(value[value.length - 3]) % 16 === 0;
   }

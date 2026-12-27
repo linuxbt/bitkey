@@ -37,7 +37,8 @@ test('COSE symmetric key serialization matches the established Bitwarden key enc
   const encoded = encodeXaesKey(enc, kid);
   // SDK fixed_xaes_key has encrypt/decrypt permissions. New keys can also wrap and unwrap.
   const sdkKey = base64ToBytes('pQEEAlAAAQIDBAUGBwgJCgsMDQ4PAzoAARF5BIIDBCBYIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fAQ==');
-  assert.deepEqual(parseXaesKey(sdkKey), { enc, kid });
+  // deep1440 strict shape: SDK ops [3,4] only is now rejected; new keys carry [3,4,5,6].
+  assert.throws(() => parseXaesKey(sdkKey), /Invalid COSE symmetric key/);
   assert.equal(bytesToBase64(encoded), 'pQEEAlAAAQIDBAUGBwgJCgsMDQ4PAzoAARF5BIQDBAUGIFggAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8B');
   assert.deepEqual(parseXaesKey(encoded), { enc, kid });
   assert.equal(parseXaesKey(createXaesKey().encoded).kid.length, 16);

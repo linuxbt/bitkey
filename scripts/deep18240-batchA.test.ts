@@ -60,7 +60,25 @@ function fixture(ctx: test.TestContext) {
     setUserKeyIdMode: 'ok',
   };
   const env = {
-    DB: {},
+    DB: {
+      // deep31440/117840: invite delete resolves via direct DB probe
+      // + legacy scan, not listInvites.
+      prepare: (sql: string) => ({
+        first: async () => sql.includes('EXISTS')
+          ? { present: state.invite ? 1 : 0 } : null,
+        bind: (...args: any[]) => ({
+          first: async () => {
+            if (!state.invite) return null;
+            if (sql.includes('WHERE code = ?')) {
+              return args[0] === state.invite.code ? { code: state.invite.code } : null;
+            }
+            return { code: state.invite.code };
+          },
+          all: async () => ({ success: true, results: state.invite ? [{ code: state.invite.code }] : [] }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
+        }),
+      }),
+    },
     ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
     NOTIFICATIONS_HUB: {
       idFromName: () => 'hub',

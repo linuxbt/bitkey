@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { handleGetTwoFactorYubiKey, handlePutTwoFactorYubiKey } from '../src/handlers/accounts';
@@ -113,7 +114,7 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   markAccountPasskeySchemaReady(db);
   sqlite.exec('PRAGMA foreign_keys = OFF');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = createHash('sha256').update('deep19440-account-key').digest().toString('base64'); // constant byte is low-entropy
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_recovery_code,yubikey_key1,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,256,4,'stamp','admin','active',?,'cccccccccccc','now','now')"
   ).run(OWNER, await sealAccountSecret(RECOVERY, accountKey, OWNER, 'totp_recovery_code'));
@@ -263,11 +264,11 @@ test('deep19440-3: pending TTL is 2h single-sourced; renew keeps the clock', asy
   const now = Date.now();
   f.seedAttachment('c1', 'a-old', 1, now - PENDING_ATTACHMENT_TTL_MS - 1000);
   f.seedAttachment('c1', 'a-young', 1, now - PENDING_ATTACHMENT_TTL_MS + 60000);
-  f.seedAttachment('c1', 'a-done', 0, null);
+  f.seedAttachment('c1', '11111111-1111-4111-8111-111111111111', 0, null);
   assert.equal(await cleanupExpiredPendingAttachments(f.env.DB, now), 1);
   assert.equal(f.one("SELECT COUNT(*) AS n FROM attachments WHERE id='a-old'").n, 0);
   assert.equal(f.one("SELECT COUNT(*) AS n FROM attachments WHERE id='a-young'").n, 1);
-  assert.equal(f.one("SELECT COUNT(*) AS n FROM attachments WHERE id='a-done'").n, 1);
+  assert.equal(f.one("SELECT COUNT(*) AS n FROM attachments WHERE id='11111111-1111-4111-8111-111111111111'").n, 1);
 
   // Renew reissues the token but never resets upload_pending_since,
   // so it cannot extend a pending row past the TTL.
@@ -392,23 +393,23 @@ test('deep19440-6: Send availability and increment agree on epoch/ISO/garbage', 
 test('deep19440-7: attachment create/delete responses hide pending/claimed', async (ctx) => {
   const f = await fixture(ctx);
   f.seedCipher('c1');
-  f.seedAttachment('c1', 'a-done', 0, null);
-  f.seedAttachment('c1', 'a-pending', 1, Date.now());
-  f.seedAttachment('c1', 'a-claimed', 2, Date.now());
+  f.seedAttachment('c1', '11111111-1111-4111-8111-111111111111', 0, null);
+  f.seedAttachment('c1', '22222222-2222-4222-8222-222222222222', 1, Date.now());
+  f.seedAttachment('c1', '33333333-3333-4333-8333-333333333333', 2, Date.now());
 
   const created = await handleCreateAttachment(
     f.req({ fileName: enc(5), key: enc(6), fileSize: 3 }), f.env, OWNER, 'c1');
   assert.equal(created.status, 200, await created.clone().text());
   const createdBody: any = await created.json();
   const createdIds = new Set(createdBody.cipherResponse.attachments.map((a: any) => a.id));
-  assert.deepEqual(createdIds, new Set(['a-done', createdBody.attachmentId]));
+  assert.deepEqual(createdIds, new Set(['11111111-1111-4111-8111-111111111111', createdBody.attachmentId]));
 
   // Pending rollback delete: response shows completed only — the
   // claimed row and the just-created pending row stay hidden.
   const deleted = await handleDeleteAttachment(
-    f.req(undefined, 'DELETE'), f.env, OWNER, 'c1', 'a-pending');
+    f.req(undefined, 'DELETE'), f.env, OWNER, 'c1', '22222222-2222-4222-8222-222222222222');
   assert.equal(deleted.status, 200, await deleted.clone().text());
   const deletedBody: any = await deleted.json();
   assert.deepEqual(
-    deletedBody.cipher.attachments.map((a: any) => a.id), ['a-done']);
+    deletedBody.cipher.attachments.map((a: any) => a.id), ['11111111-1111-4111-8111-111111111111']);
 });

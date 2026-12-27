@@ -122,6 +122,8 @@ test('encrypted JSON imports do not retry with the old Bitkey salt or a trimmed 
   await assert.rejects(decryptPasswordProtectedExport(doc, password));
 });
 
+let fixtureDerived: Awaited<ReturnType<typeof deriveLoginHashLocally>> | undefined;
+
 async function fixture(ctx: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(async () => { await new Promise(resolve => setImmediate(resolve)); sqlite.close(); });
@@ -130,24 +132,51 @@ async function fixture(ctx: TestContext) {
       let values: any[] = [];
       const statement: any = {
         bind(...bound: any[]) { values = bound; return statement; },
-        async run() { const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+        // D1-faithful: run()/batch() surface RETURNING/SELECT rows and
+        // meta.changes counts trigger writes (total_changes delta).
+        async run() {
+          const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, meta: { changes: after - before }, results };
+          }
+          const result = sqlite.prepare(sql).run(...values);
+          const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          return { success: true, meta: { changes: after - before, last_row_id: Number(result.lastInsertRowid) }, results: [] };
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
-        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async first(column?: string) {
+          const row = sqlite.prepare(sql).get(...values) as any;
+          if (!row) return null;
+          return column ? row[column] ?? null : row;
+        },
       };
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
-      try { const results = []; for (const statement of statements) results.push(await statement.run()); sqlite.exec('COMMIT'); return results; }
-      catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
+      try { const results = []; for (const statement of statements) results.push(await statement.run()); if (!nested) sqlite.exec('COMMIT'); return results; }
+      catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
     },
+    withSession() { return db; },
   };
   await ensureStorageSchema(db);
+  // D1 does not carry the schema-ensure session's foreign_keys pragma
+  // into later requests; invite registration marks used_by before the
+  // user row exists by design.
+  sqlite.exec('PRAGMA foreign_keys = OFF');
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars', ADMIN_SETUP_KEY: 'kdf-test-setup-key-with-32-plus-chars', ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 7 + 1)).toString('base64') } as Env;
-  const storage = new StorageService(db);
+  const env = { DB: db, JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(), ADMIN_SETUP_KEY: crypto.randomUUID() + crypto.randomUUID(), ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64') } as Env;
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
-  const derived = await deriveLoginHashLocally(email, password, accountArgon);
+  // Fixture setup only: the derivation is deterministic for the fixed
+  // email/password/profile, so cache it across fixtures instead of
+  // re-running Argon2id 6/256/4 for every test's seed user. Every
+  // login/unlock path under test still derives for real.
+  fixtureDerived ??= await deriveLoginHashLocally(email, password, accountArgon);
+  const derived = { masterKey: fixtureDerived.masterKey.slice(), hash: fixtureDerived.hash };
   const sym = createXaesKey();
   const key = await encryptLegacyBw(sym.encoded, await hkdfExpand(derived.masterKey, 'enc', 32), await hkdfExpand(derived.masterKey, 'mac', 32));
   const user = { id: crypto.randomUUID(), email, name: 'KDF user', masterPasswordHash: await auth.hashPasswordServer(derived.hash),
@@ -405,7 +434,22 @@ test('a disconnected browser can unlock a synced entry without requesting new to
   const old = Object.getOwnPropertyDescriptor(navigator, 'onLine');
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
   ctx.after(() => { if (old) Object.defineProperty(navigator, 'onLine', old); else Reflect.deleteProperty(navigator, 'onLine'); });
-  const fetch = ctx.mock.method(globalThis, 'fetch', async () => { throw new Error('Offline'); });
+  // The offline decision now confirms with one reachability probe
+  // (deep55440 F5); it must not request tokens or profile data.
+  const fetched: string[] = [];
+  const fetch = ctx.mock.method(globalThis, 'fetch', async (input: any) => {
+    fetched.push(String(input?.url ?? input));
+    throw new Error('Offline');
+  });
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout },
+  });
+  ctx.after(() => {
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
   const session = { email, authMode: 'web-cookie' as const };
   const locked = await hydrateLockedSession(session);
   assert.equal(locked.kind, 'ready');
@@ -416,7 +460,8 @@ test('a disconnected browser can unlock a synced entry without requesting new to
   assert.deepEqual(unlocked.login.profile, profile);
   const keys = unlocked.login.session;
   assert.equal(await decryptStr(entry, base64ToBytes(keys.symEncKey!), base64ToBytes(keys.symMacKey!)), 'synced password');
-  assert.equal(fetch.mock.callCount(), 0);
+  assert.ok(fetched.length >= 1);
+  assert.ok(fetched.every((url) => url.includes('/api/web-bootstrap')), fetched.join(','));
 });
 
 test('account Argon2id matches the node:crypto vector for the fixed profile', async () => {

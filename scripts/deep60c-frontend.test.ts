@@ -189,8 +189,8 @@ test('401 forced logout clears confirm, disable-TOTP and caches via logoutNow', 
     'setDecryptedSends([]);',
     'setCachedVaultCore(null);',
     'queryClient.clear();',
-    'clearPasswordSecurityCache();',
-    'clearOfflineUnlockRecord();',
+    '() => clearPasswordSecurityCache(),',
+    '() => clearOfflineUnlockRecord(),',
     'bumpLockGeneration();',
   ]) {
     assert.ok(logoutBody.includes(needle), `logoutNow must contain ${needle}`);

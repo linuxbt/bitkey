@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../src/index';
 
-test('uncaught pre-router throw returns JSON reason, not Worker exception HTML', async () => {
+test('uncaught pre-router throw returns generic JSON error, not Worker exception HTML or the internal reason', async () => {
   const env: any = {
     ASSETS: { fetch: async () => { throw new Error('asset boom'); } },
     DB: {},
@@ -13,5 +13,6 @@ test('uncaught pre-router throw returns JSON reason, not Worker exception HTML',
   assert.equal(resp.status, 500);
   assert.match(resp.headers.get('content-type') || '', /application\/json/);
   const body: any = await resp.json();
-  assert.match(body.error_description, /asset boom/);
+  assert.equal(body.error_description, 'Internal server error');
+  assert.doesNotMatch(JSON.stringify(body), /asset boom/);
 });

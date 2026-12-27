@@ -5,7 +5,7 @@ import { handleNotificationsHub, handleNotificationsNegotiate } from '../src/han
 import type { Env } from '../src/types';
 import { createJWT } from '../src/utils/jwt';
 
-const secret = 'notification-security-test-secret-32-bytes';
+const secret = crypto.randomUUID() + crypto.randomUUID();
 const userId = 'd75020e1-2de4-46e8-b8f1-475d127b51f2';
 const securityStamp = 'security-stamp';
 
@@ -24,7 +24,7 @@ function createTestEnv() {
     public_key: null,
     kdf_type: 1,
     kdf_iterations: 6,
-    kdf_memory: 32,
+    kdf_memory: 256,
     kdf_parallelism: 4,
     security_stamp: securityStamp,
     role: 'user',
@@ -43,17 +43,34 @@ function createTestEnv() {
     updated_at: new Date().toISOString(),
   };
 
-  const db = {
-    prepare() {
+  // Auth verification reads user + device rows in one batch; the
+  // device query must return no rows (no device bound to the token).
+  const statement = (sql: string): any => ({
+    bind() { return statement(sql); },
+    async first(column?: string) {
+      const row = /FROM users\b/i.test(sql) ? userRow : null;
+      if (!row) return null;
+      return column ? (row as any)[column] ?? null : row;
+    },
+    async all() {
+      return { success: true, results: /FROM users\b/i.test(sql) ? [userRow] : [] };
+    },
+    async run() {
       return {
-        bind() {
-          return this;
-        },
-        async first() {
-          return userRow;
-        },
+        success: true,
+        meta: { changes: 0 },
+        results: /FROM users\b/i.test(sql) ? [userRow] : [],
       };
     },
+  });
+  const db = {
+    prepare: (sql: string) => statement(sql),
+    batch: async (statements: any[]) => {
+      const results = [];
+      for (const stmt of statements) results.push(await stmt.run());
+      return results;
+    },
+    withSession() { return db; },
   } as unknown as D1Database;
 
   const stub = {

@@ -32,8 +32,8 @@ function makeDb(ctx: test.TestContext) {
       const statement: any = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
-            return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values); return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
           }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
@@ -43,14 +43,14 @@ function makeDb(ctx: test.TestContext) {
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
       } catch (error) {
-        sqlite.exec('ROLLBACK');
+        if (!nestedTx) sqlite.exec('ROLLBACK');
         throw error;
       }
     },

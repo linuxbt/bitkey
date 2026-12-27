@@ -136,8 +136,8 @@ test('package.json version and bindings match the 2.2 deployment story', () => {
     assert.match(bindings[name].description, /Secret/, `${name} must recommend Secret storage`);
   }
   assert.match(bindings.ADMIN_SETUP_KEY.description, /first-administrator/);
-  assert.match(bindings.WEBAUTHN_ALLOWED_ORIGINS.description, /alternative to WEBAUTHN_RP_ID/);
-  assert.match(bindings.WEBAUTHN_RP_ID.description, /Alternative to WEBAUTHN_ALLOWED_ORIGINS/);
+  assert.match(bindings.WEBAUTHN_ALLOWED_ORIGINS.description, /set either this or WEBAUTHN_RP_ID/);
+  assert.match(bindings.WEBAUTHN_RP_ID.description, /set either this or WEBAUTHN_ALLOWED_ORIGINS/);
 });
 
 test('shipped wrangler configs bind KV by default and no R2 bucket', () => {

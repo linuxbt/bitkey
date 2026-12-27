@@ -72,13 +72,13 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'test-jwt-secret',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=',
   } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES ('admin','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`
+     VALUES ('admin','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(now, now);
   return { sqlite, env };
 }
@@ -123,10 +123,10 @@ test('2+3. panel gates registration on read-back and surfaces disabled schedules
   assert.doesNotMatch(panel, /recoveryFileJson: material\.recoveryFileJson/);
   assert.match(panel, /!readBackVerified \|\| !registerPassphrase\) return/);
   // A read-back file for a different key is rejected.
-  assert.match(panel, /verified\.keyId !== material\.keyId/);
+  assert.match(panel, /verified\.keyId !== materialKeyId/);
   // Retirement result is displayed with its disabled-schedule count.
   assert.match(panel, /disabledScheduleCount: response\.disabledScheduleCount/);
-  assert.match(panel, /remote backup schedule\(s\) were turned off/);
+  assert.match(panel, /txt_backup_recovery_key_retired_notice/);
 });
 
 test('3. retired key reactivates until superseded, then stays retired', async (ctx) => {
@@ -189,7 +189,7 @@ test('4. V4 archives are detected at inspect time and before step-up/quota', asy
   const restore = handler.slice(handler.indexOf('export async function handleRestoreAdminRemoteBackup'));
   const v4Check = restore.indexOf('isEncryptedV4BackupArchive(remoteFile.bytes)');
   const stepUp = restore.indexOf('requireStepUpProof(');
-  const quota = restore.indexOf("enforceInstanceDailyLimit(env.DB, 'restores')");
+  const quota = restore.indexOf("enforceInstanceDailyLimit(env.DB, 'restores'");
   assert.ok(v4Check >= 0 && stepUp > v4Check && quota > stepUp,
     'V4 check must run before step-up and quota');
   const api = readFileSync(new URL('../webapp/src/lib/api/backup.ts', import.meta.url), 'utf8');
@@ -275,6 +275,10 @@ test('6. prune batches with lease renewal and reports partial failures', async (
       const body = listings[pathname.replace(/\/$/, '') || '/'];
       if (body === undefined) return new Response(null, { status: 404 });
       return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${body}</multistatus>`, { status: 207 });
+    }
+    if (init.method === 'HEAD') {
+      // deep4320 stat recheck: deleted objects read as gone.
+      return new Response(null, { status: deleted.includes(pathname.slice(1)) ? 404 : 200 });
     }
     if (init.method === 'DELETE') {
       // One excess archive and one orphan blob refuse to delete.

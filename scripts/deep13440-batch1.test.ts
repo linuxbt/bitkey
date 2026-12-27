@@ -136,7 +136,7 @@ test('deep13440 A1: stored invite hash cannot redeem itself', async (ctx) => {
     email,
     masterPasswordHash: `${'A'.repeat(43)}=`,
     key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`,
-    keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.ZA==' },
+    keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` },
     inviteCode,
   }, '/api/accounts/register'), f.env);
   assert.equal((await register('hash@example.test', hash)).status, 403);

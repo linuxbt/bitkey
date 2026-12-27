@@ -33,7 +33,7 @@ const { loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot } = await impor
 const { getNotificationContextId, isOwnNotificationContext } = await import('../webapp/src/lib/notification-context');
 
 // deep480: snapshots are only persisted/trusted with key material.
-const SECRET = Buffer.alloc(32, 7).toString('base64');
+const SECRET = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 function snapshotOf(...cipherIds: string[]): any {
   return { ciphers: cipherIds.map((id) => ({ id })), folders: [], sends: [] };
@@ -59,7 +59,9 @@ function makeServer(revision: number, snapshot: any) {
       state.syncCalls += 1;
       state.syncStarted = true;
       if (state.syncGate) await state.syncGate;
-      return Response.json(state.snapshot);
+      // Current /api/sync carries the revision stamp it was read at;
+      // a cold load stamps the snapshot from it.
+      return Response.json({ ...state.snapshot, revisionStamp: state.revision });
     }
     throw new Error(`unexpected fetch ${input}`);
   };

@@ -9,7 +9,7 @@ const consent = 'bitkey.offline-unlock.enabled';
 const email = 'owner@example.test';
 const args = { email, profile: { id: 'owner-id', email, name: 'Owner Name', key: '2.wrapped', privateKey: '2.private',
   publicKey: 'public', masterPasswordHint: 'hint text', role: 'user' as const },
-  profileKey: '2.wrapped', kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 };
+  profileKey: '2.wrapped', kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 };
 
 async function fixture() {
   const masterKey = crypto.getRandomValues(new Uint8Array(32));

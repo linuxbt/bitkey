@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { unzipSync, zipSync } from 'fflate';
@@ -23,6 +23,14 @@ import { decryptBackup, exportPublicKey } from '../src/crypto/backup-v4/index.js
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import type { Env, User } from '../src/types';
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:device-trust:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update('batch4:device-trust:jwt').digest('hex');
+// Genuine RSA-2048 SPKI: registration probes the public key for real.
+const RSA2048_SPKI = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr8mE313D3ObmAjyJR1i3WIPTuDWc0Ue/RkK5Y54r/wRG+m8PCYq+bBurDUAL4vaPcOxSsAIwpK6jOXO8YQIuKYo8LEPSqsX8tUetC8RdQdQd/j2EIYHATCI3J3SN2UJp1kO7LnMiZlYVw2U6pP6xN56lTrTLYePhK1UDqdkwvsS0PVAidV6SXrHaIUKHjMP40CusTl7QeVgJemhuf5fu4JfWXtKZDE2jKxvHs3nt1JeV1z41I4XmE/rncTm7l7dCoVqLEwPZ7CQKfh0WbVo5P+BCzdd+/jeIkblm/DMMDvHyiaPvHOTfBECTQxquyRThJ2Bh/S18BmXHbxsi8QBUCQIDAQAB';
 const recoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 const totpSecret = 'JBSWY3DPEHPK3PXP';
 
@@ -60,6 +68,10 @@ function mockRateLimits(ctx: test.TestContext) {
   ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
   ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
   ctx.mock.method(RateLimitService.prototype, 'reserveAccountLoginAttempt', async () => ({ allowed: true, delayMs: 0 }));
+  ctx.mock.method(RateLimitService.prototype, 'reserveLoginBudgets', async () => ({
+    login: { allowed: true, remainingAttempts: 9, reservationKey: 'reservation' },
+    account: { allowed: true },
+  }));
   ctx.mock.method(RateLimitService.prototype, 'refundAccountLoginAttempt', async () => {});
   ctx.mock.method(RateLimitService.prototype, 'refundLoginReservation', async () => {});
 }
@@ -92,9 +104,23 @@ async function totpCode(secret: string): Promise<string> {
 
 test('remember tokens are bound to the security stamp at issuance', async (ctx) => {
   const user = baseUser();
-  const env = { DB: {} } as unknown as Env;
+  const fakeStatement = { bind: () => fakeStatement, run: async () => ({ success: true, meta: { changes: 1 } }) };
+  const env = { DB: { prepare: () => fakeStatement } } as unknown as Env;
   mockRateLimits(ctx);
+  // Login success rides one final batch (device upsert + budget
+  // clears + refresh insert + stamp guard); stub its builders and
+  // report the upsert landed and the guard deleted nothing.
+  ctx.mock.method(StorageService.prototype, 'deviceUpsertStatement', () => fakeStatement);
+  ctx.mock.method(RateLimitService.prototype, 'loginSuccessClearStatements', () => []);
+  ctx.mock.method(AuthService.prototype, 'prepareRefreshToken', async () => ({ token: 'refresh-token', statement: fakeStatement }));
+  ctx.mock.method(StorageService.prototype, 'batchStatements', async (statements: unknown[]) =>
+    statements.map((_, index) => ({ success: true, meta: { changes: index === statements.length - 1 ? 0 : 1 } })));
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
+    user, twoFactorCredentials: [],
+    device: { deviceIdentifier: 'device-a', sessionStamp: 'device-session' },
+    deviceCount: 1,
+  }));
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
   ctx.mock.method(StorageService.prototype, 'getDevice', async () => ({ deviceIdentifier: 'device-a', sessionStamp: 'device-session' }));
@@ -102,7 +128,8 @@ test('remember tokens are bound to the security stamp at issuance', async (ctx) 
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   const saved: string[] = [];
-  ctx.mock.method(StorageService.prototype, 'saveTrustedTwoFactorDeviceToken', async (token: string) => { saved.push(token); });
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'saveTrustedTwoFactorDeviceToken', async (token: string) => { saved.push(token); return true; });
   const lookup = ctx.mock.method(StorageService.prototype, 'getTrustedTwoFactorDeviceTokenUserId', async () => user.id);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(AuthService.prototype, 'upgradePasswordVerifier', async () => {});
@@ -150,6 +177,7 @@ test('permanent device trust requires master password plus step-up', async (ctx)
   const env = { DB: {} } as unknown as Env;
   mockRateLimits(ctx);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'hasExtendableTrustedTwoFactorTokenByDevice', async () => true);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   // Recovery-code step-up is one-time: the presented code is rotated and
   // persisted before the protected operation runs.
@@ -257,8 +285,10 @@ test('disabling the WebAuthn provider saves the rotated stamp before deleting cr
   assert.equal(response.status, 200);
   // First save persists the one-time recovery-code rotation from step-up;
   // second save rotates the security stamp. Both precede credential
-  // deletion, so a conflict at either leaves the factor intact.
-  assert.deepEqual(order, ['saveUser', 'saveUser', 'deleteCredential', 'deleteCredential']);
+  // deletion, so a conflict at either leaves the factor intact. The
+  // final save clears the recovery code only after every deletion
+  // succeeded, so a failed delete keeps the retry path.
+  assert.deepEqual(order, ['saveUser', 'saveUser', 'deleteCredential', 'deleteCredential', 'saveUser']);
   assert.notEqual(user.securityStamp, 'stamp-before');
   // WebAuthn was the last factor, so the recovery code dies with it and
   // no rotated replacement is surfaced.
@@ -296,17 +326,17 @@ test('initial registration enforces setup-key length and distinct server secrets
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => 'server-verifier');
 
-  const wrappedKey = `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`;
+  const wrappedKey = `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(80, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`;
   const register = (env: Env, adminSetupKey: string) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      email: 'owner@example.test', masterPasswordHash: 'test-verifier', key: wrappedKey,
-      keys: { publicKey: 'public', encryptedPrivateKey: '7.AA==' },
+      email: 'owner@example.test', masterPasswordHash: `${'A'.repeat(43)}=`, key: wrappedKey,
+      keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` },
       adminSetupKey,
     }),
   }), env);
-  const jwt = 'jwt-secret-with-more-than-32-characters';
-  const setup = 'setup-key-with-more-than-32-characters';
+  const jwt = fixtureJwt();
+  const setup = createHash('sha256').update('batch4:device-trust:setup').digest('hex');
 
   const short = await register({ DB: {}, JWT_SECRET: jwt, ADMIN_SETUP_KEY: 'too-short' } as unknown as Env, 'too-short');
   assert.equal(short.status, 403);
@@ -325,8 +355,8 @@ test('initial registration enforces setup-key length and distinct server secrets
 
   const distinct = await register({
     DB: {}, JWT_SECRET: jwt, ADMIN_SETUP_KEY: setup,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 7 + 1)).toString('base64'),
-    BACKUP_SETTINGS_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 11 + 3)).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: fixtureKey('account'),
+    BACKUP_SETTINGS_ENCRYPTION_KEY: fixtureKey('backup-settings'),
   } as unknown as Env, setup);
   assert.equal(distinct.status, 200);
 });
@@ -340,7 +370,13 @@ test('whole-instance restore clears live sends, send blobs and remembered-device
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+          // D1 run() returns rows for SELECT / RETURNING statements.
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, results, meta: { changes: after - before } };
+          }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
@@ -361,8 +397,8 @@ test('whole-instance restore clears live sends, send blobs and remembered-device
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'test-jwt-secret-with-more-than-32-chars',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: fixtureJwt(),
+    ACCOUNT_ENCRYPTION_KEY: fixtureKey('account'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   } as Env;
   const blobs = new Map<string, Uint8Array>();
@@ -379,7 +415,7 @@ test('whole-instance restore clears live sends, send blobs and remembered-device
 
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}')`);
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','${now}','${now}')`);
 
   const pair = await generateHybridKeyPair();
   await registerBackupPublicKey(

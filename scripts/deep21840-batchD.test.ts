@@ -24,7 +24,7 @@ test('M1: regression job runs --lockfile-registry before npm ci', () => {
 test('M1: CONTRIBUTING runs --lockfile-registry before npm ci in all three blocks', () => {
   const contributing = read('CONTRIBUTING.md');
   const lines = contributing.split('\n');
-  const gateLines = lines.filter((line) => line.includes('--lockfile-registry'));
+  const gateLines = lines.filter((line) => line.startsWith('node scripts/validate-supply-chain.mjs') && line.includes('--lockfile-registry')); // command lines, not prose
   assert.equal(gateLines.length, 3, gateLines.join('\n'));
   lines.forEach((line, index) => {
     if (!line.startsWith('npm ci --legacy-peer-deps')) return;
@@ -61,7 +61,8 @@ test('L3: i18n gate derives all key prefixes and checks duplicate keys', () => {
 test('L4: ToastHost keeps an empty live region mounted', () => {
   const toastHost = read('webapp/src/components/ToastHost.tsx');
   assert.doesNotMatch(toastHost, /return null/);
-  assert.match(toastHost, /<ul className="toast-stack" aria-live="polite">/);
+  assert.match(toastHost, /<ul className="toast-stack">/); // deep43440: item role=status/alert is the live region
+  assert.match(toastHost, /role=\{toast\.type === 'error' \? 'alert' : 'status'\}/);
 });
 
 test('L6: wrangler.deploy.toml is a MUST_IGNORE anchor and really ignored', () => {

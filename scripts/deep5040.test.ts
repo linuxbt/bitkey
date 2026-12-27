@@ -30,13 +30,13 @@ async function fixture(ctx: test.TestContext) {
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
@@ -131,7 +131,7 @@ test('deep5040: static wiring for the remaining fixes', () => {
   assert.ok(pub.includes('publicTokenPrecheck'));
   assert.ok(pub.includes('verifyWebSocketConnectionToken'));
   const sync = read('src/handlers/sync.ts');
-  assert.ok(sync.includes('profileCacheTag'));
+  assert.ok(sync.includes('profileMoved'));
   const sensitive = read('src/services/sensitive-operation.ts');
   assert.ok(sensitive.includes('freshActorAfterProof'));
   for (const file of ['src/handlers/backup.ts', 'src/handlers/domains.ts', 'src/handlers/accounts.ts']) {

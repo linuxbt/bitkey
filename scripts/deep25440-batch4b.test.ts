@@ -107,7 +107,7 @@ test('deep25440 E1: row over the single-row cap can rewrite non-growth via upser
 test('deep25440 E1: migration carries runtime vault triggers verbatim and schema version bumped', () => {
   const migration = read('migrations/0001_init.sql');
   for (const sql of VAULT_DATA_QUOTA_TRIGGERS) assert.ok(migration.includes(sql + ';'), sql.slice(0, 90));
-  assert.match(read('src/services/storage.ts'), /STORAGE_SCHEMA_VERSION = '2026-12-26-deep25440'/);
+  assert.match(read('src/services/storage.ts'), /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
 });
 
 // E2: revision bumps COALESCE a NULL strftime (garbage stored date).
@@ -187,7 +187,7 @@ test('deep25440 E3: reclaim illegal segment skips only the blob, row still recla
   ).run(old);
   const env = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),

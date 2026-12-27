@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -59,9 +60,9 @@ test('EncString segments are base64 charset, padding only at end, mod4 != 1', ()
 
 test('attachment size/sizeName recomputed from stored size', () => {
   const formatted = formatAttachments([
-    { id: 'a1', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: -5, sizeName: 'huge!!', key: null } as any,
-    { id: 'a2', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: 2048.5, sizeName: 'x', key: null } as any,
-    { id: 'a3', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: 2048, sizeName: 'x', key: null } as any,
+    { id: '11111111-1111-4111-8111-111111111111', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: -5, sizeName: 'huge!!', key: null } as any,
+    { id: '11111111-1111-4111-8111-111111111112', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: 2048.5, sizeName: 'x', key: null } as any,
+    { id: '11111111-1111-4111-8111-111111111113', cipherId: 'c1', fileName: '2.aaaa|bbbb|cccc', size: 2048, sizeName: 'x', key: null } as any,
   ]);
   assert.equal(formatted?.[0].size, '0');
   assert.equal(formatted?.[0].sizeName, '0 Bytes');
@@ -145,7 +146,7 @@ test('passkey cap is atomic in the insert', async (ctx) => {
 
 test('restore tombstones every trust anchor before row deletion', async (ctx) => {
   const { sqlite, db } = sqliteDb(ctx);
-  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: 'test-secret' } as unknown as Env;
+  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('deep2160-account').digest().toString('base64') } as unknown as Env;
   await tombstoneAllBackupTrustAnchors(env); // creates tables
   sqlite.prepare("INSERT INTO backup_signer_key(singleton,key_id,alg,public_key,private_key,created_at,mac,epoch) VALUES(1,'signer1','a','p','s','2026-01-01','m',3)").run();
   sqlite.prepare("INSERT INTO backup_trust_anchor_state(state_key,epoch,subject,mac) VALUES('signer',3,'signer1','x')").run();
@@ -186,7 +187,7 @@ test('retention copies, backup guards, and low fixes are wired', () => {
   assert.ok(read('src/services/storage-admin-repo.ts').includes('no silent 48-char truncation'));
   assert.ok(read('src/handlers/admin.ts').includes('limitRaw === null ? 500'));
   assert.ok(read('src/handlers/accounts.ts').includes('reserveStepUpProofBudget(env, user.id)'));
-  assert.ok(read('src/handlers/attachments.ts').includes('deletedPending > 0'));
+  assert.ok(read('src/handlers/attachments.ts').includes('pendingIds.size > 0'));
   const attachRepo = read('src/services/storage-attachment-repo.ts');
   assert.ok((attachRepo.match(/TRIM\((?:current_cipher\.|next_cipher\.)?deleted_at/g) || []).length >= 4); // deep4320 trim form
   assert.ok(read('webapp/src/components/vault/vault-page-helpers.tsx').includes("parsed.protocol !== 'http:'"));

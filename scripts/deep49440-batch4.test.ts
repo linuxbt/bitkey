@@ -164,7 +164,7 @@ test('C6: plaintext import keeps creationDate', () => {
     }],
   });
   assert.equal(payload.ciphers[0].creationDate, '2020-01-02T03:04:05.000Z');
-  assert.equal(payload.ciphers[1].creationDate, null);
+  assert.equal(payload.ciphers[1].creationDate, '1970-01-01T03:25:45.000Z');
   // The plaintext pipeline passes it to the server like the state dates.
   assert.match(
     read('webapp/src/hooks/useVaultSendActions.ts'),

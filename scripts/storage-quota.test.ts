@@ -34,13 +34,49 @@ test('blob writes enforce actual bytes against reservations for both R2 and KV',
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
+  // D1-faithful statement mock: run()/batch() surface RETURNING and
+  // SELECT rows; meta.changes counts trigger writes (total_changes).
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
-    first: async () => sqlite.prepare(sql).get(...values) ?? null,
-    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => {
+      const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      const info = sqlite.prepare(sql).run(...values);
+      const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      return {
+        success: true,
+        meta: { changes: after - before, last_row_id: Number(info.lastInsertRowid) },
+        results: [],
+      };
+    },
+    first: async (column?: string) => {
+      const row = sqlite.prepare(sql).get(...values) as any;
+      if (!row) return null;
+      return column ? row[column] ?? null : row;
+    },
+    all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
-  const db = { prepare } as unknown as D1Database;
+  const db: any = {
+    prepare,
+    async batch(statements: any[]) {
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        if (!nested) sqlite.exec('COMMIT');
+        return results;
+      } catch (error) {
+        if (!nested) sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    withSession() { return { prepare, batch: db.batch, getBookmark: () => null }; },
+  };
   await ensureStorageSchema(db);
   for (const owner of ['owner', 'other']) {
     sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES(?,?,'verifier','key',0,600000,'stamp','now','now')").run(owner, owner + '@example.test');

@@ -44,7 +44,7 @@ test('deep3600: attachment metadata snapshot, folder Name, import sealed, sync v
   assert.match(read('src/handlers/folders.ts'), /readFolderName/);
   assert.match(read('src/handlers/import.ts'), /looksLikeSealedCipherBlob/);
   assert.match(read('src/handlers/import.ts'), /Sealed cipher data is invalid/);
-  assert.match(read('src/handlers/sync.ts'), /APP_VERSION/);
+  assert.match(read('src/config-response.ts'), /version: LIMITS\.compatibility\.bitwardenServerVersion/);
   assert.match(read('webapp/src/lib/export-formats.ts'), /buildExportableCipherIndexById/);
 });
 
@@ -66,7 +66,7 @@ test('deep3600: backup bounded delete, CLI shape, pin audit, orphan collect, run
   assert.match(read('src/services/audit-events.ts'), /'pinFailed'/);
   assert.match(read('src/services/backup-import.ts'), /LEFT JOIN ciphers/);
   assert.match(read('src/services/backup-config.ts'), /pruneStaleBackupRuntimeStates/);
-  assert.match(read('src/handlers/backup.ts'), /currentSettings\.destinations\.map/);
+  assert.match(read('src/handlers/backup.ts'), /findBackupDestination\(currentSettings, destinationId\)/);
   assert.match(read('webapp/src/lib/i18n.ts'), /between 1 and 720/);
 });
 

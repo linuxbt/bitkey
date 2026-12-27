@@ -54,8 +54,8 @@ async function fixture(ctx: test.TestContext) {
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*SELECT\b/i.test(sql)) {
-            return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values); return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
           }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
@@ -65,20 +65,20 @@ async function fixture(ctx: test.TestContext) {
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'deep480-test-jwt-secret-0123456789abcdef',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 23).toString('base64'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
   } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
@@ -100,7 +100,7 @@ async function fixture(ctx: test.TestContext) {
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','u1',?,?)`
+     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(now, now);
   const pair = await generateHybridKeyPair();
   const publicKeyJson = (await exportPublicKey({

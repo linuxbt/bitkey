@@ -188,6 +188,8 @@ const RESET_TABLES = [
   'domain_settings', 'user_revisions', 'sends',
   'trusted_two_factor_device_tokens', 'auth_requests',
   'webauthn_challenges', 'devices', 'invites', 'users', 'config',
+  'used_refresh_tokens', 'refresh_tokens', 'totp_login_replays',
+  'used_user_verification_tokens',
 ];
 
 test('deep18240: restore swap clears backup_key_pop_challenges (table present)', async (ctx) => {

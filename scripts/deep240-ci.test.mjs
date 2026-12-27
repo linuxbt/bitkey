@@ -50,7 +50,7 @@ test('1: artifact is uploaded before any dependency code executes', () => {
   // Baseline captured before the sync overwrites the committed rules,
   // and the synced files validated against it before upload.
   const baselineAt = syncJob.indexOf('git show HEAD:src/static/global_domains.bitwarden.json');
-  const syncAt = syncJob.indexOf('npm run domains:sync');
+  const syncAt = syncJob.indexOf('node scripts/sync-global-domains.mjs'); // direct, no npm scripts pre-validation
   const validateAt = syncJob.indexOf('--domains --baseline');
   assert.ok(baselineAt !== -1 && baselineAt < syncAt, 'baseline captured before sync');
   assert.ok(validateAt > syncAt && validateAt < uploadAt, 'baseline validation before upload');
@@ -67,7 +67,7 @@ test('1: write job re-validates against its own HEAD baseline', () => {
 const baseRules = () =>
   Array.from({ length: 10 }, (_, t) => ({
     type: t,
-    domains: Array.from({ length: 20 }, (_, i) => `d${t}-${i}.example.com`),
+    domains: Array.from({ length: 20 }, (_, i) => `d${t}x${i}.com`), // registrable, not subdomains
     excluded: false,
   }));
 const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -91,13 +91,13 @@ const metaFor = (rules, extra = {}) => ({
 
 test('1: baseline validation accepts a small genuine sync', () => {
   const next = clone(baseRules());
-  next[0].domains.push('new1.example.com');
+  next[0].domains.push('new1.com');
   assert.deepEqual(validateDomainSync(next, metaFor(next), baseRules()), []);
 });
 
 test('1: baseline validation rejects same-count artifact tampering', () => {
   const next = clone(baseRules());
-  next[0].domains.splice(0, 4, 'evil1.example.com', 'evil2.example.com', 'evil3.example.com', 'evil4.example.com');
+  next[0].domains.splice(0, 4, 'evil1.com', 'evil2.com', 'evil3.com', 'evil4.com');
   const problems = validateDomainSync(next, metaFor(next), baseRules());
   assert.ok(problems.some((p) => p.includes('baseline')), problems.join('\n'));
   // Structurally the tampered file is perfectly sane — that was the hole.
@@ -124,7 +124,9 @@ test('1: baseline validation forces resolvedSha and SHA-pinned source URLs', () 
   assert.ok(
     validateDomainSync(rules, wrongFiles, baseRules()).some((p) => p.includes('sourceFiles'))
   );
-  // Without a baseline the committed pre-resolvedSha meta still passes.
+  // Without a baseline the committed pre-resolvedSha meta still
+  // passes, with sourceUrls at the recorded ref.
+  noSha.sourceUrls = noSha.sourceUrls.map((url) => url.replace(SHA, 'main'));
   assert.deepEqual(validateDomainSync(rules, noSha), []);
 });
 
@@ -304,18 +306,50 @@ test('11: committed lockfile passes graph binding', () => {
 
 /* ---------------- 14: ensure-kv R2-only + pin verification ---------------- */
 
+function makeFakeFs(getConfig, setConfig, persist = true) {
+  // ensure-kv is fd-based now (openSync/readSync/write via tmp fd +
+  // rename); model config + tmp contents in memory.
+  let tmpContent = '';
+  const fds = new Map();
+  let nextFd = 10;
+  const contentOf = (fd) => (fds.get(fd)?.isTmp ? tmpContent : getConfig());
+  return {
+    readFileSync: () => getConfig(),
+    writeFileSync: (target, value) => {
+      if (typeof target === 'number') {
+        if (persist) tmpContent = value;
+      } else if (persist) setConfig(value);
+    },
+    openSync: (file) => {
+      const fd = nextFd++;
+      fds.set(fd, { isTmp: String(file).includes('.tmp-') });
+      return fd;
+    },
+    closeSync: () => {},
+    fstatSync: (fd) => ({
+      size: Buffer.byteLength(contentOf(fd)), nlink: 1, mode: 0o100644,
+    }),
+    readSync: (fd, buffer, offset, length, position) => {
+      const bytes = Buffer.from(contentOf(fd));
+      const chunk = bytes.subarray(position, position + length);
+      chunk.copy(buffer, offset);
+      return chunk.length;
+    },
+    fchmodSync: () => {},
+    fsyncSync: () => {},
+    unlinkSync: () => { tmpContent = ''; },
+    renameSync: () => { if (persist) setConfig(tmpContent); },
+  };
+}
+
 function runEnsureKv(initialConfig, wranglerImpl) {
   const calls = [];
   let config = initialConfig;
   const logs = [];
   const modules = {
+    'node:buffer': { Buffer },
     'node:path': path,
-    'node:fs': {
-      readFileSync: () => config,
-      writeFileSync: (_file, value) => {
-        config = value;
-      },
-    },
+    'node:fs': makeFakeFs(() => config, (value) => { config = value; }),
     'node:child_process': {
       execFileSync(file, args, options) {
         calls.push({ file, args, options });
@@ -330,13 +364,25 @@ function runEnsureKv(initialConfig, wranglerImpl) {
         return modules[name];
       },
       __dirname: path.resolve('scripts'),
-      process: { execPath: process.execPath, argv: [], env: {} },
+      process: { execPath: process.execPath, argv: [], env: {}, pid: 1234 },
       console: { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) },
     });
   return { run, calls, logs, config: () => config };
 }
 const ID = 'a'.repeat(32);
-const listEmptyThenCreate = (args) => (args.at(-1) === 'list' ? '[]' : `id = "${ID}"`);
+// list (empty) -> create -> list again: create output is not
+// trusted, the titled namespace is re-resolved from a fresh list.
+const makeListEmptyThenCreate = () => {
+  let created = false;
+  return (args) => {
+    if (args.at(-1) === 'list') {
+      return created ? JSON.stringify([{ title: 'bitkey', id: ID }]) : '[]';
+    }
+    created = true;
+    return `id = "${ID}"`;
+  };
+};
+const listEmptyThenCreate = makeListEmptyThenCreate();
 
 test('14: R2-only config does not recreate a KV namespace', () => {
   const config = [
@@ -356,7 +402,7 @@ test('14: R2-only config does not recreate a KV namespace', () => {
 });
 
 test('14: config with neither KV nor R2 binding fails loudly', () => {
-  const harness = runEnsureKv('name = "bitkey"\n', listEmptyThenCreate);
+  const harness = runEnsureKv('name = "bitkey"\n', makeListEmptyThenCreate());
   assert.throws(() => harness.run(), /binds neither/);
   assert.equal(harness.calls.length, 0);
 });
@@ -373,32 +419,33 @@ test('14: KV config still provisions and pins (flexible block shape)', () => {
     'binding = "DB"',
     '',
   ].join('\n');
-  const harness = runEnsureKv(config, listEmptyThenCreate);
+  const harness = runEnsureKv(config, makeListEmptyThenCreate());
   harness.run();
-  assert.equal(harness.calls.length, 2);
+  assert.equal(harness.calls.length, 3); // list, create, re-list
   assert.match(harness.config(), new RegExp(`binding = 'ATTACHMENTS_KV'\\nid = "${ID}"`));
 });
 
 test('14: placeholder id and unpersisted pin throw instead of silent success', () => {
   const placeholder = runEnsureKv(
     'name = "bitkey"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\nid = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"\n',
-    listEmptyThenCreate
+    makeListEmptyThenCreate()
   );
-  assert.throws(() => placeholder.run(), /placeholder/);
+  assert.throws(() => placeholder.run(), /not a 32-hex KV namespace id/);
   assert.equal(placeholder.calls.length, 0);
 
   // Write that does not persist (read-back still shows no id).
   const calls = [];
+  const unpersistedWrangler = makeListEmptyThenCreate();
+  let unpersistedConfig = 'name = "bitkey"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\n';
   const modules = {
+    'node:buffer': { Buffer },
     'node:path': path,
-    'node:fs': {
-      readFileSync: () => 'name = "bitkey"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\n',
-      writeFileSync: () => {},
-    },
+    'node:fs': makeFakeFs(
+      () => unpersistedConfig, (value) => { unpersistedConfig = value; }, false),
     'node:child_process': {
       execFileSync(_file, args) {
         calls.push(args);
-        return listEmptyThenCreate(args);
+        return unpersistedWrangler(args);
       },
     },
   };
@@ -407,7 +454,7 @@ test('14: placeholder id and unpersisted pin throw instead of silent success', (
       vm.runInNewContext(read('scripts/ensure-kv.cjs'), {
         require: (name) => modules[name],
         __dirname: path.resolve('scripts'),
-        process: { execPath: process.execPath, argv: [], env: {} },
+        process: { execPath: process.execPath, argv: [], env: {}, pid: 1234 },
         console: { log() {}, warn() {} },
       }),
     /did not persist/
@@ -434,12 +481,14 @@ test('15: tracked templates do not drift from each other', () => {
 });
 
 test('15: identity differences pass, structural drift fails', () => {
-  const template = read('wrangler.kv.toml');
+  // Template [vars] ships empty (runtime vars are Secrets); add a
+  // synthetic var so key-drift has something to compare.
+  const template = read('wrangler.kv.toml').replace('[vars]', '[vars]\nEXAMPLE_FLAG = "1"');
   const local = template
     .replace('name = "bitkey"', 'name = "my-vault"')
     .replace('database_name = "bitkey-db"', 'database_name = "my-db"\ndatabase_id = "1234"')
     .replace('# id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"', `id = "${ID}"`)
-    .replace('DISABLE_ICON_DOWNLOAD = "1"', 'DISABLE_ICON_DOWNLOAD = "0"');
+    .replace('EXAMPLE_FLAG = "1"', 'EXAMPLE_FLAG = "0"');
   assert.deepEqual(compareWranglerConfigs(template, local), []);
 
   // Completing a KV->R2 switch only locally (template still KV) is
@@ -459,7 +508,7 @@ test('15: identity differences pass, structural drift fails', () => {
     ['migration dropped', local.replace(/\[\[migrations\]\]\ntag = "v2-backup-transfer-runner"\nnew_sqlite_classes = \[ "BackupTransferRunner" \]/, '')],
     ['DO binding dropped', local.replace(/\[\[durable_objects\.bindings\]\]\nname = "BACKUP_TRANSFER_RUNNER"\nclass_name = "BackupTransferRunner"/, '')],
     ['build command', local.replace('command = "npm run build"', 'command = "true"')],
-    ['new template var missing locally', local.replace(/DISABLE_ICON_DOWNLOAD = "0"\n/, '')],
+    ['new template var missing locally', local.replace(/EXAMPLE_FLAG = "0"\n/, '')],
     ['no storage bound', local.replace(/\[\[kv_namespaces\]\]\nbinding = "ATTACHMENTS_KV"\nid = "[^"]+"/, '')],
   ]) {
     const problems = compareWranglerConfigs(template, mutated);

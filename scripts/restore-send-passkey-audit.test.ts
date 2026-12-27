@@ -27,21 +27,27 @@ async function fixture(ctx: test.TestContext) {
       let values: any[] = [];
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
-        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async run() { if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async first(column?: string) {
+          const row = sqlite.prepare(sql).get(...values) as any;
+          if (!row) return null;
+          return column ? row[column] ?? null : row;
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nested) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
     },
+    withSession() { return db; },
   };
   await ensureStorageSchema(db);
   // Each fixture gets a fresh in-memory DB; clear static table-ready flags.
@@ -49,8 +55,8 @@ async function fixture(ctx: test.TestContext) {
   (RateLimitService as any).loginIpTableReady = false;
   const env = {
     DB: db,
-    JWT_SECRET: 'test-jwt-secret-at-least-32-characters-long',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
   } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
@@ -82,7 +88,7 @@ function insertUser(sqlite: DatabaseSync, id = 'u1') {
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES (?,?,'test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`
+     VALUES (?,?,'test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(id, `${id}@example.test`, now, now);
 }
 
@@ -134,7 +140,9 @@ test('restore stages attachment blobs, quiesces writes, and a pre-swap failure l
   await assert.rejects(importBackupArchiveBytes(archiveBytes, env, 'u1', true), /already in progress/);
 
   // Router write gate: mutating API requests get 503, reads and the
-  // restore endpoints themselves are exempt.
+  // restore endpoints themselves are exempt. The quiesce answer is
+  // cached per database for 1s, so let that cache expire first.
+  await new Promise((resolve) => setTimeout(resolve, 1150));
   const blocked = await handleRequest(
     new Request('https://vault.example.test/api/ciphers', { method: 'POST', body: '{}' }), env
   );
@@ -170,13 +178,14 @@ test('send password guesses share a cross-IP per-send hourly budget', async (ctx
   insertUser(sqlite);
   const now = new Date().toISOString();
   const deletion = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+  const enc = `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(32, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`;
   const correctHash = Buffer.alloc(32, 7).toString('base64');
   const wrongHash = Buffer.alloc(32, 9).toString('base64');
   const sendId = '123e4567-e89b-42d3-a456-426614174000';
   sqlite.prepare(
     `INSERT INTO sends (id,user_id,type,name,notes,data,key,password_hash,password_salt,password_iterations,auth_type,emails,max_access_count,access_count,disabled,hide_email,created_at,updated_at,expiration_date,deletion_date)
-     VALUES (?, 'u1', 0, 'send', NULL, '{"text":"x"}', '7.AA==', ?, NULL, NULL, 2, NULL, NULL, 0, 0, 1, ?, ?, NULL, ?)`
-  ).run(sendId, await protectSendPasswordHash(correctHash), now, now, deletion);
+     VALUES (?, 'u1', 0, ?, NULL, ?, ?, ?, NULL, NULL, 2, NULL, NULL, 0, 0, 1, ?, ?, NULL, ?)`
+  ).run(sendId, enc, JSON.stringify({ text: enc }), enc, await protectSendPasswordHash(correctHash), now, now, deletion);
   const accessId = Buffer.from(sendId.replace(/-/g, ''), 'hex').toString('base64url');
   const attempt = (ip: string, passwordHash: string) => handleAccessSend(
     new Request('https://vault.example.test/api/sends/access', {
@@ -188,11 +197,12 @@ test('send password guesses share a cross-IP per-send hourly budget', async (ctx
     accessId
   );
 
-  // Pre-seed 29 retained failures; the next wrong guess (fresh IP) is the
-  // 30th and still verified, the one after (another fresh IP) hits the
-  // cross-IP cap even though neither IP is anywhere near its own lockout.
+  // Pre-seed 4 retained failures; the next wrong guess (fresh IP) is the
+  // 5th and still verified, the one after (another fresh IP) hits the
+  // cross-IP cap (5/hour) even though neither IP is anywhere near its
+  // own lockout.
   const rateLimit = new RateLimitService(env.DB);
-  for (let i = 0; i < 29; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     assert.equal((await rateLimit.reserveAccountLoginAttempt(sendPasswordGlobalLimitKey(sendId))).allowed, true);
   }
   assert.equal((await attempt('203.0.113.1', wrongHash)).status, 400);
@@ -204,8 +214,8 @@ test('send password guesses share a cross-IP per-send hourly budget', async (ctx
   const send2Id = '123e4567-e89b-42d3-a456-426614174001';
   sqlite.prepare(
     `INSERT INTO sends (id,user_id,type,name,notes,data,key,password_hash,password_salt,password_iterations,auth_type,emails,max_access_count,access_count,disabled,hide_email,created_at,updated_at,expiration_date,deletion_date)
-     VALUES (?, 'u1', 0, 'send2', NULL, '{"text":"x"}', '7.AA==', ?, NULL, NULL, 2, NULL, NULL, 0, 0, 1, ?, ?, NULL, ?)`
-  ).run(send2Id, await protectSendPasswordHash(correctHash), now, now, deletion);
+     VALUES (?, 'u1', 0, ?, NULL, ?, ?, ?, NULL, NULL, 2, NULL, NULL, 0, 0, 1, ?, ?, NULL, ?)`
+  ).run(send2Id, enc, JSON.stringify({ text: enc }), enc, await protectSendPasswordHash(correctHash), now, now, deletion);
   const access2Id = Buffer.from(send2Id.replace(/-/g, ''), 'hex').toString('base64url');
   const attempt2 = (passwordHash: string) => handleAccessSend(
     new Request('https://vault.example.test/api/sends/access', {
@@ -228,7 +238,7 @@ test('passkey registration completion re-checks factor state bound at issuance',
   insertUser(sqlite);
   const baseUser = await storage.getUserById('u1');
   assert.ok(baseUser);
-  const noFactorState = await twoFactorStateFingerprint(storage, baseUser);
+  const noFactorState = await twoFactorStateFingerprint(storage, baseUser, env.JWT_SECRET);
 
   // Unchanged state: issuance proof stands, no body proof needed.
   assert.equal(
@@ -243,7 +253,7 @@ test('passkey registration completion re-checks factor state bound at issuance',
     totpSecret: 'JBSWY3DPEHPK3PXP',
     totpRecoveryCode: 'ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567',
   };
-  assert.notEqual(await twoFactorStateFingerprint(storage, enrolled), noFactorState);
+  assert.notEqual(await twoFactorStateFingerprint(storage, enrolled, env.JWT_SECRET), noFactorState);
   assert.equal(
     await verifyPasskeyRegistrationStepUpRecheck(env, storage, enrolled, {}, noFactorState),
     false

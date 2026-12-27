@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -54,12 +55,19 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      if (/RETURNING/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: results.length } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
   const db: any = {
     prepare,
+    withSession() { return db; },
     async batch(statements: any[]) {
       sqlite.exec('BEGIN');
       try {
@@ -72,9 +80,9 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = createHash('sha256').update('240auth-account-key').digest().toString('base64');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,yubikey_key1,yubikey_nfc,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'cccccccccccc',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,yubikey_key1,yubikey_nfc,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'cccccccccccc',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
   ).run(
     OWNER, 'owner@example.test',
     await sealAccountSecret('JBSWY3DPEHPK3PXP', accountKey, OWNER, 'totp_secret'),
@@ -149,7 +157,7 @@ test('19: DELETE yubikey disables only YubiKey; body type cannot redirect per-pr
   // Official-client shape: no type in the body.
   let res = await handleDisableTwoFactorProvider(
     f.req(proofWith(RECOVERY), 'DELETE'), f.env, OWNER, TWO_FACTOR_PROVIDER_YUBIKEY);
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 200, await res.clone().text());
   let row = f.one('SELECT totp_secret, yubikey_key1, yubikey_nfc FROM users WHERE id=?', OWNER);
   assert.equal(row.yubikey_key1, null, 'YubiKey disabled');
   assert.equal(row.yubikey_nfc, 0);
@@ -207,7 +215,7 @@ test('20: bulk soft-delete budget — 21 refused proof-less, one proof covers an
 
 test('20: bulk move/archive share the budget; no-ops are free', async (ctx) => {
   const f = await fixture(ctx);
-  f.seedFolder('folder-1');
+  f.seedFolder('11111111-1111-4111-8111-111111111111');
   const archiveIds = Array.from({ length: 15 }, (_, i) => `a${i}`);
   const moveIds = Array.from({ length: 6 }, (_, i) => `m${i}`);
   for (const id of [...archiveIds, ...moveIds]) f.seedCipher(id);
@@ -215,11 +223,11 @@ test('20: bulk move/archive share the budget; no-ops are free', async (ctx) => {
   let res = await handleBulkArchiveCiphers(f.req({ ids: archiveIds }, 'PUT'), f.env, OWNER);
   assert.equal(res.status, 200, '15 archived within allowance');
   // 15 + 6 crosses the shared 20 budget even though each op alone is small.
-  res = await handleBulkMoveCiphers(f.req({ ids: moveIds, folderId: 'folder-1' }), f.env, OWNER);
+  res = await handleBulkMoveCiphers(f.req({ ids: moveIds, folderId: '11111111-1111-4111-8111-111111111111' }), f.env, OWNER);
   assert.equal(res.status, 400);
   assert.match((await res.json() as any).message, /Bulk-moving vault items/);
-  assert.equal(f.count("SELECT COUNT(*) AS n FROM ciphers WHERE folder_id='folder-1'"), 0);
-  res = await handleBulkMoveCiphers(f.req({ ids: moveIds.slice(0, 5), folderId: 'folder-1' }), f.env, OWNER);
+  assert.equal(f.count("SELECT COUNT(*) AS n FROM ciphers WHERE folder_id='11111111-1111-4111-8111-111111111111'"), 0);
+  res = await handleBulkMoveCiphers(f.req({ ids: moveIds.slice(0, 5), folderId: '11111111-1111-4111-8111-111111111111' }), f.env, OWNER);
   assert.equal(res.status, 204, '15 + 5 = 20 exactly fits');
   // Budget exhausted: one more archive is refused, but re-archiving the
   // already-archived set and re-moving into the same folder are no-ops.
@@ -230,7 +238,7 @@ test('20: bulk move/archive share the budget; no-ops are free', async (ctx) => {
   res = await handleBulkArchiveCiphers(f.req({ ids: archiveIds }, 'PUT'), f.env, OWNER);
   assert.equal(res.status, 200, 'already-archived batch is a free no-op');
   res = await handleBulkMoveCiphers(
-    f.req({ ids: moveIds.slice(0, 5), folderId: 'folder-1' }), f.env, OWNER);
+    f.req({ ids: moveIds.slice(0, 5), folderId: '11111111-1111-4111-8111-111111111111' }), f.env, OWNER);
   assert.equal(res.status, 204, 'already-in-folder batch is a free no-op');
   // Proof covers the refused archive and rotates the recovery code.
   res = await handleBulkArchiveCiphers(
@@ -349,7 +357,7 @@ test('22: XAES round-trips across keys; cache key is a hash with TTL, never the 
 
 test('22: recovery decrypt returns intact keys; bundle and failure slices are zeroed', async () => {
   const pair = await generateHybridKeyPair();
-  const passphrase = 'Correct horse battery staple 1';
+  const passphrase = 'Correct horse battery staple 1!';
   const file = await encryptHybridPrivateKeyFile(
     {
       mlkemPrivateKey: pair.mlkemSecretKey,
@@ -361,7 +369,7 @@ test('22: recovery decrypt returns intact keys; bundle and failure slices are ze
   const keys = await decryptRecoveryPrivateKeys(file, passphrase);
   assert.deepEqual(keys.mlkemPrivateKey, pair.mlkemSecretKey, 'returned ML-KEM key intact');
   assert.deepEqual(keys.ecdhPrivateKey, pair.ecdhPrivateKey, 'returned P-384 key intact');
-  await assert.rejects(decryptRecoveryPrivateKeys(file, 'Wrong passphrase 123'), /authentication failed/);
+  await assert.rejects(decryptRecoveryPrivateKeys(file, 'Wrong passphrase 123!'), /authentication failed/);
 
   const source = readFileSync(new URL('../src/crypto/backup-v4/private-key-file.ts', import.meta.url), 'utf8');
   assert.match(source, /finally \{\s*plaintext\.fill\(0\);/, 'bundle zeroed on every path');

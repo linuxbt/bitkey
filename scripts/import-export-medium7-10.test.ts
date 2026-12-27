@@ -354,12 +354,26 @@ async function importFixture(ctx: TestContext) {
     CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   `);
   const db: any = {
-    batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),
+    batch: async (statements: { run(): Promise<unknown> }[]) => {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
     prepare(sql: string) {
       let values: any[] = [];
       const statement = {
         bind(...bound: any[]) { values = bound; return statement; },
-        async run() { const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+        async run() {
+          // D1 run() returns rows for SELECT / RETURNING statements.
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, results, meta: { changes: after - before } };
+          }
+          const result = sqlite.prepare(sql).run(...values);
+          return { success: true, meta: { changes: Number(result.changes) } };
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       };
@@ -460,12 +474,17 @@ test('10: client importCiphers surfaces server skip count and indexes for the su
   }, { returnCipherMap: true });
   assert.equal(result.skippedCount, 1);
   assert.deepEqual(result.skippedIndexes, [1]);
+  assert.deepEqual(result.skippedItems, [{ index: 1, reason: 'too big' }]);
   assert.equal(result.cipherMap?.length, 1);
 
-  // The import action adds the server count to the summary warning
-  // and excludes skipped items from the imported total.
+  // The import action excludes server-skipped items from the
+  // imported total and surfaces them (index + reason) in the
+  // summary alongside the client-side skip count.
   const hook = readFileSync(new URL('../webapp/src/hooks/useVaultSendActions.ts', import.meta.url), 'utf8');
-  assert.match(hook, /\(payload\.skippedCount \|\| 0\) \+ importResult\.skippedCount/);
+  assert.match(hook, /const serverSkipped = new Set\(importResult\.skippedIndexes\);/);
+  assert.match(hook, /payload\.ciphers\.filter\(\(_, index\) => !serverSkipped\.has\(index\)\)/);
+  assert.match(hook, /payload\.skippedCount \|\| 0/);
+  assert.match(hook, /importResult\.skippedItems/);
   assert.match(hook, /resolveImportAttachmentTarget\(attachment, cipherMap \|\| \[\]\)/);
   assert.match(hook, /consumeExistingAttachmentByContent/);
   assert.ok(!hook.includes('existingAttachmentNames'), 'name-only already-imported skip is gone');

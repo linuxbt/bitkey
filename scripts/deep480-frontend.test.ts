@@ -261,6 +261,11 @@ function makeSw(fetchImpl: (url: string) => Promise<Response>, precacheUrls: str
     },
     URL,
     Response,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    Headers,
+    Request,
     fetch: (input: any) => {
       const url = typeof input === 'string' ? new URL(input, 'https://vault.test').href : input.url;
       fetchCalls.push(url);
@@ -469,9 +474,9 @@ test('4: Settings sensitive prompt captures lock generation and re-checks after 
   assert.match(submit,
     /relaxSessionTimeoutAction'\) \{[\s\S]*?await props\.onVerifyMasterPassword\(props\.profile\.email, masterPassword\);\s*if \(!stillUnlocked\(\)\) return;\s*props\.onSessionTimeoutActionChange\('lock'\);/);
   // Secrets/dialogs are only landed after their guard.
-  assert.match(submit, /onGetRecoveryCode\(masterPassword, stepUpCode\);\s*if \(!stillUnlocked\(\)\) return;\s*setRecoveryCode\(code\);/);
-  assert.match(submit, /onGetApiKey\(masterPassword, stepUpCode\);\s*if \(!stillUnlocked\(\)\) return;/);
-  assert.match(submit, /onRotateApiKey\(masterPassword, stepUpCode\);\s*if \(!stillUnlocked\(\)\) return;/);
+  assert.match(submit, /onGetRecoveryCode\(masterPassword, snapshotStepUpCode\);\s*if \(!stillUnlocked\(\)\) return;\s*setRecoveryCode\(code\);/);
+  assert.match(submit, /onGetApiKey\(masterPassword, snapshotStepUpCode\);\s*if \(!stillUnlocked\(\)\) return;/);
+  assert.match(submit, /onRotateApiKey\(masterPassword, snapshotStepUpCode\);\s*if \(!stillUnlocked\(\)\) return;/);
   // Locking mid-flight clears the prompt and every parked secret.
   assert.match(submit, /finally \{[\s\S]*?if \(!stillUnlocked\(\)\) \{[\s\S]*?setPendingLockTimeout\(null\);[\s\S]*?setRecoveryCode\(''\);[\s\S]*?setApiKey\(''\);[\s\S]*?setTotpManagePassword\(''\);[\s\S]*?setCreatePasskeyMasterPassword\(''\);/);
   // Account-passkey refresh inside the prompt is generation-guarded too.

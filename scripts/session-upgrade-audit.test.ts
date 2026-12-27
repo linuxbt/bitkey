@@ -10,7 +10,7 @@ test('legacy refresh sessions cannot acquire a new security stamp or an unlimite
   let record = valid;
   ctx.mock.method(StorageService.prototype, 'getRefreshTokenRecord', async () => record);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'owner', status: 'active', securityStamp: 'current',
-    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 }) as User);
+    kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 }) as User);
   const remove = ctx.mock.method(StorageService.prototype, 'deleteRefreshToken', async () => {});
   const rotate = ctx.mock.method(StorageService.prototype, 'rotateRefreshToken', async () => true);
   const bind = ctx.mock.method(StorageService.prototype, 'bindRefreshTokenSecurityStamp', async () => {});

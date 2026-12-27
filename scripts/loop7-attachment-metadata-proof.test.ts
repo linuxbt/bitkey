@@ -32,26 +32,52 @@ const proofWith = (recoveryCode: string) => ({ masterPasswordHash: 'proof-hash',
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
+  // D1-faithful statement mock: batch()/run() surface RETURNING and
+  // SELECT rows in `results`, and meta.changes counts trigger writes
+  // too (total_changes delta), matching production D1.
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
-    first: async () => sqlite.prepare(sql).get(...values) ?? null,
+    run: async () => {
+      const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      const info = sqlite.prepare(sql).run(...values);
+      const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      return {
+        success: true,
+        meta: { changes: after - before, last_row_id: Number(info.lastInsertRowid) },
+        results: [],
+      };
+    },
+    first: async (column?: string) => {
+      const row = sqlite.prepare(sql).get(...values) as any;
+      if (!row) return null;
+      return column ? row[column] ?? null : row;
+    },
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nested) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) {
+        if (!nested) sqlite.exec('ROLLBACK');
+        throw error;
+      }
     },
+    withSession() { return { prepare, batch: db.batch, getBookmark: () => null }; },
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
@@ -68,7 +94,7 @@ async function fixture(ctx: test.TestContext) {
   ).run(ATTACHMENT_ID, CIPHER_ID, enc(2), 3, '3 Bytes', enc(3));
   const env = {
     DB: db,
-    JWT_SECRET: 'test-secret-test-secret-test-secret-0123456789',
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,

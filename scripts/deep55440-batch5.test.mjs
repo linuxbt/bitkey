@@ -167,13 +167,29 @@ function runEnsureKv({ argv, env = {}, config }) {
   const modules = {
     'node:buffer': { Buffer },
     'node:path': path,
-    'node:fs': {
-      readFileSync: () => config,
-      writeFileSync: () => {},
-      statSync: () => ({ mode: 0o600 }),
-      chmodSync: () => {},
-      renameSync: () => {},
-    },
+    'node:fs': (() => {
+      let tmpContent = '';
+      const contentOf = (fd) => (fd === 2 ? tmpContent : config);
+      return {
+        readFileSync: () => config,
+        writeFileSync: (fd, data) => { if (fd === 2) tmpContent = String(data); },
+        statSync: () => ({ mode: 0o600, size: Buffer.byteLength(config), nlink: 1 }),
+        chmodSync: () => {},
+        renameSync: () => {},
+        openSync: (_path, flags) => (String(flags).includes('w') ? 2 : 1),
+        closeSync: () => {},
+        fstatSync: (fd) => ({ mode: 0o600, size: Buffer.byteLength(contentOf(fd)), nlink: 1 }),
+        readSync: (fd, buffer, offset, length, position) => {
+          const bytes = Buffer.from(contentOf(fd));
+          const count = Math.max(0, Math.min(length, bytes.length - position));
+          bytes.copy(buffer, offset, position, position + count);
+          return count;
+        },
+        fchmodSync: () => {},
+        fsyncSync: () => {},
+        unlinkSync: () => {},
+      };
+    })(),
     'node:child_process': {
       execFileSync(file, args) {
         calls.push(args);
@@ -218,7 +234,7 @@ test('G4: ensure-kv refuses the tracked templates by basename', () => {
     path.join(ROOT, 'wrangler.toml'),
   ]) {
     const harness = runEnsureKv({ argv: [...CLI, arg], config: PINNED });
-    assert.throws(() => harness.run(), /tracked template/, arg);
+    assert.throws(() => harness.run(), /refusing to pin the KV id into/, arg);
     assert.equal(harness.calls.length, 0, arg);
   }
 });

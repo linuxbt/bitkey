@@ -7,6 +7,7 @@
 // conflict manufactured by an identical-content rewrite (repair /
 // key re-wrap / stale snapshot) after the editor opened.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
@@ -19,6 +20,12 @@ import { loadVaultCoreSyncSnapshot } from '../webapp/src/lib/api/vault-sync';
 import { draftFromCipher, createEmptyDraft } from '../webapp/src/components/vault/vault-page-helpers';
 import type { Env } from '../src/types';
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:editfix:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update(`batch4:editfix:jwt`).digest('hex');
 const OWNER = 'owner-1';
 const enc = new Uint8Array(32).fill(1);
 const mac = new Uint8Array(16).fill(2);
@@ -45,9 +52,18 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => /RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)/i.test(sql)
-      ? { success: true, meta: { changes: 1 }, results: sqlite.prepare(sql).all(...values) }
-      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } },
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -61,12 +77,12 @@ async function fixture(ctx: test.TestContext) {
     withSession: () => ({ prepare, batch: db.batch, getBookmark: () => null }),
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = fixtureKey('account');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,?,'key',1,6,32,4,'stamp-1','admin','active',NULL,NULL,'now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,?,'key',1,6,256,4,'stamp-1','admin','active',NULL,NULL,'now','now')"
   ).run(OWNER, 'owner@example.test', await createPasswordVerifier('proof-hash'));
   const env = {
-    DB: db, JWT_SECRET: 'x'.repeat(32), ACCOUNT_ENCRYPTION_KEY: accountKey,
+    DB: db, JWT_SECRET: fixtureJwt(), ACCOUNT_ENCRYPTION_KEY: accountKey,
     ATTACHMENTS: { get: async () => null, put: async () => {}, delete: async () => {} },
     ATTACHMENTS_KV: { get: async () => null, put: async () => {}, delete: async () => {} },
     NOTIFICATIONS_HUB: { idFromName: (n: string) => n, get: () => ({ fetch: async () => new Response(null, { status: 204 }) }) },

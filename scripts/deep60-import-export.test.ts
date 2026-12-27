@@ -146,7 +146,7 @@ test('import page warns about dropped attachments and reuses one idempotency key
   const page = readFileSync(new URL('../webapp/src/components/ImportPage.tsx', import.meta.url), 'utf8');
   assert.match(page, /txt_import_dropped_attachments_warning/);
   assert.match(page, /importAttemptRef/);
-  assert.match(page, /currentImportIdempotencyKey\(\)/);
+  assert.match(page, /currentImportIdempotencyKey\(options\)/);
   // Bundled ZIP/NodeWarden bytes offset the metadata count, but only
   // when they can mount (deep480: out-of-range cipherIndex bytes must
   // not cancel the dropped-attachment warning).
@@ -237,7 +237,7 @@ async function importFixture(ctx: TestContext) {
       let values: any[] = [];
       const statement = {
         bind(...bound: any[]) { values = bound; return statement; },
-        async run() { const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+        async run() { if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) { const results = sqlite.prepare(sql).all(...values); return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } }; } const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       };

@@ -38,9 +38,12 @@ test('export-key: legacy-key SDK item with outer fields exports via sealed fallb
 });
 
 test('export-key: truly damaged key without sealed blob still aborts loudly', async () => {
+  // Fields under an unknown key too: the user-key retry (for a stale
+  // item key beside user-key fields) cannot rescue this one either.
   const cipher: any = {
     id: 'bad-1', type: 1, key: '7.not-a-real-key', data: null,
-    name: await encryptStr('x', enc, mac), notes: null, folderId: null,
+    name: await encryptStr('x', new Uint8Array(32).fill(9), new Uint8Array(16).fill(9)),
+    notes: null, folderId: null,
     favorite: false, reprompt: 0, login: null, fields: [], passwordHistory: [],
   };
   await assert.rejects(

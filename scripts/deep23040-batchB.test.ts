@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { strToU8, unzipSync, zipSync } from 'fflate';
@@ -88,7 +89,7 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'deep23040-batchb-test-secret-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('23040b-account-key').digest().toString('base64'),
     ATTACHMENTS_KV: {
       get: async (key: string) => blobs.get(key) ?? null,
       getWithMetadata: async (key: string) => ({
@@ -348,29 +349,29 @@ test('deep23040 B6: non-plain-object cipher data is corrupt; favorite is strict'
   const f = await fixture(ctx);
   const storage = new StorageService(f.db, f.env.ACCOUNT_ENCRYPTION_KEY);
   for (const [id, data] of [
-    ['c-array', '[]'], ['c-string', '"x"'], ['c-number', '123'],
-    ['c-bool', 'true'], ['c-null', 'null'], ['c-corrupt', '{corrupt'],
+    ['22222222-2222-4222-8222-222222222222', '[]'], ['c-string', '"x"'], ['c-number', '123'],
+    ['c-bool', 'true'], ['33333333-3333-4333-8333-333333333333', 'null'], ['c-corrupt', '{corrupt'],
   ] as const) {
     f.seedCipher(id, { data });
     assert.equal(await storage.getCipherForUser(id, OWNER), null, id);
     const stub: any = await storage.getCipherForDelete(id, OWNER);
     assert.equal(stub.__corruptCipherData, true, `${id} reaches delete via stub`);
   }
-  f.seedCipher('c-good', { data: '{"login":null}' });
+  f.seedCipher('11111111-1111-4111-8111-111111111111', { data: '{"login":null}' });
   const all = await storage.getAllCiphers(OWNER);
-  assert.deepEqual(all.map((cipher) => cipher.id), ['c-good'],
+  assert.deepEqual(all.map((cipher) => cipher.id), ['11111111-1111-4111-8111-111111111111'],
     'list drops every non-plain-object row');
   const withCorrupt: any[] = await storage.getCiphersByIdsIncludingCorrupt(
-    ['c-array', 'c-null', 'c-good'], OWNER);
+    ['22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333', '11111111-1111-4111-8111-111111111111'], OWNER);
   assert.equal(withCorrupt.length, 3);
-  assert.equal(withCorrupt.find((cipher) => cipher.id === 'c-array').__corruptCipherData, true);
-  assert.equal(withCorrupt.find((cipher) => cipher.id === 'c-null').__corruptCipherData, true);
+  assert.equal(withCorrupt.find((cipher) => cipher.id === '22222222-2222-4222-8222-222222222222').__corruptCipherData, true);
+  assert.equal(withCorrupt.find((cipher) => cipher.id === '33333333-3333-4333-8333-333333333333').__corruptCipherData, true);
 
   // Sync must not regress: null/array rows stay out, good row rides.
   const syncRes = await handleSync(f.req(), f.env, OWNER);
   assert.equal(syncRes.status, 200);
   const sync: any = await syncRes.json();
-  assert.deepEqual(sync.ciphers.map((cipher: any) => cipher.id), ['c-good']);
+  assert.deepEqual(sync.ciphers.map((cipher: any) => cipher.id), ['11111111-1111-4111-8111-111111111111']);
 
   // favorite: only 1 / '1' / true count, in column or JSON fallback.
   const favCases: Array<[string, Record<string, unknown>, boolean]> = [

@@ -69,7 +69,7 @@ async function offlineFixture() {
   const input = {
     email,
     profile: { id: 'owner-id', email, name: 'Owner', key: profileKey, privateKey: null, role: 'user' as const },
-    profileKey, kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
+    profileKey, kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4,
   };
   return { masterKey, keys, input };
 }
@@ -213,7 +213,7 @@ test('22: relaxing auto-lock needs master-password proof; settings do not reset 
 
 test('A: schema version bumped and migration carries the vault-usage counter', () => {
   const storageTs = read('src/services/storage.ts');
-  assert.match(storageTs, /STORAGE_SCHEMA_VERSION = '2026-12-22-deep360-vault-usage-counter'/);
+  assert.match(storageTs, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
   const migration = read('migrations/0001_init.sql');
   for (const needle of [
     'CREATE TABLE IF NOT EXISTS user_vault_usage',
@@ -222,8 +222,8 @@ test('A: schema version bumped and migration carries the vault-usage counter', (
     'CREATE TRIGGER quota_vault_ciphers_insert',
     'CREATE TRIGGER quota_vault_usage_ciphers_insert',
     'CREATE TRIGGER quota_vault_usage_domain_settings_update',
-    'DELETE FROM user_vault_usage;',
-    'INSERT INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows)',
+    'DELETE FROM user_vault_usage WHERE user_id NOT IN',
+    'INSERT OR REPLACE INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows)',
   ]) {
     assert.ok(migration.includes(needle), `migration missing: ${needle}`);
   }
@@ -231,9 +231,9 @@ test('A: schema version bumped and migration carries the vault-usage counter', (
 
 test('B: authenticated proof attempts use the separated budget row', () => {
   assert.match(read('src/services/auth.ts'), /reserveAccountLoginAttempt\(budgetKey, \{ authenticated: true \}\)/);
-  assert.match(read('src/services/auth.ts'), /refundAccountLoginAttempt\(budgetKey, \{ authenticated: true \}\)/);
-  assert.match(read('src/services/two-factor-step-up.ts'), /reserveAccountLoginAttempt\(budgetKey, \{ authenticated: true \}\)/);
-  assert.match(read('src/services/two-factor-step-up.ts'), /refundAccountLoginAttempt\(budgetKey, \{ authenticated: true \}\)/);
+  assert.match(read('src/services/auth.ts'), /refundAccountLoginAttempt\(budgetKey, \{ authenticated: true, windowAnchor: budgetWindowAnchor \}\)/);
+  assert.match(read('src/services/two-factor-step-up.ts'), /reserveAccountLoginAttempt\(budgetKey, \{ authenticated: true, maxAttempts: LIMITS\.rateLimit\.totpMaxAttemptsPerHour \}\)/);
+  assert.match(read('src/services/two-factor-step-up.ts'), /refundAccountLoginAttempt\(budgetKey, \{ authenticated: true, windowAnchor: reservedWindowAnchor \}\)/);
   // Public recovery stays on the unauthenticated row.
   assert.match(read('src/handlers/accounts.ts'), /reserveAccountLoginAttempt\(accountBudgetKey\)/);
 });

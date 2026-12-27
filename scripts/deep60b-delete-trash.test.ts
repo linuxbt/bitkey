@@ -18,28 +18,32 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => /^\s*SELECT\b/i.test(sql)
-      ? { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }
-      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } },
+    run: async () => {
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
-  sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',0,600000,'stamp','now','now')").run();
+  sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',1,6,256,4,'stamp','now','now')").run();
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) => stmt.bind(...values.map((v) => v === undefined ? null : v));
-  const env = { DB: db, JWT_SECRET: 'x'.repeat(40), ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as unknown as Env;
+  const env = { DB: db, JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=', ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=' } as unknown as Env;
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
   return { sqlite, db, safeBind, env };
 }
@@ -51,7 +55,7 @@ const cipher = (over: Partial<Cipher> = {}): Cipher => ({
   login: { username: '2.AAAA|BBBB|CCCC' }, ...over,
 } as Cipher);
 
-const req = () => new Request('https://vault.example.test/api/ciphers/cipher-1', { method: 'DELETE' });
+const req = () => new Request('https://vault.example.test/api/ciphers/cipher-1', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'proof-hash' }) });
 
 test('DELETE retry never escalates soft delete to permanent delete', async (ctx) => {
   const f = await fixture(ctx);

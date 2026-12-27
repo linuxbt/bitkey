@@ -54,7 +54,7 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const env = { DB: db, JWT_SECRET: 'test-jwt-secret', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
+  const env = { DB: db, JWT_SECRET: 'test-jwt-secret', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
   env.ATTACHMENTS_KV = {
@@ -87,7 +87,7 @@ async function decryptDbJson(f: Awaited<ReturnType<typeof fixture>>, archiveByte
 function insertUserAndCipher(sqlite: DatabaseSync) {
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','${now}','${now}');
     INSERT INTO ciphers (id,user_id,type,name,notes,favorite,data,reprompt,key,created_at,updated_at)
     VALUES ('c1','u1',1,'login','',0,'{}',0,'7.AA==','${now}','${now}');`);
 }
@@ -257,6 +257,9 @@ test('an expired restore quiesce lease cannot be silently renewed', async ctx =>
   await renewRestoreQuiesce(f.env.DB, quiesce, true);
   const renewedExpiry = Number(readLease().split(':').pop());
   assert.ok(renewedExpiry > liveExpiry);
+  // isRestoreQuiesceActive caches per-db for 1s; the earlier false
+  // answer is still cached, so wait it out before re-reading.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(await isRestoreQuiesceActive(f.env.DB), true);
 });
 
@@ -341,8 +344,16 @@ test('retention pruning deletes only bitkey_backup_*.zip, never unrelated zips',
       return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${responses}</multistatus>`, { status: 207 });
     }
     if (init.method === 'DELETE') {
-      deleted.push(decodeURIComponent(new URL(url).pathname.slice(1)));
+      const name = decodeURIComponent(new URL(url).pathname.slice(1));
+      deleted.push(name);
+      const index = entries.findIndex(([entry]) => entry === name);
+      if (index >= 0) entries.splice(index, 1);
       return new Response(null, { status: 204 });
+    }
+    if (init.method === 'HEAD') {
+      // deep4320 stat recheck: a deleted archive must read as gone.
+      const name = decodeURIComponent(new URL(url).pathname.slice(1));
+      return new Response(null, { status: entries.some(([entry]) => entry === name) ? 200 : 404 });
     }
     return new Response(null, { status: 405 });
   });

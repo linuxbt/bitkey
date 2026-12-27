@@ -19,8 +19,8 @@ import { parseTotpInput } from '../src/utils/totp';
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 // Assembled at runtime so secret scanners do not flag fixtures.
-const fakeTotpSecret = ['JBSWY3DPEHPK3PXP', 'JBSWY3DPEHPK3PXP'].join('');
-const fakeJwtSecret = ['deep3840', 'test', 'secret'].join('-');
+const fakeTotpSecret = ['6F63ZF5LHD4NMXU5', 'T6UC2W2ED3B2AK7Y'].join('');
+const fakeJwtSecret = '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=';
 
 function mockAudit(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
@@ -132,7 +132,7 @@ function baseUser(overrides: Partial<User> = {}): User {
     accountSignatures: null,
     kdfType: 1,
     kdfIterations: 6,
-    kdfMemory: 32,
+    kdfMemory: 256,
     kdfParallelism: 4,
     totpSecret: null,
     totpRecoveryCode: null,
@@ -259,7 +259,7 @@ test('deep3840: stored otpauth URI secret discloses pure secret, UVT binds to it
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash: 'hash', currentTotpToken: code }),
   }), env, user.id);
-  assert.equal(issued.status, 200);
+  if (issued.status !== 200) assert.fail(await issued.text());
   const issuedBody = await issued.json() as Record<string, unknown>;
   assert.equal(issuedBody.Key, fakeTotpSecret, 'pure secret disclosed, not normalized URI');
   assert.ok(issuedBody.UserVerificationToken);

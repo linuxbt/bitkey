@@ -132,18 +132,18 @@ async function fixture(ctx: test.TestContext) {
 
 test('deep21840 M1: sentinel replaces verifier in owner response and sync', async (ctx) => {
   const f = await fixture(ctx);
-  f.seedSend('s-pw', {
+  f.seedSend('11111111-1111-4111-8111-111111111111', {
     authType: 1, passwordHash: 'stored-verifier-value',
     passwordSalt: 'c2FsdA', passwordIterations: 600000,
   });
-  f.seedSend('s-open', {});
+  f.seedSend('22222222-2222-4222-8222-222222222222', {});
 
-  const got: any = await (await handleGetSend(f.req(), f.env, OWNER, 's-pw')).json();
+  const got: any = await (await handleGetSend(f.req(), f.env, OWNER, '11111111-1111-4111-8111-111111111111')).json();
   assert.equal(got.password, SEND_PASSWORD_SET_SENTINEL);
   const list: any = await (await handleGetSends(f.req(), f.env, OWNER)).json();
   const byId = new Map(list.data.map((s: any) => [s.id, s.password]));
-  assert.equal(byId.get('s-pw'), SEND_PASSWORD_SET_SENTINEL);
-  assert.equal(byId.get('s-open'), null);
+  assert.equal(byId.get('11111111-1111-4111-8111-111111111111'), SEND_PASSWORD_SET_SENTINEL);
+  assert.equal(byId.get('22222222-2222-4222-8222-222222222222'), null);
   (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
   ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const syncRes = await handleSync(f.req(), f.env, OWNER);
@@ -152,8 +152,8 @@ test('deep21840 M1: sentinel replaces verifier in owner response and sync', asyn
   assert.ok(!syncText.includes('stored-verifier-value'), 'verifier never rides sync');
   const sync: any = JSON.parse(syncText);
   assert.equal(sync.sends.length, 2, JSON.stringify(sync.sends));
-  assert.equal(sync.sends.find((s: any) => s.id === 's-pw').password, SEND_PASSWORD_SET_SENTINEL);
-  assert.equal(sync.sends.find((s: any) => s.id === 's-open').password, null);
+  assert.equal(sync.sends.find((s: any) => s.id === '11111111-1111-4111-8111-111111111111').password, SEND_PASSWORD_SET_SENTINEL);
+  assert.equal(sync.sends.find((s: any) => s.id === '22222222-2222-4222-8222-222222222222').password, null);
 
   // Response-layer unit shape: empty/absent verifier stays null.
   const base = { id: 'x', type: 0, name: enc(1), key: enc(3), data: JSON.stringify({ text: enc(2) }) } as unknown as Send;
@@ -163,25 +163,25 @@ test('deep21840 M1: sentinel replaces verifier in owner response and sync', asyn
 
 test('deep21840 M1: echoed sentinel / Web null / stale verifier are unchanged', async (ctx) => {
   const f = await fixture(ctx);
-  f.seedSend('s-pw', {
+  f.seedSend('11111111-1111-4111-8111-111111111111', {
     authType: 1, passwordHash: 'stored-verifier-value',
     passwordSalt: 'c2FsdA', passwordIterations: 600000,
   });
   const stored = () => f.one(
-    'SELECT password_hash AS h, password_salt AS s, auth_type AS a, name FROM sends WHERE id=?', 's-pw');
+    'SELECT password_hash AS h, password_salt AS s, auth_type AS a, name FROM sends WHERE id=?', '11111111-1111-4111-8111-111111111111');
 
   // Official-client round-trip: echo the whole password field back
   // with an ordinary rename — session-only, password untouched.
   let res = await handleUpdateSend(f.req({
     name: enc(9), password: SEND_PASSWORD_SET_SENTINEL, authType: 1,
-  }), f.env, OWNER, 's-pw');
+  }), f.env, OWNER, '11111111-1111-4111-8111-111111111111');
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(stored().h, 'stored-verifier-value');
   assert.equal(stored().a, 1);
   assert.equal(stored().name, enc(9));
 
   // Web Vault payload: password null means unchanged.
-  res = await handleUpdateSend(f.req({ name: enc(10), password: null }), f.env, OWNER, 's-pw');
+  res = await handleUpdateSend(f.req({ name: enc(10), password: null }), f.env, OWNER, '11111111-1111-4111-8111-111111111111');
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(stored().h, 'stored-verifier-value');
 
@@ -189,23 +189,23 @@ test('deep21840 M1: echoed sentinel / Web null / stale verifier are unchanged', 
   // verifier itself: still unchanged, still session-only.
   res = await handleUpdateSend(f.req({
     name: enc(11), password: 'stored-verifier-value',
-  }), f.env, OWNER, 's-pw');
+  }), f.env, OWNER, '11111111-1111-4111-8111-111111111111');
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(stored().h, 'stored-verifier-value');
   assert.equal(stored().s, 'c2FsdA');
 
   // A real new password without proof is still refused.
-  res = await handleUpdateSend(f.req({ password: 'brand-new-password' }), f.env, OWNER, 's-pw');
+  res = await handleUpdateSend(f.req({ password: 'brand-new-password' }), f.env, OWNER, '11111111-1111-4111-8111-111111111111');
   assert.notEqual(res.status, 200);
   assert.equal(stored().h, 'stored-verifier-value');
 
   // Sentinel echoed onto an unprotected Send mints no password.
-  f.seedSend('s-open', {});
+  f.seedSend('22222222-2222-4222-8222-222222222222', {});
   res = await handleUpdateSend(f.req({
     name: enc(12), password: SEND_PASSWORD_SET_SENTINEL,
-  }), f.env, OWNER, 's-open');
+  }), f.env, OWNER, '22222222-2222-4222-8222-222222222222');
   assert.equal(res.status, 200, await res.clone().text());
-  const open = f.one('SELECT password_hash AS h, auth_type AS a FROM sends WHERE id=?', 's-open');
+  const open = f.one('SELECT password_hash AS h, auth_type AS a FROM sends WHERE id=?', '22222222-2222-4222-8222-222222222222');
   assert.equal(open.h, null);
   assert.equal(open.a, 2);
 

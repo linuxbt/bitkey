@@ -40,7 +40,7 @@ test('deep3240: cipher folder-move budget, type gating, empty attachment name', 
   assert.match(ciphers, /card: responseType === 3 \? normalizedCard : null/);
   assert.match(ciphers, /identity: responseType === 4 \? normalizedIdentity : null/);
   assert.match(ciphers, /sshKey: responseType === 5 \? normalizedSshKey : null/);
-  assert.match(ciphers, /Attachment fileName must not be empty/);
+  assert.match(ciphers, /Attachment fileName must be an encrypted string/);
   const imp = read('src/handlers/import.ts');
   assert.match(imp, /typeof importedType !== 'number'/);
   assert.match(imp, /Cipher reprompt must be the integer 0 or 1/);
@@ -68,7 +68,7 @@ test('deep3240: backup orphan/list/rebuild/retry/CLI guards', () => {
   const cli = read('scripts/bitkey-recovery.ts');
   assert.match(cli, /CLI_MAX_SIGNATURE_BYTES = 1024 \* 1024/);
   assert.ok(
-    cli.indexOf("writeAtomic('backup-public.json'") < cli.indexOf("writeAtomic('backup-private.bitkey'"),
+    cli.indexOf("writeTracked('backup-public.json'") < cli.indexOf("writeTracked('backup-private.bitkey'"),
     'private key written last');
   assert.match(cli, /fsyncSync/);
   const imp = read('src/services/backup-import.ts');

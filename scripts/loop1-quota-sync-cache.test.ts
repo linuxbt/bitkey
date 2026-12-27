@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { handleRequest } from '../src/router';
@@ -20,6 +21,12 @@ import type { Env } from '../src/types';
 //     edge cache), answers private/no-store, and the sync cache
 //     limits are gone from config.
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:loop1-quota-sync-cache:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update('batch4:loop1-quota-sync-cache:jwt').digest('hex');
 const OWNER = '00000000-0000-4000-8000-000000000001';
 const ENC = '2.aGVsbG8=|aGVsbG8=|aGVsbG8=';
 
@@ -30,30 +37,50 @@ async function fixture(ctx: test.TestContext) {
   sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER)');
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
+  // D1 batches are atomic without an explicit transaction, and the
+  // router consumes rate + daily budgets in parallel; serialize
+  // batches here so parallel BEGINs cannot collide.
+  let batchQueue: Promise<unknown> = Promise.resolve();
   const db: any = {
     prepare,
-    async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    batch(statements: any[]) {
+      const runBatch = async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) results.push(await statement.run());
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      };
+      const result = batchQueue.then(runBatch, runBatch);
+      batchQueue = result.then(() => {}, () => {});
+      return result;
     },
   };
   await ensureStorageSchema(db);
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp','now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp','now','now')"
   ).run(OWNER, 'owner@example.test');
   const env = {
     DB: db,
-    JWT_SECRET: 'loop1-test-secret-that-is-long-enough-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    JWT_SECRET: fixtureJwt(),
+    ACCOUNT_ENCRYPTION_KEY: fixtureKey('account'),
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
@@ -89,7 +116,11 @@ test('M1: over-cap folder name is rejected through the router, not stored', asyn
       'CF-Connecting-IP': '203.0.113.10', 'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ name: 'x'.repeat(LIMITS.storage.maxVaultRowBytes + 1) }),
+    // Over the folder-name cap but a canonical EncString, so the
+    // length cap (not the encrypted-string shape check) is what fires.
+    body: JSON.stringify({
+      name: `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(900, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`,
+    }),
   }), f.env);
   // The folder-name length cap fires before the quota trigger.
   assert.equal(response.status, 400);
@@ -161,7 +192,7 @@ function mockSyncStorage(ctx: test.TestContext, folderNameBytes: number) {
   const user = {
     id: OWNER, email: 'owner@example.test', name: null, masterPasswordHint: null,
     key: 'key', privateKey: null, securityStamp: 'stamp', role: 0, status: 'active',
-    createdAt: 'now', kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
+    createdAt: 'now', kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4,
     totpSecret: null, userKeyId: null,
   } as any;
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);

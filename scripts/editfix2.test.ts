@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,6 +21,12 @@ import type { Env } from '../src/types';
 // (updateCipherIfUnchanged) still prevents lost updates when a
 // write lands between read and write.
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:editfix2:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update(`batch4:editfix2:jwt`).digest('hex');
 const OWNER = 'owner';
 const enc = (seed: number) =>
   `2.${Buffer.alloc(16, seed).toString('base64')}|${Buffer.alloc(32, seed).toString('base64')}|${Buffer.alloc(32, seed + 1).toString('base64')}`;
@@ -52,9 +59,9 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = fixtureKey('account');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
     OWNER, 'owner@example.test',
     await sealAccountSecret('JBSWY3DPEHPK3PXP', accountKey, OWNER, 'totp_secret'),
@@ -62,7 +69,7 @@ async function fixture(ctx: test.TestContext) {
   );
   const env = {
     DB: db,
-    JWT_SECRET: 'test-jwt-secret',
+    JWT_SECRET: fixtureJwt(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     ATTACHMENTS: { get: async () => null, put: async () => {}, delete: async () => {} },
     NOTIFICATIONS_HUB: {

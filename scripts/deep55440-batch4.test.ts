@@ -90,7 +90,7 @@ test('F1: offline-unlock toggle reports the persisted state when storage is bloc
   assert.match(read('webapp/src/components/SettingsPage.tsx'),
     /setOfflineUnlock\(setOfflineUnlockEnabled\(props\.profile\.email, event\.currentTarget\.checked\)\)/);
   assert.match(read('webapp/src/App.tsx'),
-    /for \(const cleanup of \[\s*\(\) => setSession\(null\),[\s\S]{0,400}clearWebsiteIconCache\(\),\s*\]\) \{\s*try \{ cleanup\(\); \} catch/);
+    /for \(const cleanup of \[\s*\(\) => setSession\(null\),[\s\S]{0,500}clearWebsiteIconCache\(\),[\s\S]{0,200}\]\) \{\s*try \{ cleanup\(\); \} catch/);
 });
 
 test('J4: 429 Retry-After over 2s is surfaced without retrying; short waits floor the delay', async () => {

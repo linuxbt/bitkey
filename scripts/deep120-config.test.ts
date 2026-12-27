@@ -129,7 +129,7 @@ test('32: stale lock generation drops the copy before writing', async () => {
   // Send create/update and invite creation capture + pass the generation.
   const sendActions = read('webapp/src/hooks/useVaultSendActions.ts');
   assert.equal(sendActions.match(/copyTextToClipboard\(shareUrl, \{ notify: false, lockGeneration \}\)/g)?.length, 2);
-  assert.match(read('webapp/src/hooks/useAdminActions.ts'), /copyTextToClipboard\(invite\.inviteLink, \{[^}]*lockGeneration \}\)/);
+  assert.match(read('webapp/src/hooks/useAdminActions.ts'), /copyTextToClipboard\(invite\.inviteLink, \{[^}]*lockGeneration[^}]*\}\)/);
 });
 
 // --- (33) TOTP enrollment entropy floor ---

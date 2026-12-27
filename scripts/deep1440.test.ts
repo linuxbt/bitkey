@@ -103,7 +103,7 @@ test('deep1440 Send access fails closed', async () => {
     { password: 'x'.repeat(2000) }
   );
   assert.equal(overlong.ok, false);
-  if (!overlong.ok) assert.equal(overlong.reason, 'invalid_password');
+  if (!overlong.ok) assert.equal(overlong.reason, 'password_missing'); // deep31440: overlong refunds budget
 });
 
 test('deep1440 manifest duplicate keys and exportedAt cap', () => {

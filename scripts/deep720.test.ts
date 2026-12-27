@@ -325,9 +325,17 @@ test('30-31: cold validation covers rate-limit tables and webauthn columns', () 
     assert.ok(schema.includes(table), table);
   }
   const storage = read('src/services/storage.ts');
-  assert.ok(storage.includes('PRAGMA table_info(webauthn_credentials)'));
-  assert.ok(storage.includes('mlkem_encrypted_user_key'));
-  assert.ok(storage.includes('PRAGMA table_info(rate_limit_buckets)'));
+  // Cold validation probes every ALTER-bearing table in one batch
+  // (webauthn_credentials and rate_limit_buckets included via
+  // STORAGE_SCHEMA_ALTER_COLUMNS), and the passkey repo probes its
+  // own table/columns including the ML-KEM wrapped user key.
+  assert.ok(storage.includes('ALTER_PROBE_TABLES'));
+  assert.ok(storage.includes('PRAGMA table_info(${table})'));
+  assert.ok(storage.includes('webauthn_credentials'));
+  assert.ok(schema.includes('ALTER TABLE rate_limit_buckets ADD COLUMN version'));
+  const passkeyRepo = read('src/services/storage-account-passkey-repo.ts');
+  assert.ok(passkeyRepo.includes("tableColumns(db, 'webauthn_credentials')"));
+  assert.ok(passkeyRepo.includes('mlkem_encrypted_user_key'));
 });
 
 test('32: account-budget refund is bound to its reservation window', async (ctx) => {

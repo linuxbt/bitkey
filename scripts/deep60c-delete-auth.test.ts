@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { generateKeyPairSync } from 'node:crypto';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { StorageService } from '../src/services/storage';
 import { AuthService } from '../src/services/auth';
@@ -29,39 +30,43 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => /^\s*SELECT\b/i.test(sql)
-      ? { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }
-      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } },
+    run: async () => {
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
   } as unknown as Env;
   const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) =>
     stmt.bind(...values.map((v) => v === undefined ? null : v));
-  const clientHash = Buffer.alloc(32, 7).toString('base64');
+  const clientHash = 'rVYVKDjWi3RIGkqaz6e4EjTyP1W8GvHY4N8DzGf/1is=';
   const verifier = await new AuthService(env).hashPasswordServer(clientHash);
   const addUser = (id: string, role = 'user', status = 'active') => {
     sqlite.prepare(
-      "INSERT INTO users(id,email,master_password_hash,key,private_key,public_key,kdf_type,kdf_iterations,security_stamp,role,status,api_key,created_at,updated_at) " +
-      "VALUES(?,?,?,?,?,?,0,600000,?,?,?,?, '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+      "INSERT INTO users(id,email,master_password_hash,key,private_key,public_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,api_key,created_at,updated_at) " +
+      "VALUES(?,?,?,?,?,?,1,6,256,4,?,?,?,?, '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
     ).run(id, `${id}@example.test`, verifier, 'wrapped-key', '7.oldprivate', 'oldpublic',
       `stamp-${id}`, role, status, `api-${id}`);
   };
@@ -200,7 +205,7 @@ test('setKeys rejects half-rotation and revokes sessions on real rotation', asyn
   const post = (body: Record<string, unknown>) =>
     handleSetKeys(req({ masterPasswordHash: f.clientHash, ...body }, 'POST'), f.env, 'owner');
   const newPrivate = `7.${Buffer.alloc(80, 3).toString('base64')}`;
-  const newPublic = Buffer.alloc(120, 4).toString('base64');
+  const newPublic = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
 
   // Half-rotations are refused and change nothing.
   assert.equal((await post({ encryptedPrivateKey: newPrivate })).status, 400);

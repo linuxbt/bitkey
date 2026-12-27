@@ -66,7 +66,7 @@ test('VaultPage menus: Escape only handled by the open menu', () => {
   ] as const;
 
   for (const [open, ref, setOpen] of menus) {
-    const guarded = `if (event.key !== 'Escape' || !${open}) return;`;
+    const guarded = `if (event.key !== 'Escape' || event.isComposing || !${open}) return;`;
     const at = page.indexOf(guarded);
     assert.ok(at >= 0, `${open}: Escape handler checks open state first`);
     assert.equal(page.indexOf(guarded, at + 1), -1, `${open}: exactly one such handler`);

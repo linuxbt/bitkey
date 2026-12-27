@@ -38,9 +38,9 @@ async function fixture(ctx: TestContext) {
             swap = null;
             run();
           }
-          if (/^\s*(SELECT|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
             const results = sqlite.prepare(sql).all(...values);
-            return { success: true, results, meta: { changes: /^\s*(SELECT|PRAGMA)\b/i.test(sql) ? 0 : results.length } };
+            return { success: true, results, meta: { changes: /^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql) ? 0 : results.length } };
           }
           const result = sqlite.prepare(sql).run(...values);
           return { success: true, meta: { changes: Number(result.changes) } };
@@ -66,7 +66,7 @@ async function fixture(ctx: TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'deep3840-admin-test-secret-longer-than-32-chars',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: {
       idFromName: (id: string) => id,
       get: () => ({ fetch: async () => new Response(JSON.stringify({ deviceIdentifiers: [] })) }),
@@ -82,7 +82,7 @@ async function fixture(ctx: TestContext) {
     const user: User = {
       id: crypto.randomUUID(), email, name: email, masterPasswordHint: null,
       masterPasswordHash, key: '2.a|b|c', privateKey: null, publicKey: null,
-      kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
+      kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4,
       securityStamp: crypto.randomUUID(), role, status: 'active', verifyDevices: false,
       totpSecret: null, totpRecoveryCode: null,
       yubikeyKey1: null, yubikeyKey2: null, yubikeyKey3: null, yubikeyKey4: null, yubikeyKey5: null,
@@ -253,15 +253,15 @@ test('deep3840: invite creation sweeps only expired active, keeps used history',
   const future = new Date(Date.now() + 60_000).toISOString();
   f.sqlite.exec(`
     INSERT INTO invites(code, created_by, used_by, expires_at, status, created_at, updated_at) VALUES
-      ('used-old', '${admin.id}', '${admin.id}', '${past}', 'used', '${NOW}', '${NOW}'),
-      ('active-expired', '${admin.id}', NULL, '${past}', 'active', '${NOW}', '${NOW}'),
-      ('active-valid', '${admin.id}', NULL, '${future}', 'active', '${NOW}', '${NOW}');
+      ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${admin.id}', '${admin.id}', '${past}', 'used', '${NOW}', '${NOW}'),
+      ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '${admin.id}', NULL, '${past}', 'active', '${NOW}', '${NOW}'),
+      ('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', '${admin.id}', NULL, '${future}', 'active', '${NOW}', '${NOW}');
   `);
   const response = await handleAdminCreateInvite(proofRequest(proofBody(f)), f.env, admin);
   assert.equal(response.status, 201, await response.clone().text());
-  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'used-old'`), 1);
-  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'active-expired'`), 0);
-  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'active-valid'`), 1);
+  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'`), 1);
+  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'`), 0);
+  assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE code = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'`), 1);
   assert.equal(f.count(`SELECT COUNT(*) AS c FROM invites WHERE status = 'active'`), 2);
 });
 
@@ -312,7 +312,7 @@ test('deep3840: revoke/untrust/lost-trust do not strip a reused identifier row',
     f.seedChildren(user.id, 'a');
     f.armSwap('DELETE FROM trusted_two_factor_device_tokens WHERE user_id', reuseIdentifier(f, user.id));
     const response = await handleRevokeTrustedDevice(proofRequest(proofBody(f)), f.env, user.id, 'dev-a');
-    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.status, 409, await response.clone().text());
     assertNewRowIntact(f, user.id);
   }
   {
@@ -323,7 +323,7 @@ test('deep3840: revoke/untrust/lost-trust do not strip a reused identifier row',
     const response = await handleUntrustDevices(
       proofRequest(JSON.stringify({ masterPasswordHash: f.clientHash, devices: ['dev-a'] })),
       f.env, user.id);
-    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.status, 409, await response.clone().text());
     assertNewRowIntact(f, user.id);
   }
   {
@@ -334,7 +334,7 @@ test('deep3840: revoke/untrust/lost-trust do not strip a reused identifier row',
     const response = await handleReportLostTrust(
       proofRequest(JSON.stringify({ masterPasswordHash: f.clientHash, identifier: 'dev-a' })),
       f.env, user.id);
-    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.status, 409, await response.clone().text());
     assertNewRowIntact(f, user.id);
   }
 });
@@ -351,7 +351,7 @@ test('deep3840: authorized placeholder reports hasStoredDevice in both casings',
   assert.equal(response.status, 200, await response.clone().text());
   const body = await response.json() as any;
   const placeholder = body.data.find((d: any) => d.identifier === 'ghost-dev');
-  assert.ok(placeholder);
+  assert.ok(placeholder, JSON.stringify(body));
   assert.equal(placeholder.hasStoredDevice, false);
   assert.equal(placeholder.HasStoredDevice, false);
   assert.equal(placeholder.IsTrusted, true);

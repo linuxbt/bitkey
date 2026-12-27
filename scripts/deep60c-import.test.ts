@@ -152,7 +152,11 @@ test('import page warns about dropped passkeys/history and CSV wording matches b
   const en = readFileSync(new URL('../webapp/src/lib/i18n/locales/en.ts', import.meta.url), 'utf8');
   assert.ok(!en.includes('txt_csv_formula_ack'), 'dead ack wording is gone');
   assert.match(en, /keeps passwords and TOTP secrets exact/);
-  assert.match(en, /CSV cannot carry passkeys, password history or attachments/);
+  // CSV carries passkeys/history only in Bitkey's extension column
+  // (other managers will not import them); attachments and empty
+  // folders are not exported at all.
+  assert.match(en, /Passkeys and password history are carried only in Bitkey's extension column/);
+  assert.match(en, /attachments and empty folders are not exported/);
 });
 
 test('Bitwarden deleted/archived state is preserved through normalization', () => {
@@ -231,8 +235,11 @@ test('third-party deleted/archived entries are skipped and counted across format
   assert.match(csvMisc, /RecycleBinUUID/);
   assert.match(csvMisc, /isRecycleBin\) \{ skipImportItem\(result\); continue; \}/);
   const dispatcher = readFileSync(new URL('../webapp/src/lib/import-formats.ts', import.meta.url), 'utf8');
-  assert.match(dispatcher, /DeletedObject/);
-  assert.match(dispatcher, /<History>/);
+  // History versions and DeletedObjects tombstones are counted on
+  // the parsed DOM (regex counting missed self-closing/attributed
+  // elements and counted tag-shaped text inside notes).
+  assert.match(dispatcher, /querySelectorAll\('DeletedObject'\)/);
+  assert.match(dispatcher, /querySelectorAll\('History > Entry'\)/);
 });
 
 test('a second password field is preserved as a hidden field, never silently dropped', () => {
@@ -335,7 +342,7 @@ test('history truncation past the vault cap is counted; undated 1Password histor
     folders: [],
     items: [{
       type: 1, name: 'Site',
-      login: { username: 'a', password: 'pw', fido2Credentials: Array.from({ length: 51 }, (_, i) => ({ credentialId: `c${i}` })) },
+      login: { username: 'a', password: 'pw', fido2Credentials: Array.from({ length: 51 }, (_, i) => ({ credentialId: `c${i}`, keyValue: `k${i}`, rpId: 'x.test' })) },
     }],
   });
   assert.equal(loginOf(fido.ciphers[0]).fido2Credentials.length, 50);
@@ -385,12 +392,26 @@ async function importFixture(ctx: TestContext) {
     CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   `);
   const db: any = {
-    batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),
+    batch: async (statements: { run(): Promise<unknown> }[]) => {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
     prepare(sql: string) {
       let values: any[] = [];
       const statement = {
         bind(...bound: any[]) { values = bound; return statement; },
-        async run() { const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+        async run() {
+          // D1 run() returns rows for SELECT / RETURNING statements.
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, results, meta: { changes: after - before } };
+          }
+          const result = sqlite.prepare(sql).run(...values);
+          return { success: true, meta: { changes: Number(result.changes) } };
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       };
@@ -424,13 +445,17 @@ test('server import stores deleted/archived state in columns instead of resurrec
     login: { username: await encrypt('alice'), password: await encrypt('pw'), uris: null, totp: null },
     fields: null, passwordHistory: null, ...extra,
   });
+  // Recent state dates: import clamps deletedDate into the trash
+  // retention window, so a fixed old date would be rewritten.
+  const deletedDate = new Date(Date.now() - 86_400_000).toISOString();
+  const archivedDate = new Date(Date.now() - 2 * 86_400_000).toISOString();
   const response = await f.runImport({
     folders: [],
     folderRelationships: [],
     ciphers: [
       await cipher('Live', {}),
-      await cipher('Gone', { deletedDate: '2026-01-02T03:04:05.000Z' }),
-      await cipher('Old', { archivedDate: '2026-02-03T04:05:06.000Z' }),
+      await cipher('Gone', { deletedDate }),
+      await cipher('Old', { archivedDate }),
       await cipher('BadDate', { deletedDate: 'not-a-date' }),
     ],
   });
@@ -441,10 +466,11 @@ test('server import stores deleted/archived state in columns instead of resurrec
   assert.equal(rows.length, 4);
   assert.equal(rows[0].deleted_at, null);
   assert.equal(rows[0].archived_at, null);
-  assert.equal(rows[1].deleted_at, '2026-01-02T03:04:05.000Z', 'deleted item lands in trash');
+  assert.equal(rows[1].deleted_at, deletedDate, 'deleted item lands in trash');
   assert.equal(rows[1].archived_at, null);
-  assert.equal(JSON.parse(rows[1].data).deletedDate, '2026-01-02T03:04:05.000Z');
-  assert.equal(rows[2].archived_at, '2026-02-03T04:05:06.000Z', 'archived item stays archived');
+  assert.equal(JSON.parse(rows[1].data).deletedDate, undefined,
+    'state lives in the column, not duplicated into the data blob');
+  assert.equal(rows[2].archived_at, archivedDate, 'archived item stays archived');
   assert.equal(rows[2].deleted_at, null);
   assert.equal(rows[3].deleted_at, null, 'unparseable date does not trash the item');
 });

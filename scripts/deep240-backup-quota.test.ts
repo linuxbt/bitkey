@@ -45,8 +45,9 @@ async function fixture(ctx: test.TestContext, options: { withBackupKey?: boolean
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*SELECT\b/i.test(sql)) {
-            return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+          if (/^\s*SELECT\b/i.test(sql) || /RETURNING/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            return { success: true, results, meta: { changes: results.length } };
           }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
@@ -74,7 +75,7 @@ async function fixture(ctx: test.TestContext, options: { withBackupKey?: boolean
   const env = {
     DB: db,
     JWT_SECRET: randomBytes(32).toString('hex'),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('240quota-account-key').digest().toString('base64'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     ATTACHMENTS: {
       get: async (key: string) => {
@@ -110,7 +111,7 @@ async function fixture(ctx: test.TestContext, options: { withBackupKey?: boolean
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`
+     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(now, now);
   if (options.withBackupKey) {
     const pair = await generateHybridKeyPair();
@@ -140,6 +141,8 @@ test('2: gated D1 refuses writes once quiesce is live, reads still pass', async 
 
   f.sqlite.prepare('INSERT INTO config(key, value) VALUES(?, ?)')
     .run('restore.quiesce.v1', `tok:${Date.now() + 60_000}`);
+  // Quiesce answer is cached 1s per DB; let the false entry expire.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
 
   await assert.rejects(
     gated.prepare("UPDATE config SET value = 'v2' WHERE key = 'k1'").run(),

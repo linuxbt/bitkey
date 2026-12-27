@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 import { isRestoreQuiesceActive, runWithQuiesceRequestMemo } from '../src/services/backup-import';
 
 // perf5: zero-loss merges + same-form TOTP.
-// 1. Quiesce gate: stages inside one request reuse the answer for 5s
-//    instead of re-paying a config SELECT when the 1s global cache
-//    expires mid-login; the next request re-reads as before.
+// 1. Quiesce gate: a "quiesced" answer is memoized per request for
+//    5s; a "not quiesced" answer only for the 1s global-cache TTL,
+//    so a lease acquired mid-login is seen by the next stage.
 test('quiesce answer is memoized per request, not across requests', async () => {
   let reads = 0;
   const db: any = {
@@ -19,13 +19,16 @@ test('quiesce answer is memoized per request, not across requests', async () => 
   };
   await runWithQuiesceRequestMemo(async () => {
     assert.equal(await isRestoreQuiesceActive(db), false);
-    // Simulate later login stages arriving after the old 1s cache
-    // would have expired: still one read inside the request.
+    assert.equal(await isRestoreQuiesceActive(db), false);
+    assert.equal(reads, 1, 'memoized inside the request');
+    // A false answer must not outlive the 1s cache: a later stage
+    // re-reads once, then memoizes the fresh answer again.
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     assert.equal(await isRestoreQuiesceActive(db), false);
+    assert.equal(reads, 2, 'false answer re-read after 1s');
     assert.equal(await isRestoreQuiesceActive(db), false);
+    assert.equal(reads, 2);
   });
-  assert.equal(reads, 1);
 });
 
 // 2. Same-form TOTP: the login form carries an optional TOTP field and

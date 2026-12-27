@@ -195,12 +195,13 @@ test('reprompt license/passport subtitles show only the type label (deep1200)', 
   assert.ok(!driversLicenseListSubtitle(nameless).includes('Alice'));
 });
 
-test('non-reprompt license/passport subtitles are unchanged', () => {
+test('non-reprompt license subtitle masks all but last four; passport name fallback unchanged', () => {
   const license: any = {
     id: 'lic-3', type: 7, reprompt: 0,
     driversLicense: { decLicenseNumber: 'D123456789', decFirstName: 'Alice', decLastName: 'Example' },
   };
-  assert.equal(driversLicenseListSubtitle(license), 'D123456789');
+  // List rows never show the full document number, reprompt or not.
+  assert.equal(driversLicenseListSubtitle(license), '*6789');
   const passport: any = {
     id: 'pass-2', type: 8,
     passport: { decPassportNumber: '', decGivenName: 'Alice', decSurname: 'Example' },

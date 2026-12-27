@@ -21,7 +21,7 @@ const req = (body: unknown) => new Request('https://vault.example.test/api/x', {
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 });
-const noDbEnv = { DB: undefined } as never;
+const noDbEnv = { DB: {} } as never; // primaryConsistentDb anchors before validation
 
 test('deep1680 S3 IsTruncated=true without token is refused (real XML)', async (ctx) => {
   setBackupDnsResolverForTests(async () => [{ address: '8.8.8.8', family: 4 }]);
@@ -123,7 +123,7 @@ test('deep1680 recovery CLI requires pinned signer keyId bound to the key', asyn
     'signature.json': new TextEncoder().encode(JSON.stringify({
       scheme: BACKUP_SIGNATURE_SCHEME,
       signerKeyId: fingerprint,
-      signedFields: { signerKeyId: fingerprint, keyId: 'k', exportedAt: 'x' },
+      signedFields: { signerKeyId: fingerprint, keyId: fingerprint, exportedAt: '2026-01-01T00:00:00Z' },
       signature: 'AA',
     })),
     'manifest.json': new TextEncoder().encode('{}'),
@@ -150,8 +150,8 @@ test('deep1680 source guards: UVT/banned/import/sync/attachment/partial/OAuth/pu
   assert.match(auth, /device\.banned/);
   assert.match(auth, /boundDevice\.banned/);
   assert.match(read('src/handlers/import.ts'), /exceedsVaultRowQuota\(/);
-  assert.match(read('src/handlers/sync.ts'), /filter\(\(send\) => !isSendDeletionDue\(send\)\)/);
-  assert.match(read('src/services/storage-attachment-repo.ts'), /c\.deleted_at IS NULL/);
+  assert.match(read('src/handlers/sync.ts'), /!isSendDeletionDue\(send\) && isSendSyncCompatible\(send\)/);
+  assert.match(read('src/services/storage-attachment-repo.ts'), /TRIM\(c\.deleted_at, char\(9,10,13,32\)\) IS NULL/);
   assert.match(read('src/handlers/ciphers.ts'), /Trashed items cannot be favorited/);
   assert.match(read('src/handlers/sends-public.ts'), /candidate\.length > candidateCap/);
   assert.match(read('src/services/push-relay.ts'), /redirect: 'manual'/);

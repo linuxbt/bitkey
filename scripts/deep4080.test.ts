@@ -44,7 +44,7 @@ function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'deep4080-test-jwt-secret-0123456789abcdef',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
@@ -165,20 +165,20 @@ test('deep4080 static guards stay wired', () => {
     < attachments.indexOf('const upload = await parseDirectUploadPayload'));
   const sendsPublic = read('src/handlers/sends-public.ts');
   assert.ok(sendsPublic.indexOf('isAttachmentDownloadTokenUsed(`send:${claims.jti}`)')
-    < sendsPublic.indexOf('const object = await getBlobObject'));
+    < sendsPublic.indexOf('await getBlobObject(env, downloadObjectKey)'));
   const sendsPrivate = read('src/handlers/sends-private.ts');
   assert.ok(sendsPrivate.indexOf('SELECT file_upload_pending FROM sends')
     < sendsPrivate.indexOf('const upload = await parseDirectUploadPayload'));
 
   const ciphers = read('src/handlers/ciphers.ts');
   assert.match(ciphers, /checksumOnlyRepair && attachmentMetadataChanged/);
-  assert.match(ciphers, /const keys = Object\.keys\(JSON\.parse\(data\)\);/);
+  assert.match(ciphers, /const aKeys = Object\.keys\(a as Record<string, unknown>\);/);
   assert.match(ciphers, /expectedDeletedAtById/);
 
   const imp = read('src/handlers/import.ts');
   assert.match(imp, /deletedFloor/);
   assert.match(imp, /buildCipherData\(cipher, cipher\.folderId \?\? null\)/);
-  assert.match(imp, /Object\.keys\(JSON\.parse\(importedData as string\)\)\.length === 3/);
+  assert.match(read('shared/cipher-blob.ts'), /Object\.keys\(JSON\.parse\(data as string\)\)\.length !== 3/);
 
   const vaultPage = read('webapp/src/components/VaultPage.tsx');
   assert.match(vaultPage, /txt_discard_unsaved_changes/);

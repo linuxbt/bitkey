@@ -76,7 +76,10 @@ test('MH2: snapshot saved with the encryption key verifies on load; the kid cann
 
   // Loading with the public kid must fail (it is not the MAC key).
   assert.equal(await loadCachedVaultCoreSnapshot('d600-mh2', KID), null);
-  assert.equal(idbRecords.has('d600-mh2'), false, 'kid-keyed load clears rather than trusts');
+  assert.equal(idbRecords.has('d600-mh2'), true,
+    'kid is no key material: load fails closed without wiping the record');
+  assert.equal((await loadCachedVaultCoreSnapshot('d600-mh2', ENC_KEY))?.revisionStamp, 100,
+    'genuine key still verifies after the kid-keyed attempt');
 
   // A record forged with the kid under the old direct-HMAC scheme
   // (reprompt cleared, stamp legitimized) is rejected.
@@ -85,7 +88,7 @@ test('MH2: snapshot saved with the encryption key verifies on load; the kid cann
   forged.revisionStamp = 999999;
   const generation = genuine.integrity.generation + 1;
   const payload = JSON.stringify([
-    'bitkey.vault-snapshot.v2', forged.cacheKey, forged.revisionStamp,
+    'bitkey.vault-snapshot.v3', forged.cacheKey, forged.revisionStamp,
     true, forged.sendsEnabled === true, forged.savedAt, generation,
     genuine.integrity.mac, forged.snapshot,
   ]);
@@ -106,7 +109,7 @@ test('MH2: snapshot saved with the encryption key verifies on load; the kid cann
     ...genuine.integrity,
     mac: createHmac('sha256', Buffer.from(ENC_KEY, 'base64'))
       .update(JSON.stringify([
-        'bitkey.vault-snapshot.v2', legacy.cacheKey, legacy.revisionStamp,
+        'bitkey.vault-snapshot.v3', legacy.cacheKey, legacy.revisionStamp,
         true, legacy.sendsEnabled === true, legacy.savedAt,
         legacy.integrity.generation, legacy.integrity.prevHash, legacy.snapshot,
       ])).digest('hex'),
@@ -120,8 +123,8 @@ test('MH2: every App snapshot path passes symEncKey, never symMacKey', () => {
   const app = read('webapp/src/App.tsx');
   assert.match(app, /getCachedVaultCoreSnapshot\(vaultCacheKey, session\.symEncKey\)/);
   assert.match(app, /saveIncrementalVaultCoreSnapshot\(vaultCacheKey, nextSnapshot, sessionRef\.current\.symEncKey\)/);
-  assert.equal(app.match(/integritySecret: session\?\.symEncKey/g)?.length, 2,
-    'both full-sync paths pass the encryption key');
+  assert.equal(app.match(/integritySecret: session\?\.symEncKey/g)?.length, 3,
+    'all full-sync paths pass the encryption key');
   assert.doesNotMatch(app, /integritySecret: session\?\.symMacKey/);
   assert.doesNotMatch(app, /getCachedVaultCoreSnapshot\([^)]*symMacKey/);
   assert.doesNotMatch(app, /saveIncrementalVaultCoreSnapshot\([^)]*symMacKey/);
@@ -251,13 +254,20 @@ test('13: changing the presented email does not re-open anchor TOFU', async (ctx
 
 });
 
-test('13: finalizeLogin awaits the pin check, blocks, and clears the offline record', () => {
+test('13: pin check runs in completeLogin; profile pin failure tears down and clears offline record', () => {
   const app = read('webapp/src/App.tsx');
   const finalize = app.slice(app.indexOf('async function finalizeLogin'), app.indexOf('async function handleLogin'));
-  assert.match(finalize, /hydratedProfile = await login\.profilePromise;/);
-  assert.match(finalize, /isAccountAnchorPinError\(error\)\) \{\s+clearOfflineUnlockRecord\(\);\s+throw error;/);
-  assert.ok(finalize.indexOf('await login.profilePromise') < finalize.indexOf("setPhase('app')"),
-    'pin check settles before the session enters the app');
-  assert.doesNotMatch(finalize, /void \(async \(\) => \{/,
-    'no fire-and-forget profile hydration swallowing pin rejection');
+  // Token-material pin check settles inside completeLogin, before the
+  // offline record is written and before finalizeLogin enters the app.
+  const auth = read('webapp/src/lib/app-auth.ts');
+  const complete = auth.slice(auth.indexOf('export async function completeLogin'));
+  assert.ok(complete.indexOf('await verifyProfileAccountKeys(profile);') >= 0
+    && complete.indexOf('await verifyProfileAccountKeys(profile);')
+      < complete.indexOf('saveOfflineThenRefreshWithHydratedProfile'),
+    'pin check settles before any offline record is written');
+  // A different anchor from the profile endpoint tears the session
+  // down and clears the offline record instead of being swallowed.
+  assert.match(finalize, /void login\.profilePromise\.then\(/);
+  assert.match(finalize,
+    /isAccountAnchorPinError\(error\)\) \{\s+clearOfflineUnlockRecord\(\);\s+logoutNow\(\{ broadcast: false \}\);/);
 });

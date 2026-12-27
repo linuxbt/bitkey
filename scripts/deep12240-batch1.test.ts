@@ -211,7 +211,7 @@ test('deep12240: create refuses malformed login lists and scalars', async (ctx) 
     ['archivedAt garbage', { ...loginPayload(40), archivedAt: 'not-a-date' }],
     ['archivedDate garbage', { ...loginPayload(43), archivedDate: 'garbage!' }],
     ['ArchivedAt object', { ...loginPayload(46), ArchivedAt: { at: 1 } }],
-    ['archivedAt number', { ...loginPayload(49), archivedAt: 1700000000000 }],
+    ['archivedAt boolean', { ...loginPayload(49), archivedAt: true }], // numeric epoch is accepted now (epochDateMs)
   ];
   for (const [label, body] of cases) {
     const res = await handleCreateCipher(f.req(body), f.env, OWNER);

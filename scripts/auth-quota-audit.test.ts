@@ -21,9 +21,30 @@ function database(ctx: test.TestContext) {
       bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+      async run() {
+        if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          return { success: true, results, meta: { changes: results.length } };
+        }
+        return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+      },
     };
     return stmt;
+  },
+  _batchQueue: Promise.resolve(),
+  async batch(statements: any[]) {
+    const runBatch = async () => {
+    sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    };
+    const queued = this._batchQueue.then(runBatch, runBatch);
+    this._batchQueue = queued.catch(() => undefined);
+    return queued;
   } };
   return { sqlite, db };
 }
@@ -158,7 +179,7 @@ test('authenticated master-password checks use the separated 5/hour account budg
 
 test('schema version is bumped and migration adds factor_state to existing installs', async ctx => {
   const storageSource = readFileSync(new URL('../src/services/storage.ts', import.meta.url), 'utf8');
-  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-22-[^']+'/);
+  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
   const { sqlite, db } = database(ctx);
   // Pre-bump install: webauthn_challenges without factor_state.
   sqlite.exec(`CREATE TABLE webauthn_challenges (

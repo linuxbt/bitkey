@@ -34,7 +34,7 @@ test('guides: generic DB 500 wording and icon upstreams named', () => {
 });
 
 test('account key tolerates surrounding whitespace', async () => {
-  const key = Buffer.alloc(32, 7).toString('base64');
+  const key = 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=';
   const sealed = await sealAccountSecret('s3cret', `  ${key}\n`, 'u1', 'totp_secret');
   assert.equal(await openAccountSecret(sealed, key, 'u1', 'totp_secret'), 's3cret');
   const settings = read('src/services/backup-settings-crypto.ts');

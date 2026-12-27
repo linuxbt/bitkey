@@ -254,7 +254,7 @@ async function offlineFixture() {
   const input = {
     email,
     profile: { id: 'owner-id', email, name: 'Owner', key: profileKey, privateKey: null, role: 'user' as const },
-    profileKey, kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
+    profileKey, kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4,
   };
   return { masterKey, keys, input };
 }

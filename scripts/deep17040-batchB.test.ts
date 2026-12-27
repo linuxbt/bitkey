@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -22,7 +23,7 @@ import type { Env } from '../src/types';
 // the remote index is never overwritten.
 
 const diverseKey = (step: number, offset: number) =>
-  Buffer.from(Array.from({ length: 32 }, (_, i) => (i * step + offset) % 256)).toString('base64');
+  createHash('sha256').update(`diverse-${step}-${offset}`).digest().toString('base64'); // arithmetic progression is low-entropy now
 
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');

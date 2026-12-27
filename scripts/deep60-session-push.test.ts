@@ -32,7 +32,7 @@ import type { Device, Env, User } from '../src/types';
 // Run: tsx --import ./scripts/offline-workers-loader.mjs --test scripts/deep60-session-push.test.ts
 
 const recoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
-const ACCOUNT_KEY = Buffer.alloc(32, 7).toString('base64');
+const ACCOUNT_KEY = 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=';
 const ACTING = 'X-NodeWarden-Acting-Device-Id';
 
 function baseUser(): User {
@@ -47,6 +47,8 @@ function baseUser(): User {
     publicKey: 'public',
     kdfType: 1,
     kdfIterations: 6,
+    kdfMemory: 256,
+    kdfParallelism: 4,
     securityStamp: 'stamp-1',
     role: 'admin',
     status: 'active',
@@ -92,8 +94,38 @@ function deviceFixture(ctx: test.TestContext) {
     ['device-b', deviceRow('device-b')],
   ]);
   const deletedWithStamps: Array<string | undefined> = [];
+  // Direct-SQL device deletes (bound to captured row + security stamp)
+  // run against this fake: it mirrors the row removal into the Map
+  // and records the stamp bind, like the storage mocks below.
+  const fakeDb: any = {
+    prepare(sql: string) {
+      let values: any[] = [];
+      const statement: any = {
+        bind(...args: any[]) { values = args; return statement; },
+        async run() {
+          if (/^DELETE FROM (trusted_two_factor_device_tokens|refresh_tokens)\b/.test(sql)) {
+            deletedWithStamps.push(values[values.length - 1]);
+            return { success: true, meta: { changes: 1 }, results: [] };
+          }
+          if (/^DELETE FROM devices\b/.test(sql)) {
+            deletedWithStamps.push(values[values.length - 1]);
+            return { success: true, meta: { changes: devices.delete(values[1]) ? 1 : 0 }, results: [] };
+          }
+          return { success: true, meta: { changes: 0 }, results: [] };
+        },
+        async first() { return null; },
+        async all() { return { success: true, results: [] }; },
+      };
+      return statement;
+    },
+    async batch(statements: any[]) {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
+  };
   const env = {
-    DB: {},
+    DB: fakeDb,
     ACCOUNT_ENCRYPTION_KEY: ACCOUNT_KEY,
     NOTIFICATIONS_HUB: {
       idFromName: () => 'hub',
@@ -110,6 +142,10 @@ function deviceFixture(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getDevice', async (_userId: string, id: string) => devices.get(id) ?? null);
+  ctx.mock.method(StorageService.prototype, 'getDevicesByUserId', async () => [...devices.values()]);
+  ctx.mock.method(StorageService.prototype, 'hasDeviceDeleteTargets', async (_userId: string, id: string) => devices.has(id));
+  ctx.mock.method(RateLimitService.prototype, 'consumeStrictBudgetWithWindow', async () => ({ allowed: true, bucketKey: 'test-bucket', retryAfterSeconds: 0 }));
+  ctx.mock.method(RateLimitService.prototype, 'refundBudgetWithWindow', async () => {});
   ctx.mock.method(StorageService.prototype, 'upsertDevice', async (
     _userId: string, id: string, name: string, type: number, _stamp: string | undefined,
     keys?: { encryptedUserKey?: string | null; encryptedPublicKey?: string | null; encryptedPrivateKey?: string | null }
@@ -303,14 +339,32 @@ function configDb(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
   sqlite.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-  sqlite.exec('CREATE TABLE devices (user_id TEXT, device_identifier TEXT, push_uuid TEXT, push_token TEXT)');
+  sqlite.exec('CREATE TABLE devices (user_id TEXT, device_identifier TEXT, push_uuid TEXT, push_token TEXT, banned INTEGER)');
+  sqlite.exec("CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT); INSERT INTO users(id, status) VALUES('owner', 'active')");
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
-  const db: any = { prepare };
+  const db: any = {
+    prepare,
+    async batch(statements: any[]) {
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        if (!nestedTx) sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
+    },
+  };
   const configValue = (key: string) =>
     (sqlite.prepare('SELECT value FROM config WHERE key = ?').get(key) as any)?.value ?? null;
   const setConfig = (key: string, value: string) =>

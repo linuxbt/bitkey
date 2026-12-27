@@ -26,8 +26,8 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
         ('login-passkey', 'owner', 'login', 'cred-login', '2026-01-01'),
         ('twoFactor-passkey', 'owner', 'twoFactor', 'cred-two-factor', '2026-01-01'),
         ('other-passkey', 'other', 'login', 'cred-other', '2026-01-01');
-      CREATE TABLE refresh_tokens(token TEXT, user_id TEXT);
-      INSERT INTO refresh_tokens VALUES('refresh-owner', 'owner'), ('refresh-other', 'other');
+      CREATE TABLE refresh_tokens(token TEXT, user_id TEXT, security_stamp TEXT);
+      INSERT INTO refresh_tokens(token, user_id) VALUES('refresh-owner', 'owner'), ('refresh-other', 'other');
       CREATE TABLE devices(user_id TEXT, device_identifier TEXT, push_token TEXT, push_uuid TEXT);
       CREATE TABLE trusted_two_factor_device_tokens(token TEXT, user_id TEXT, device_identifier TEXT, expires_at INTEGER);
       INSERT INTO trusted_two_factor_device_tokens VALUES
@@ -35,30 +35,46 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
         ('token-b', 'owner', 'device-b', 9999999999999),
         ('token-c', 'other', 'device-a', 9999999999999);
     `);
+    // D1-faithful: run()/batch() surface RETURNING/SELECT rows.
     const statement = (sql: string, args: unknown[] = []): any => ({
       bind: (...values: unknown[]) => statement(sql, values),
-      run: async () => ({ meta: { changes: sqlite.prepare(sql).run(...args as any[]).changes } }),
-      first: async () => sqlite.prepare(sql).get(...args as any[]) ?? null,
-      all: async () => ({ results: sqlite.prepare(sql).all(...args as any[]) }),
+      run: async () => {
+        if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...args as any[]);
+          return { success: true, meta: { changes: 0 }, results };
+        }
+        const info = sqlite.prepare(sql).run(...args as any[]);
+        return { success: true, meta: { changes: Number(info.changes) }, results: [] };
+      },
+      first: async (column?: string) => {
+        const row = sqlite.prepare(sql).get(...args as any[]) as any;
+        if (!row) return null;
+        return column ? row[column] ?? null : row;
+      },
+      all: async () => ({ success: true, results: sqlite.prepare(sql).all(...args as any[]) }),
     });
     const logoutNotifications: string[] = [];
     const env = {
       DB: {
         prepare: (sql: string) => statement(sql),
         batch: async (statements: any[]) => {
-          sqlite.exec('BEGIN');
+          const nested = Boolean((sqlite as any).isTransaction);
+          if (!nested) sqlite.exec('BEGIN');
           try {
             const results = [];
             for (const stmt of statements) results.push(await stmt.run());
-            sqlite.exec('COMMIT');
+            if (!nested) sqlite.exec('COMMIT');
             return results;
           } catch (error) {
-            sqlite.exec('ROLLBACK');
+            if (!nested) sqlite.exec('ROLLBACK');
             throw error;
           }
         },
+        withSession() {
+          return { prepare: (sql: string) => statement(sql), batch: env.DB.batch, getBookmark: () => null };
+        },
       },
-      ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+      ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
       NOTIFICATIONS_HUB: {
         idFromName: (name: string) => name,
         get: () => ({ fetch: async (_url: string, init: any) => {
@@ -72,9 +88,10 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
       id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'before-recovery',
       masterPasswordHash: 'stored-test-verifier', totpSecret: 'JBSWY3DPEHPK3PXP', totpRecoveryCode: recoveryCode,
     } as User;
+    const device = { deviceIdentifier: 'device-a', sessionStamp: 'device-session' } as Device;
     ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
     ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
-      user, twoFactorCredentials: [], device: null, deviceCount: 0,
+      user, twoFactorCredentials: [], device, deviceCount: 1,
     }));
     const dummyStatement = { run: async () => ({ meta: { changes: 1 } }) };
     ctx.mock.method(StorageService.prototype, 'deviceUpsertStatement', () => dummyStatement);
@@ -101,7 +118,6 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     }));
 
     const login = entry === 'recovery-code login';
-    const device = { deviceIdentifier: 'device-a', sessionStamp: 'device-session' } as Device;
     ctx.mock.method(StorageService.prototype, 'getDevice', async () => device);
     ctx.mock.method(StorageService.prototype, 'upsertDevice', async () => {});
     const rememberDevice = ctx.mock.method(StorageService.prototype, 'saveTrustedTwoFactorDeviceToken', async () => {});

@@ -26,7 +26,16 @@ function sqliteD1(sqlite: DatabaseSync) {
       let values: any[] = [];
       const statement: any = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async run() {
+          // D1 run() returns rows for SELECT / RETURNING statements.
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, results, meta: { changes: after - before } };
+          }
+          return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+        },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
@@ -49,8 +58,18 @@ async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync)
   ctx.after(() => sqlite.close());
   const db: any = sqliteD1(sqlite);
   await ensureStorageSchema(db);
+  // Anchor active admin with an XAES vault key: backup validation
+  // refuses archives with no active admin / legacy vaults, and the
+  // registration audit row references this user.
+  sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at)
+    VALUES ('u0', 'user@x.y', 'h', '7.AA==', '7.AA==', 1, 6, 256, 4, 's', 'admin', 'active', 'now', 'now')`).run();
   seedRows(sqlite);
-  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 5).toString('base64') } as unknown as Env;
+  const env = {
+    DB: db,
+    // Deterministic sha256-derived key: clears the low-entropy gate
+    // that treats a constant-byte key as no root secret at all.
+    ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('batch4:fuzz-parsers:account').digest('base64'),
+  } as unknown as Env;
   const pair = await generateHybridKeyPair();
   const exported = await exportPublicKey({
     publicKey: pair.mlkemPublicKey,
@@ -141,11 +160,10 @@ test('malformed salts are rejected before expensive Argon2id work', async () => 
 
 test('backup archive round-trips every generated table-count combination', async ctx => {
   const seed = (sqlite: DatabaseSync, counts: { users: number; ciphers: number; folders: number }) => {
-    sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-      VALUES ('u0', 'user@x.y', 'h', '2.k', null, 1, 6, 32, 4, 's', 'user', 'now', 'now')`).run();
-    for (let i = 0; i < counts.users; i++) {
-      if (i > 0) sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-        VALUES (?, ?, 'h', '2.k', null, 1, 6, 32, 4, 's', 'user', 'now', 'now')`).run(`u${i}`, `user${i}@x.y`);
+    // u0 anchor admin is seeded by backupEnv; add the rest.
+    for (let i = 1; i < counts.users; i++) {
+      sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
+        VALUES (?, ?, 'h', '7.AA==', '7.AA==', 1, 6, 256, 4, 's', 'user', 'now', 'now')`).run(`u${i}`, `user${i}@x.y`);
     }
     for (let i = 0; i < counts.ciphers; i++) {
       sqlite.prepare(`INSERT INTO ciphers (id,user_id,type,favorite,data,created_at,updated_at)

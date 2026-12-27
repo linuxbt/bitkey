@@ -57,9 +57,9 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0)');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=';
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,32,4,'stamp','admin','active','now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run(OWNER);
   const env = {
     DB: db,
@@ -154,13 +154,13 @@ test('deep4320b: proof-denied cipher update refunds overwrite budget', async (ct
   const f = await fixture(ctx);
   f.seedCipher('c1');
   f.sqlite.prepare('INSERT INTO folders(id,user_id,name,created_at,updated_at) VALUES(?,?,?,?,?)')
-    .run('f1', OWNER, enc(40), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    .run('33333333-3333-4333-8333-333333333333', OWNER, enc(40), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
   f.exhaustBudget('bulk');
   // Content edit (overwrite consume) + archive + folder move (bulk
   // over budget -> proof). No proof presented: denied, and the
   // overwrite unit consumed before the proof must go back.
   const res = await handleUpdateCipher(f.req({
-    type: 1, name: enc(9), folderId: 'f1',
+    type: 1, name: enc(9), folderId: '33333333-3333-4333-8333-333333333333',
     archivedAt: '2026-01-02T00:00:00.000Z',
     login: { username: enc(2), password: enc(4) },
   }), f.env, OWNER, 'c1');
@@ -202,7 +202,7 @@ test('deep4320b: CAS failure and quota abort refund update budgets', async (ctx)
 test('deep4320b: bulk move refunds units for rows that did not change', async (ctx) => {
   const f = await fixture(ctx);
   f.sqlite.prepare('INSERT INTO folders(id,user_id,name,created_at,updated_at) VALUES(?,?,?,?,?)')
-    .run('f1', OWNER, enc(40), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    .run('33333333-3333-4333-8333-333333333333', OWNER, enc(40), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
   f.seedCipher('c1'); f.seedCipher('c2'); f.seedCipher('c3');
   // c3 is trashed between the handler read and the bulk write.
   f.hooks.push({
@@ -210,7 +210,7 @@ test('deep4320b: bulk move refunds units for rows that did not change', async (c
     run: () => f.sqlite.prepare("UPDATE ciphers SET deleted_at='2026-01-02T00:00:00.000Z' WHERE id='c3'").run(),
   });
   const res = await handleBulkMoveCiphers(
-    f.req({ ids: ['c1', 'c2', 'c3'], folderId: 'f1' }, 'POST'), f.env, OWNER
+    f.req({ ids: ['c1', 'c2', 'c3'], folderId: '33333333-3333-4333-8333-333333333333' }, 'POST'), f.env, OWNER
   );
   assert.equal(res.status, 204, await res.clone().text());
   assert.equal(f.budgetCount('bulk'), 2, 'only changed rows keep their budget unit');

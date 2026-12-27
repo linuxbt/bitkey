@@ -29,21 +29,21 @@ async function fixture(ctx: test.TestContext) {
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
   sqlite.exec('PRAGMA foreign_keys = OFF');
   const env = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
-    JWT_SECRET: 'deep5280-test-secret-deep5280-test-secret',
+    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
   } as unknown as Env;
   return { sqlite, db, env, storage: new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY) };
 }

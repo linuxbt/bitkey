@@ -31,6 +31,10 @@ async function fixture(ctx: test.TestContext) {
       bind: (...args: any[]) => prepare(sql, args),
       run: async () => {
         record();
+        if (/RETURNING/i.test(sql) || /^\s*SELECT\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          return { success: true, results, meta: { changes: results.length } };
+        }
         return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
       },
       first: async () => {
@@ -40,16 +44,22 @@ async function fixture(ctx: test.TestContext) {
       all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
     };
   };
+  let batchChain: Promise<unknown> = Promise.resolve();
   const db: any = {
     prepare,
-    async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    batch(statements: any[]) {
+      const run = async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) results.push(await statement.run());
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      };
+      const result = batchChain.then(run, run);
+      batchChain = result.catch(() => undefined);
+      return result;
     },
   };
   await ensureStorageSchema(db);
@@ -58,8 +68,8 @@ async function fixture(ctx: test.TestContext) {
   writes.length = 0;
   const env = {
     DB: db,
-    JWT_SECRET: 's'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
   } as unknown as Env;
   return { sqlite, db, env, writes };
 }
@@ -203,7 +213,7 @@ test('authenticated bodies keep the large cap; register keeps working under the 
   assert.equal((await register(300 * 1024)).status, 413);
 });
 
-test('failed password login costs three D1 writes and coalesces failure audit', async (ctx) => {
+test('failed password login costs five D1 writes and coalesces failure audit', async (ctx) => {
   const f = await fixture(ctx);
   // Keep probabilistic cleanup/prune out of the write count.
   ctx.mock.method(Math, 'random', () => 0.99);
@@ -222,13 +232,16 @@ test('failed password login costs three D1 writes and coalesces failure audit', 
   for (let i = 0; i < 2; i += 1) {
     f.writes.length = 0;
     assert.equal((await attempt()).status, 400);
-    // Public IP bucket + login reservation row + account-budget row.
-    // No verification-budget bucket, no separate failure-record write,
+    // Public IP bucket + its strict-row counter + login reservation
+    // row + account-budget row + their login-row counter. No
+    // verification-budget bucket, no separate failure-record write,
     // no per-guess audit insert.
-    assert.equal(f.writes.length, 3, f.writes.join(' | '));
+    assert.equal(f.writes.length, 5, f.writes.join(' | '));
     assert.match(f.writes[0], /INSERT INTO rate_limit_buckets/);
-    assert.match(f.writes[1], /INSERT INTO login_attempts_ip/);
+    assert.match(f.writes[1], /UPDATE rate_limit_counters/);
     assert.match(f.writes[2], /INSERT INTO login_attempts_ip/);
+    assert.match(f.writes[3], /INSERT INTO login_attempts_ip/);
+    assert.match(f.writes[4], /UPDATE rate_limit_counters/);
     assert.equal(auditCount(), 1, 'repeat failures coalesce instead of inserting audit rows');
   }
   const verificationBuckets = f.sqlite.prepare(

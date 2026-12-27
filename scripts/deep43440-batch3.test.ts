@@ -204,6 +204,7 @@ test('G8 workflows pin actions to 40hex, docker to digest, no dangerous triggers
     assert.doesNotMatch(src, /pull_request_target/, file);
     assert.doesNotMatch(src, /write-all/, file);
     for (const line of src.replace(/\\\n\s*/g, ' ').split('\n')) {
+      if (line.trim().startsWith('#')) continue;
       const uses = /^\s*-?\s*uses:\s*(\S+)/.exec(line);
       if (uses) {
         const hashAt = uses[1].indexOf('#');

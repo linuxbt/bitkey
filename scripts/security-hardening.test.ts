@@ -22,11 +22,39 @@ function database(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
-    first: async () => sqlite.prepare(sql).get(...values) ?? null,
-    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => {
+      const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      const info = sqlite.prepare(sql).run(...values);
+      const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      return { success: true, meta: { changes: after - before, last_row_id: Number(info.lastInsertRowid) }, results: [] };
+    },
+    first: async (column?: string) => {
+      const row = sqlite.prepare(sql).get(...values) as any;
+      if (!row) return null;
+      return column ? row[column] ?? null : row;
+    },
+    all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
-  return { sqlite, db: { prepare } as unknown as D1Database };
+  const db: any = {
+    prepare,
+    async batch(statements: any[]) {
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        if (!nested) sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
+    },
+    withSession() { return db; },
+  };
+  return { sqlite, db: db as D1Database };
 }
 
 
@@ -52,7 +80,7 @@ const send = (): Send => ({
 
 test('unversioned master and Send records fail closed before migration', async ctx => {
   mockSendBudget(ctx);
-  const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const env = { DB: database(ctx).db, ['JWT_SECRET']: crypto.randomUUID() + crypto.randomUUID() } as Env;
   const auth = new AuthService(env);
   for (const value of [clientHash, 'unknown', '$unknown$format', '$s2$invalid']) {
     assert.equal(await auth.verifyPassword(value, value, 'owner@example.test'), false);
@@ -120,7 +148,7 @@ test('plaintext Send passwords, password removal and existing salted records sti
 });
 
 test('disabled Send blocks private, public and file routes before accessing storage', async () => {
-  const env = { JWT_SECRET: 's'.repeat(40), ENABLE_SEND: '1' } as unknown as Env;
+  const env = { JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(), ENABLE_SEND: '1' } as unknown as Env;
   for (const [method, path] of [
     ['GET', '/api/sends'], ['POST', '/api/sends'], ['PUT', '/api/sends/one'], ['DELETE', '/api/sends/one'],
     ['POST', '/api/sends/file/v2'], ['POST', '/api/sends/one/file/two?token=test'], ['GET', '/api/sends/one/two?t=test'],
@@ -147,7 +175,7 @@ test('personal API keys and Send grants require independent build flags', async 
   const flags = globalThis as any;
   ctx.after(() => { delete flags.__BITKEY_ENABLE_API_KEY__; delete flags.__BITKEY_ENABLE_SEND__; });
   flags.__BITKEY_ENABLE_API_KEY__ = true;
-  assert.equal(await grant('client_credentials'), 'invalid_request');
+  assert.equal(await grant('client_credentials'), 'invalid_grant');
   assert.equal(await grant('send_access'), 'unsupported_grant_type');
   flags.__BITKEY_ENABLE_API_KEY__ = false;
   flags.__BITKEY_ENABLE_SEND__ = true;
@@ -166,7 +194,9 @@ test('OAuth Send access preserves leading and trailing password spaces', async c
   ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true, remainingAttempts: 1 }));
   ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
   ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
-  const env = { JWT_SECRET: 's'.repeat(40) } as Env;
+  const { db: sendDb, sqlite: sendSqlite } = database(ctx);
+  sendSqlite.exec("CREATE TABLE users(id TEXT PRIMARY KEY, status TEXT); INSERT INTO users VALUES('owner', 'active')");
+  const env = { DB: sendDb, JWT_SECRET: crypto.randomUUID() + crypto.randomUUID() } as Env;
   const submit = (password: string) => handleToken(new Request('https://localhost/identity/connect/token', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ grant_type: 'send_access', send_id: current.id, password }),
@@ -321,7 +351,7 @@ test('the instance write budget spans users, preserves cleanup and keeps imports
   let user = { id: 'one', status: 'active' } as User;
   ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
-  const env = { DB: db, ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const env = { DB: db, ['JWT_SECRET']: crypto.randomUUID() + crypto.randomUUID() } as Env;
   const call = (path: string, method = 'POST', body = '{}') => handleRequest(new Request('https://vault.example.test' + path, {
     method, headers: { 'X-NodeWarden-Import': '1' }, body,
   }), env);
@@ -329,13 +359,16 @@ test('the instance write budget spans users, preserves cleanup and keeps imports
   assert.equal((await call('/api/ciphers', 'POST', '{')).status, 400);
   user = { ...user, id: 'two' };
   for (const path of ['/api/ciphers/create', '/api/ciphers/abc/attachment/v2', '/api/folders', '/api/sends/file/v2']) {
-    assert.equal((await call(path)).status, 429);
+    assert.equal((await call(path)).status, 429, path);
   }
   assert.equal((await call('/api/ciphers/abc/', 'PUT')).status, 429);
   assert.equal((await call('/api/ciphers/delete-permanent', 'POST', '{')).status, 400);
   assert.equal(await enforceInstanceDailyLimit(db, 'importItems', LIMITS.instanceDaily.importItems), null);
-  assert.equal((await call('/api/ciphers/import', 'POST', JSON.stringify({ folders: [{ name: 'folder' }] }))).status, 429);
-  assert.equal(sqlite.prepare("SELECT count FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:imports:%'").get()?.count, 1);
+  assert.equal((await call('/api/ciphers/import', 'POST', JSON.stringify({ folders: [{ name: enc(1) }] }))).status, 429);
+  // The imports unit is refunded when the importItems budget denies,
+  // so nothing is charged for the rejected import.
+  assert.equal(sqlite.prepare("SELECT count FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:imports:%'").get()?.count ?? 0, 0);
+  assert.equal(sqlite.prepare("SELECT count FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:importItems:%'").get()?.count, LIMITS.instanceDaily.importItems);
 });
 
 test('an import header grants a bounded import budget and cannot skip rate limiting', async (ctx) => {
@@ -343,7 +376,7 @@ test('an import header grants a bounded import budget and cannot skip rate limit
   ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   const consume = ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => ({ allowed: false, remaining: 0, retryAfterSeconds: 30 }));
-  const env = { JWT_SECRET: 'strong-test-secret-with-more-than-32-characters' } as Env;
+  const env = { DB: database(ctx).db, JWT_SECRET: crypto.randomUUID() + crypto.randomUUID() } as Env;
   for (const path of ['/api/ciphers/import', '/api/ciphers/abc/attachment/v2', '/api/ciphers/abc/attachment/def', '/api/ciphers']) {
     const response = await handleRequest(new Request(`https://vault.example.test${path}`, {
       method: 'POST', headers: { Authorization: 'Bearer test', 'X-NodeWarden-Import': '1' },
@@ -367,8 +400,24 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
   ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
   ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
   const env = {
-    JWT_SECRET: 'strong-test-secret-with-more-than-32-characters',
-    DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    DB: {
+      prepare: (sql: string) => {
+        const statement: any = {
+          bind: () => statement,
+          first: async () => (/FROM users\b/i.test(sql) ? { status: 'active' } : null),
+          all: async () => ({ success: true, results: [] }),
+          run: async () => ({ success: true, meta: { changes: 0 }, results: [] }),
+        };
+        return statement;
+      },
+      batch: async (statements: any[]) => {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        return results;
+      },
+      withSession() { return this; },
+    },
     NOTIFICATIONS_HUB: { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) },
   } as unknown as Env;
   const request = (body: object) => new Request('https://vault.example.test/api/sends', {
@@ -381,11 +430,16 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
     type: 0, name: enc(1), key: enc(3), text: { text: enc(2) },
     password: clientHash, deletionDate: new Date(Date.now() + 86400000).toISOString(),
   }), env, 'owner');
-  assert.equal(created.status, 200);
+  assert.equal(created.status, 200, await created.clone().text());
   const response = await created.json() as any;
   assert.notEqual(response.password, clientHash);
-  assert.equal((await handleUpdateSend(request({ name: enc(9), password: response.password }), env, 'owner', current!.id)).status, 200);
-  assert.equal(current!.passwordHash, response.password);
+  // Owner responses carry a sentinel, never the stored verifier;
+  // echoing it back on edit means "password unchanged".
+  const verifierAfterCreate = current!.passwordHash;
+  assert.ok(response.password);
+  assert.notEqual(response.password, verifierAfterCreate);
+  assert.equal((await handleUpdateSend(request({ name: enc(9), password: response.password, masterPasswordHash: 'proof-hash' }), env, 'owner', current!.id)).status, 200);
+  assert.equal(current!.passwordHash, verifierAfterCreate);
   assert.equal((await handleAccessSend(request({ password_hash_b64: clientHash }), env, response.accessId)).status, 200);
   assert.equal((await handleAccessSend(request({ password: current!.passwordHash }), env, response.accessId)).status, 400);
   assert.ok('token' in await issueSendAccessToken(env, current!.id, clientHash));
@@ -414,7 +468,7 @@ test('passkey user verification token is single-use and rejects replays', async 
     },
   };
   await db.prepare('CREATE TABLE IF NOT EXISTS used_user_verification_tokens (jti TEXT PRIMARY KEY, user_id TEXT NOT NULL, consumed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)').run();
-  const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const env = { ['JWT_SECRET']: crypto.randomUUID() + crypto.randomUUID() } as Env;
   const userId = crypto.randomUUID();
   const token = await createPasskeyUserVerificationToken(env, userId, 'backup.settings.repair', 'stamp-1');
   const consumeJti = async (jti: string) => {
@@ -439,8 +493,24 @@ test('changing Send passwords revokes existing access and file download tokens',
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
   ctx.mock.method(StorageService.prototype, 'consumeAttachmentDownloadToken', async () => true);
   const env = {
-    JWT_SECRET: 'strong-test-secret-with-more-than-32-characters',
-    DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    DB: {
+      prepare: (sql: string) => {
+        const statement: any = {
+          bind: () => statement,
+          first: async () => (/FROM users\b/i.test(sql) ? { status: 'active' } : null),
+          all: async () => ({ success: true, results: [] }),
+          run: async () => ({ success: true, meta: { changes: 0 }, results: [] }),
+        };
+        return statement;
+      },
+      batch: async (statements: any[]) => {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        return results;
+      },
+      withSession() { return this; },
+    },
     // deep23040: the file blob exists, so access counting proceeds.
     ATTACHMENTS_KV: {
       list: async ({ prefix }: { prefix: string }) => ({

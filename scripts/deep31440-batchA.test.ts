@@ -356,7 +356,7 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=';
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'now','now')",
   ).run(

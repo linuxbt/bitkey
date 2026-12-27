@@ -77,7 +77,7 @@ test('deep1560 Send create refuses non-string password/notes', async () => {
       deletionDate: future, ...extra,
     }),
   });
-  const env = { DB: undefined } as never;
+  const env = { DB: {} } as never; // primaryConsistentDb anchors before validation
   for (const extra of [{ password: 12345 }, { password: true }, { notes: { x: 1 } }, { notes: 7 }]) {
     const res = await handleCreateSend(body(extra), env, 'u1');
     assert.equal(res.status, 400, JSON.stringify(extra));
@@ -158,7 +158,7 @@ test('deep1560 source guards: sync/S3/DO/i18n/vite/clipboard/package', () => {
 
   const vite = read('webapp/vite.config.ts');
   assert.match(vite, /devices\|auth-requests\|webauthn\|accounts\|two-factor\|fill-assist\|web-bootstrap\|v1/);
-  assert.match(vite, /pathname\.replace\(\/\\\/\+\$\/, ''\)/);
+  assert.match(vite, /while \(end > 0 && pathname\[end - 1\] === '\/'\) end -= 1;/); // manual trailing-slash trim
 
   const detail = read('webapp/src/components/vault/VaultDetailView.tsx');
   assert.match(detail, /decUsername \|\| '', \{ secret: false \}/);
@@ -170,6 +170,6 @@ test('deep1560 source guards: sync/S3/DO/i18n/vite/clipboard/package', () => {
   const attachments = read('src/handlers/attachments.ts');
   assert.match(attachments, /if \(metadataChanged\n\s+&& !\(await storage\.saveAttachment/);
   const folders = read('src/handlers/folders.ts');
-  assert.match(folders, /name: body\.name\.trim\(\)/);
-  assert.match(folders, /folder\.name = body\.name\.trim\(\)/);
+  assert.match(folders, /name: folderName\.trim\(\)/);
+  assert.match(folders, /folder\.name = folderName\.trim\(\)/);
 });

@@ -61,6 +61,7 @@ test('date sort numeric, icon timeout detaches, aria, assertive errors', () => {
   assert.match(icon, /current\.loadToken \+= 1/);
   assert.match(read('webapp/src/components/RecoverTwoFactorPage.tsx'), /eye-btn" aria-label=/);
   const toast = read('webapp/src/components/ToastHost.tsx');
-  assert.match(toast, /toast\.type === 'error' \? 'assertive'/);
+  // deep43440 F5: role=alert is its own assertive live region; no nested aria-live.
+  assert.doesNotMatch(toast, /aria-live=/);
   assert.match(toast, /toast\.type === 'error' \? 'alert'/);
 });

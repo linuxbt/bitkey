@@ -18,13 +18,38 @@ function database() {
   sqlite.exec('CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT)');
   const db: any = { prepare(sql: string) {
     let values: any[] = [];
-    const stmt = {
+    const stmt: any = { sql,
       bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+      async run() {
+        if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          return { success: true, results, meta: { changes: results.length } };
+        }
+        return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+      },
     };
     return stmt;
+  },
+  _batchQueue: Promise.resolve(),
+  async batch(statements: any[]) {
+    const runBatch = async () => {
+    sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const statement of statements) {
+        // D1 batch returns rows for SELECTs; mirror that.
+        results.push(/^\s*SELECT\b/i.test(statement.sql ?? '')
+          ? await statement.all() : await statement.run());
+      }
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    };
+    const queued = this._batchQueue.then(runBatch, runBatch);
+    this._batchQueue = queued.catch(() => undefined);
+    return queued;
   } };
   return { sqlite, db };
 }
@@ -61,7 +86,7 @@ test('anonymous device checks never disclose an email association and owners can
   const env = { DB: db, JWT_SECRET: 's'.repeat(40) } as Env;
   const email = 'owner@example.test';
   sqlite.exec(`INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at)
-    VALUES('owner','owner@example.test','hash','key',1,6,32,4,'stamp','now','now')`);
+    VALUES('owner','owner@example.test','hash','key',1,6,256,4,'stamp','now','now')`);
   const storage = new StorageService(db);
   await storage.upsertDevice('owner', 'known', 'Client', 14);
   const query = ctx.mock.method(db, 'prepare');
@@ -191,13 +216,15 @@ test('ordinary YubiKey login cannot bootstrap global validation credentials', as
 
 test('equivalent domain write requires master password proof', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
+  await ensureStorageSchema(db);
+  sqlite.exec(`INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at)
+    VALUES('domain-owner','d@example.test','stored','key',1,6,256,4,'stamp','now','now')`);
   const { handleUpdateDomains } = await import('../src/handlers/domains');
   const user = { id: 'domain-owner', email: 'd@example.test', status: 'active', masterPasswordHash: 'stored' } as User;
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'getUserDomainSettings', async () => ({
     equivalentDomains: [], customEquivalentDomains: [], excludedGlobalEquivalentDomains: [],
   }));
-  const save = ctx.mock.method(StorageService.prototype, 'saveUserDomainSettings', async () => {});
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'good-hash');
   const env = { DB: db } as Env;
@@ -206,9 +233,9 @@ test('equivalent domain write requires master password proof', async ctx => {
   }), env, user.id);
   assert.equal((await put({ equivalentDomains: [['youtube.com', 'attacker.com']] })).status, 400);
   assert.equal((await put({ equivalentDomains: [['a.com', 'b.com']], masterPasswordHash: 'bad' })).status, 400);
-  assert.equal(save.mock.callCount(), 0);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM domain_settings').get() as any).n, 0);
   assert.equal((await put({ equivalentDomains: [['a.com', 'b.com']], masterPasswordHash: 'good-hash' })).status, 200);
-  assert.equal(save.mock.callCount(), 1);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM domain_settings').get() as any).n, 1);
 });
 
 test('chunked multipart body is cut off at the limit without full buffering', async () => {

@@ -12,12 +12,19 @@ test('vault row cap trigger rejects oversize cipher row, allows shrink', async (
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
   });
-  await ensureStorageSchema({ prepare } as unknown as D1Database);
-  sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('u','u@example.test','v','k',0,600000,'s','now','now')").run();
+  const db: any = { prepare, async batch(statements: any[]) { const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN'); try { const results = []; for (const statement of statements) results.push(await statement.run()); if (!nestedTx) sqlite.exec('COMMIT'); return results; } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; } } };
+  await ensureStorageSchema(db);
+  sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at) VALUES('u','u@example.test','v','k',1,6,256,4,'s','now','now')").run();
   const big = 'x'.repeat(LIMITS.storage.maxVaultRowBytes + 1);
   assert.throws(() => sqlite.prepare("INSERT INTO ciphers(id,user_id,type,data,created_at,updated_at) VALUES('c','u',1,?,'now','now')").run(big), /Vault data quota/);
   sqlite.prepare("INSERT INTO ciphers(id,user_id,type,data,created_at,updated_at) VALUES('c','u',1,'{}','now','now')").run();
@@ -46,6 +53,7 @@ test('prune registry: forged future archive cannot delete registered history', a
     const pathname = decodeURIComponent(new URL(String(input)).pathname);
     if (init.method === 'PROPFIND') return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${listing}</multistatus>`, { status: 207 });
     if (init.method === 'DELETE') { deleted.push(pathname.slice(1)); return new Response(null, { status: 204 }); }
+    if (init.method === 'HEAD') return deleted.includes(pathname.slice(1)) ? new Response(null, { status: 404 }) : new Response(null, { status: 200, headers: { 'Content-Length': '10' } });
     return new Response(null, { status: 405 });
   });
   const record = createBackupDestinationRecord('webdav', 0);

@@ -148,7 +148,11 @@ test('H6: locale values say Bitkey in all 11 locales, keys unchanged', () => {
   const locales = ['en', 'zh-CN', 'zh-TW', 'de', 'es', 'fi', 'fr', 'it', 'ja', 'ru', 'sv'];
   for (const locale of locales) {
     const text = read(`webapp/src/lib/i18n/locales/${locale}.ts`);
-    assert.doesNotMatch(text, /NodeWarden/, locale);
+    // The legacy NodeWarden export-format name is the one allowed
+    // value; every other value says Bitkey.
+    const withoutFormatName = text.split('\n')
+      .filter((line) => !line.includes('"txt_export_json_attachments_warning"')).join('\n');
+    assert.doesNotMatch(withoutFormatName, /NodeWarden/, locale);
     assert.match(text, /Bitkey/, locale);
     // Key names keep the nodewarden spelling.
     assert.match(text, /"txt_loading_nodewarden":/, locale);

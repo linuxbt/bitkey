@@ -396,6 +396,13 @@ export function sanitizeResponseDate(value: unknown, fallback: string = RESPONSE
         : new Date(parsed).toISOString();
     }
   }
+  // An explicitly empty fallback is the caller's "no fallback"
+  // sentinel (Send response dates map it to null / the next
+  // fallback in the chain); substituting the epoch placeholder
+  // here short-circuited that chain, so a garbage updatedAt never
+  // fell back to createdAt and a garbage expirationDate rendered
+  // as 1970 instead of null.
+  if (fallback === '') return '';
   const fallbackMs = epochDateMs(fallback);
   if (fallbackMs !== null) return new Date(fallbackMs).toISOString();
   return typeof fallback === 'string' && !Number.isNaN(Date.parse(fallback))

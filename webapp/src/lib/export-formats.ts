@@ -495,7 +495,14 @@ async function mapCipherPlain(
   // unwraps) get one retry with the item key stripped, so
   // getCipherKeyParts falls back to the user key. Only a clean
   // retry wins; otherwise the original failures stand.
-  if (cipher.key) {
+  // Exception: when the item's content lives only in the sealed
+  // blob (no outer fields), stripping the key makes the retry
+  // "succeed" as a blank item — an unauthentic/damaged blob then
+  // exported silently instead of aborting. That shape must keep
+  // the original failure (the sealed retry below cannot rescue a
+  // blob that does not expand either).
+  const contentOnlyInBlob = cipher.data != null && !hasOuterCipherContent(cipher);
+  if (cipher.key && !contentOnlyInBlob) {
     const userKeyFailures: string[] = [];
     const userKeyRetry = await mapCipherPlainOnce(
       { ...cipher, key: null }, userEnc, userMac, userKeyFailures);

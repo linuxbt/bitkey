@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,6 +29,12 @@ import type { Env } from '../src/types';
 // ML: large-field length caps (folder/send/attachment/cipher key) and
 //    imported attachment metadata whitelist + validation.
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:loop4-sensitive-delete-send:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update(`batch4:loop4-sensitive-delete-send:jwt`).digest('hex');
 const OWNER = 'owner';
 const RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 const enc = (seed: number) =>
@@ -39,7 +46,18 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -56,9 +74,9 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = fixtureKey('account');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
     OWNER, 'owner@example.test',
     await sealAccountSecret('JBSWY3DPEHPK3PXP', accountKey, OWNER, 'totp_secret'),
@@ -78,7 +96,7 @@ async function fixture(ctx: test.TestContext) {
   };
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(40),
+    JWT_SECRET: fixtureJwt(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     ATTACHMENTS_KV: kv,
     NOTIFICATIONS_HUB: {
@@ -217,10 +235,11 @@ test('M: Send remove-password/remove-auth/change-password require proof; ordinar
   res = await handleRemoveSendAuth(f.req(undefined, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 400);
   assert.equal(Number(f.sendRow('s1').auth_type), 1);
-  // Update-path bypasses: empty-string password, authType downgrade,
-  // and a fresh password all demand proof.
+  // Update-path bypasses: authType downgrade and a fresh password
+  // demand proof. (An empty-string password means "unchanged", like
+  // null — asserted with the session-only edits below.)
   const newHash = Buffer.alloc(32, 9).toString('base64');
-  for (const body of [{ password: '' }, { authType: 2 }, { password: newHash }]) {
+  for (const body of [{ authType: 2 }, { password: newHash }]) {
     res = await handleUpdateSend(f.req(body, 'PUT'), f.env, OWNER, 's1');
     assert.equal(res.status, 400, JSON.stringify(body));
     assert.equal(f.sendRow('s1').password_hash, '$seeded-verifier');
@@ -233,6 +252,12 @@ test('M: Send remove-password/remove-auth/change-password require proof; ordinar
   res = await handleUpdateSend(f.req({ password: null, disabled: true }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
   assert.equal(f.sendRow('s1').password_hash, '$seeded-verifier');
+  // Empty-string password is "unchanged" too: it must not strip the
+  // password/authType on an ordinary session-only edit.
+  res = await handleUpdateSend(f.req({ password: '' }, 'PUT'), f.env, OWNER, 's1');
+  assert.equal(res.status, 200);
+  assert.equal(f.sendRow('s1').password_hash, '$seeded-verifier');
+  assert.equal(Number(f.sendRow('s1').auth_type), 1);
   // Change with proof works and rotates the recovery code.
   res = await handleUpdateSend(f.req({ password: newHash, ...PROOF }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
@@ -285,7 +310,7 @@ test('ML: large-field caps on folder, send, attachment metadata', async (ctx) =>
   assert.equal(res.status, 400);
 });
 
-test('ML: imported attachment metadata is whitelisted and validated', async (ctx) => {
+test('ML: imported attachment metadata is stripped and counted, never stored', async (ctx) => {
   const f = await fixture(ctx);
   const res = await handleCiphersImport(f.req({
     folders: [{ name: enc(9) }],
@@ -303,12 +328,13 @@ test('ML: imported attachment metadata is whitelisted and validated', async (ctx
     }],
   }), f.env, OWNER);
   assert.equal(res.status, 200);
+  // Attachment blobs are not part of this import, so metadata is
+  // stripped entirely (no phantom attachments) and the drop is
+  // reported in the nested-skip count instead of silent success.
+  assert.equal(res.headers.get('X-Import-Skipped-Nested-Entries'), '1');
   const row = f.sqlite.prepare('SELECT data FROM ciphers').get() as any;
   const data = JSON.parse(row.data);
-  assert.deepEqual(data.attachments, [
-    { id: 'keep-1', fileName: enc(3), key: enc(4), size: '123', object: 'attachment' },
-    { id: 'bad-size', fileName: enc(3), key: enc(4), size: '0', object: 'attachment' },
-  ]);
+  assert.equal(data.attachments, undefined);
   assert.equal(data.attachments2, undefined);
   const folder = f.sqlite.prepare('SELECT name FROM folders').get() as any;
   assert.equal(folder.name, enc(9));

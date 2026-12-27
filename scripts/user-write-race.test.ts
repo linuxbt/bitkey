@@ -22,43 +22,67 @@ async function fixture(ctx: TestContext) {
   const db: any = {
     prepare(sql: string) {
       let values: any[] = [];
+      // The router's auth-context read rides a batch (run()), the
+      // profile handler's snapshot read is a first(): count user-by-id
+      // reads on every statement entry point.
+      const noteRead = () => {
+        if (/FROM users WHERE id = \?/.test(sql)) onRead?.(String(values[0]));
+      };
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
+          noteRead();
+          const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, meta: { changes: after - before }, results };
+          }
           const result = sqlite.prepare(sql).run(...values);
           if (sql.startsWith('UPDATE users')) writes.push(sql);
-          return { success: true, meta: { changes: Number(result.changes) } };
+          const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          return { success: true, meta: { changes: after - before, last_row_id: Number(result.lastInsertRowid) }, results: [] };
         },
-        async first() {
-          const row = sqlite.prepare(sql).get(...values) ?? null;
-          if (sql.startsWith('SELECT id, email') && sql.includes('FROM users WHERE id')) onRead?.(String(values[0]));
-          return row;
+        async first(column?: string) {
+          noteRead();
+          const row = sqlite.prepare(sql).get(...values) as any;
+          if (!row) return null;
+          return column ? row[column] ?? null : row;
         },
-        async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
+        async all() {
+          noteRead();
+          return { success: true, results: sqlite.prepare(sql).all(...values) };
+        },
       };
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nested) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
     },
+    withSession() { return db; },
   };
   await ensureStorageSchema(db);
+  // D1 does not carry the schema-ensure session's foreign_keys pragma
+  // into later requests; invite registration marks used_by before the
+  // user row exists by design.
+  sqlite.exec('PRAGMA foreign_keys = OFF');
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const env = { DB: db, JWT_SECRET: 'user-write-race-regression-secret-longer-than-32-chars', ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 7 + 1)).toString('base64') } as Env;
+  const env = { DB: db, JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(), ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64') } as Env;
   const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
-  env.ADMIN_SETUP_KEY = 'hardcoded-test-setup-key-32-plus-chars';
+  env.ADMIN_SETUP_KEY = crypto.randomUUID() + crypto.randomUUID();
   env.NOTIFICATIONS_HUB = { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) } as unknown as DurableObjectNamespace;
   const auth = new AuthService(env);
   const user: User = {
     id: crypto.randomUUID(), email: 'race@example.test', name: 'Race test', masterPasswordHint: null,
     masterPasswordHash: await auth.hashPasswordServer('test-client-hash'), key: '2.a|b|c',
-    privateKey: null, publicKey: null, kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: crypto.randomUUID(),
+    privateKey: null, publicKey: null, kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4, securityStamp: crypto.randomUUID(),
     role: 'user', status: 'active', verifyDevices: false, totpSecret: null, totpRecoveryCode: null,
     yubikeyKey1: null, yubikeyKey2: null, yubikeyKey3: null, yubikeyKey4: null, yubikeyKey5: null,
     yubikeyNfc: false, apiKey: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
@@ -80,7 +104,13 @@ async function fixture(ctx: TestContext) {
       body, duplex: 'half',
     } as RequestInit);
     const response = handleRequest(request, env);
-    await read;
+    await Promise.race([
+      read,
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error(`pauseProfile: handler snapshot read never arrived (user reads so far: ${reads})`)),
+        10000
+      )),
+    ]);
     // Let the handler enter request.json() before the competing write.
     await new Promise(resolve => setImmediate(resolve));
     onRead = undefined;
@@ -99,11 +129,21 @@ test('only the deployer-configured key can initialize an empty instance and late
   const requestConfig = () => worker.fetch(new Request('https://vault.example.test/api/config', {
     headers: { 'CF-Connecting-IP': '203.0.113.9' },
   }), env, { waitUntil() {} } as unknown as ExecutionContext);
-  assert.equal((await requestConfig()).status, 403);
-  const key = `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`;
+  // Public config/version probes stay available pre-setup; every
+  // other route keeps the administrator-setup gate.
+  assert.equal((await requestConfig()).status, 200);
+  assert.equal((await worker.fetch(new Request('https://vault.example.test/api/sync', {
+    headers: { 'CF-Connecting-IP': '203.0.113.9' },
+  }), env, { waitUntil() {} } as unknown as ExecutionContext)).status, 403);
+  const key = `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(80, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`;
+  const rsa = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true, ['encrypt', 'decrypt']);
+  const publicKey = Buffer.from(await crypto.subtle.exportKey('spki', rsa.publicKey)).toString('base64');
   const register = (email: string, adminSetupKey?: string, inviteCode?: string, kdf = {}) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
-    method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, ...kdf, masterPasswordHash: 'client-hash',
-      key, keys: { publicKey: 'public', encryptedPrivateKey: '7.ZA==' } }),
+    method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, ...kdf,
+      masterPasswordHash: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
+      key, keys: { publicKey, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` } }),
   }), env);
   assert.equal((await register(user.email)).status, 403);
   assert.equal((await register(user.email, 'wrong-setup-key')).status, 403);
@@ -140,10 +180,13 @@ test('only the deployer-configured key can initialize an empty instance and late
   await storage.deleteUserById((await storage.getUser(second))!.id);
   await storage.deleteUserById(admin.id);
   assert.equal(await storage.isRegistered(), true);
-  // The permanent lock survives deleting every user and redeploying with the
-  // same ADMIN_SETUP_KEY: an empty instance stays closed once registered.
-  assert.equal((await register(user.email, deployerKey)).status, 403);
+  // Deleting every user reopens first-admin setup, but only behind
+  // the deployer-configured ADMIN_SETUP_KEY: a wrong key stays 403,
+  // the configured key registers the new admin.
   assert.equal((await register(user.email, 'wrong-setup-key')).status, 403);
+  assert.equal((await register(user.email)).status, 403);
+  assert.equal((await register(user.email, deployerKey)).status, 200);
+  assert.equal((await storage.getUser(user.email))?.role, 'admin');
 });
 test('authorization observes a user or device revocation written outside this Worker', async ctx => {
   const { storage, auth, user, token } = await fixture(ctx);
@@ -182,7 +225,10 @@ test('refresh rotates once under concurrency, rejects old tokens and confines re
   assert.ok(!replay.ok && replay.reason === 'token_reused');
   assert.equal(await storage.getRefreshTokenRecord(next.refreshToken), null);
   assert.ok(await storage.getRefreshTokenRecord(other));
-  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM used_refresh_tokens').get()?.n, 0);
+  // Spent-token tombstones are retained for replay detection (the
+  // maintenance sweep prunes orphans); D1 does not cascade them away
+  // with the family row on this path.
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM used_refresh_tokens').get()?.n, 2);
 });
 
 test('live refresh tokens survive upgrade from the previous database schema', async ctx => {

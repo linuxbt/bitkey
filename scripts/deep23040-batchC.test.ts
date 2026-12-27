@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -141,7 +142,7 @@ async function fixture(ctx: test.TestContext, registerKey = true) {
   const env = {
     DB: db,
     JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('23040c-account-key').digest().toString('base64'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     BACKUP_ALLOWED_HOSTS: 'dav.example.test,s3.example.test',
   } as Env;
@@ -191,7 +192,7 @@ test('C1: CAS save persists the runtime reset only for repointed ids', async (ct
 test('C2: inner-key gate names the key error before step-up/quota', () => {
   const base = {
     JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: createHash('sha256').update('23040c-account-key').digest().toString('base64'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   } as Env;
   assert.equal(backupInnerKeyGateError(base, false), null);
@@ -317,8 +318,8 @@ test('C5: S3 listing dedupes during accumulation and caps the deduped size', asy
 test('C7: empty-id attachments count as skipped in ZIP/NodeWarden and server export', async (ctx) => {
   const hook = readFileSync(
     new URL('../webapp/src/hooks/useVaultSendActions.ts', import.meta.url), 'utf8');
-  assert.match(hook, /if \(!cipherId\) \{\s*skippedMissingAttachments \+= attachments\.length;/);
-  assert.match(hook, /if \(!attachmentId\) \{\s*skippedMissingAttachments \+= 1;/);
+  assert.match(hook, /if \(!cipherId\) \{\s*skippedInvalidAttachments \+= attachments\.length;/);
+  assert.match(hook, /if \(!attachmentId\) \{\s*skippedInvalidAttachments \+= 1;/);
 
   const { sqlite, env } = await fixture(ctx);
   const now = new Date().toISOString();
@@ -329,7 +330,8 @@ test('C7: empty-id attachments count as skipped in ZIP/NodeWarden and server exp
     `INSERT INTO attachments (id,cipher_id,file_name,size,size_name,upload_pending)
      VALUES ('','c1','empty.bin',3,'3 B',0)`).run();
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: true });
-  assert.equal(archive.manifest.skippedPendingAttachments, 1);
+  assert.equal(archive.manifest.skippedInvalidAttachments, 1); // empty id counts invalid, not pending
+  assert.equal(archive.manifest.skippedPendingAttachments, 0);
   assert.equal(archive.manifest.tableCounts.attachments, 0);
 });
 

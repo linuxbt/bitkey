@@ -194,7 +194,7 @@ test('deep18240-2: sendToResponse sanitizes dates, numbers and type', () => {
   assert.equal(valid.maxAccessCount, 5);
   assert.equal(valid.accessCount, 2);
   assert.equal(valid.authType, 1);
-  assert.equal(valid.expirationDate, '2027-01-01T00:00:00+00:00', 'valid date byte-identical');
+  assert.equal(valid.expirationDate, '2027-01-01T00:00:00.000Z', 'valid date canonicalized to ISO-Z');
   assert.equal(valid.deletionDate, '2027-01-02T00:00:00.000Z');
   assert.equal(valid.revisionDate, '2026-01-02T00:00:00.000Z');
 
@@ -272,15 +272,15 @@ test('deep18240-2: sendToResponse sanitizes dates, numbers and type', () => {
 test('deep18240-2: sync isolates non-EncString Sends, list/get keep them', async (ctx) => {
   const f = await fixture(ctx);
   const deletion = inDays(7);
-  f.seedSend('good', deletion);
-  f.seedSend('bad-name', deletion, { name: 'plain name' });
-  f.seedSend('bad-key', deletion, { key: 'plain key' });
-  f.seedSend('bad-text', deletion, { data: { text: 'plain text', hidden: false } });
-  f.seedSend('bad-file', deletion, {
+  f.seedSend('11111111-1111-4111-8111-111111111111', deletion);
+  f.seedSend('22222222-2222-4222-8222-222222222222', deletion, { name: 'plain name' });
+  f.seedSend('33333333-3333-4333-8333-333333333333', deletion, { key: 'plain key' });
+  f.seedSend('44444444-4444-4444-8444-444444444444', deletion, { data: { text: 'plain text', hidden: false } });
+  f.seedSend('55555555-5555-4555-8555-555555555555', deletion, {
     type: 1, data: { fileName: 'plain.txt', id: 'f1', size: 5, sizeName: '5 Bytes' },
   });
-  f.seedSend('notes-plain', deletion, { notes: 'plain notes' });
-  f.seedSend('bad-type', deletion, { type: 9 });
+  f.seedSend('66666666-6666-4666-8666-666666666666', deletion, { notes: 'plain notes' });
+  f.seedSend('77777777-7777-4777-8777-777777777777', deletion, { type: 9 });
 
   assert.equal(isSendSyncCompatible(makeSend()), true);
   assert.equal(isSendSyncCompatible(makeSend({ name: 'plain' })), false);
@@ -296,9 +296,9 @@ test('deep18240-2: sync isolates non-EncString Sends, list/get keep them', async
   assert.equal(syncRes.status, 200);
   const syncBody: any = await syncRes.json();
   const syncIds = new Set(syncBody.sends.map((send: any) => send.id));
-  assert.deepEqual(syncIds, new Set(['good', 'notes-plain', 'bad-type']));
-  assert.equal(syncBody.sends.find((send: any) => send.id === 'notes-plain').notes, null);
-  assert.equal(syncBody.sends.find((send: any) => send.id === 'bad-type').type, 0);
+  assert.deepEqual(syncIds, new Set(['11111111-1111-4111-8111-111111111111', '66666666-6666-4666-8666-666666666666', '77777777-7777-4777-8777-777777777777']));
+  assert.equal(syncBody.sends.find((send: any) => send.id === '66666666-6666-4666-8666-666666666666').notes, null);
+  assert.equal(syncBody.sends.find((send: any) => send.id === '77777777-7777-4777-8777-777777777777').type, 0);
   assert.equal(f.one('SELECT COUNT(*) AS n FROM sends').n, 7, 'isolation never deletes rows');
 
   const listRes = await handleGetSends(
@@ -308,7 +308,7 @@ test('deep18240-2: sync isolates non-EncString Sends, list/get keep them', async
   assert.equal(listBody.data.length, 7, 'owner list keeps legacy rows for repair');
 
   const getRes = await handleGetSend(
-    new Request('https://vault.test/api/sends/bad-name'), f.env, OWNER, 'bad-name');
+    new Request('https://vault.test/api/sends/22222222-2222-4222-8222-222222222222'), f.env, OWNER, '22222222-2222-4222-8222-222222222222');
   assert.equal(getRes.status, 200);
   assert.equal((await getRes.json() as any).name, 'plain name');
 });

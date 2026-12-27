@@ -119,9 +119,10 @@ test('compat DELETE reads the cipher once and deletes with audit + revision', as
     f.env, 'owner', 'cipher-1'
   );
   assert.equal(res.status, 200);
-  // getCipher + bulk-budget batch + final write batch. Before:
-  // getCipher + budget + getCipher again + save + revision + audit.
-  assert.equal(f.trips(), 3);
+  // getCipher + its attachments read + bulk-budget batch + final
+  // write batch. Before: getCipher + budget + getCipher again +
+  // save + revision + audit.
+  assert.equal(f.trips(), 4);
   assert.ok(f.sqlite.prepare("SELECT deleted_at FROM ciphers WHERE id='cipher-1'").get().deleted_at);
   assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action='cipher.delete.soft'").get().n, 1);
   assert.ok(f.sqlite.prepare("SELECT revision_date FROM user_revisions WHERE user_id='owner'").get().revision_date);
@@ -142,9 +143,10 @@ test('bulk soft delete chunks + revision + audit share one batch', async (ctx) =
     f.env, 'owner'
   );
   assert.equal(res.status, 204);
-  // getCiphersByIds + bulk-budget batch + write batch (chunk +
-  // revision + audit).
-  assert.equal(f.trips(), 3, `bulk delete trips=${f.trips()}`);
+  // getCiphersByIds + bulk-budget batch + chunk update batch +
+  // revision/audit batch (the revision bump is gated on the chunk
+  // actually changing rows, so it cannot ride the same batch).
+  assert.equal(f.trips(), 4, `bulk delete trips=${f.trips()}`);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers WHERE deleted_at IS NOT NULL').get().n, 2);
   assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action='cipher.delete.soft.bulk'").get().n, 1);
 });
@@ -164,7 +166,18 @@ test('auth context user + device share one batch round trip', async (ctx) => {
 test('sync bootstrap and vault payload are one batch each; response is no-store', async (ctx) => {
   const f = await fixture(ctx);
   const storage = new StorageService(f.db);
-  await storage.saveCipher(cipher({ deletedAt: '2026-01-02T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' }));
+  // Recent trash date: sync drops items past the trash retention
+  // window, so a fixed old date would age out of the payload.
+  const trashedAt = new Date().toISOString();
+  // Sync drops legacy non-UUID ids and non-canonical EncStrings
+  // (they break strict clients' whole sync parse), so the trashed
+  // cipher carries a UUID id and canonical encrypted fields.
+  const enc = `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(32, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`;
+  await storage.saveCipher(cipher({
+    id: '11111111-1111-4111-8111-111111111111',
+    name: enc, login: { username: enc },
+    deletedAt: trashedAt, updatedAt: trashedAt,
+  }));
   await storage.updateRevisionDate('owner');
   markAccountPasskeySchemaReady(f.db);
   f.resetTrips();
@@ -174,7 +187,7 @@ test('sync bootstrap and vault payload are one batch each; response is no-store'
   f.resetTrips();
   const vault = await storage.getSyncVaultData('owner', { excludeSends: false, excludeDomains: false });
   assert.equal(vault.ciphers.length, 1);
-  assert.equal(vault.ciphers[0].deletedAt, '2026-01-02T00:00:00.000Z');
+  assert.equal(vault.ciphers[0].deletedAt, trashedAt);
   assert.equal(f.trips(), 1, 'ciphers+folders+sends+attachments+domains in one batch');
 
   const user = await storage.getUserById('owner');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -38,6 +39,12 @@ import type { Env } from '../src/types';
 //     trust-only batch removal folded into one untrust call (step-up
 //     codes are single-use and cannot be replayed per device).
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:loop2-quiesce-device-trust:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update(`batch4:loop2-quiesce-device-trust:jwt`).digest('hex');
 const OWNER = 'owner';
 const RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 const RESTORE_PATHS = ['/api/admin/backup/import', '/api/admin/backup/remote/restore'];
@@ -49,7 +56,18 @@ async function fixture(ctx: test.TestContext) {
   sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER)');
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -66,9 +84,9 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = fixtureKey('account');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
     OWNER, 'owner@example.test',
     await sealAccountSecret('JBSWY3DPEHPK3PXP', accountKey, OWNER, 'totp_secret'),
@@ -76,7 +94,7 @@ async function fixture(ctx: test.TestContext) {
   );
   const env = {
     DB: db,
-    JWT_SECRET: 'loop2-test-jwt-secret-at-least-32-chars-long',
+    JWT_SECRET: fixtureJwt(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
@@ -182,8 +200,10 @@ test('M1: quiesce default-denies every enumerated write route, exempting only re
   assert.notEqual((await handleRequest(f.req('/api/config', 'GET'), f.env)).status, 503);
   assert.equal((await handleRequest(f.req('/api/devices/untrust', 'OPTIONS'), f.env)).status, 204);
 
-  // Once the lease lifts, the same alias write is no longer quiesce-blocked.
+  // Once the lease lifts, the same alias write is no longer quiesce-blocked
+  // (the quiesce answer is cached per database for 1s, so wait it out).
   f.setQuiesce(false);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.notEqual((await handleRequest(f.req('/devices/untrust', 'POST', {}), f.env)).status, 503);
 });
 
@@ -204,6 +224,8 @@ test('M1: scheduled trash and expired-Send purges pause during quiesce, then dra
   assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS n FROM sends').get() as any).n, 1);
 
   f.setQuiesce(false);
+  // Quiesce answer is cached per database for 1s; wait it out.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(await purgeExpiredTrash(f.env), 1);
   assert.equal(await purgeAllExpiredSends(f.env), 1);
   assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers').get() as any).n, 0);

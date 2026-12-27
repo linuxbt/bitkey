@@ -45,7 +45,7 @@ test('deep1320 dec*/proof fields are stripped at any depth on storage', () => {
   assert.equal(cipher.type, 1);
   assert.equal(cipher.login.autofillOnPageLoad, true);
   assert.equal(cipher.login.passwordRevisionDate, null);
-  assert.equal(cipher.login.uris[0].match, 3);
+  assert.equal(cipher.login.uris[0].match, null); // deep3480: non-integer match nulls (strict enum)
   assert.equal(cipher.fields[0].type, 1);
   assert.equal(cipher.fields[0].linkedId, null);
   assert.equal(cipher.passwordHistory[0].lastUsedDate, null);
@@ -73,7 +73,7 @@ test('deep1320 response passthrough drops aliases/attachments2/dec/proof', () =>
 });
 
 test('deep1320 CSV quote only opens at field start', () => {
-  const rows = parseCsv('name,password\nsite,"a""b,c"\nother,x"y,z\n');
+  const rows = parseCsv('name,password,extra\nsite,"a""b,c",e\nother,x"y,z\n'); // extra column: over-wide rows now throw
   assert.equal(rows[0].password, 'a"b,c');
   assert.equal(rows[1].password, 'x"y');
   const raw = parseCsvRows('a,b\n"x,y",p"q,r\n');

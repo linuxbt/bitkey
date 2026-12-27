@@ -49,29 +49,55 @@ const inDays = (days: number) => new Date(Date.now() + days * DAY).toISOString()
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
+  // D1-faithful statement mock: batch()/run() surface RETURNING and
+  // SELECT rows in `results`, and meta.changes counts trigger writes
+  // too (total_changes delta), matching production D1.
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
-    first: async () => sqlite.prepare(sql).get(...values) ?? null,
+    run: async () => {
+      const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      const info = sqlite.prepare(sql).run(...values);
+      const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+      return {
+        success: true,
+        meta: { changes: after - before, last_row_id: Number(info.lastInsertRowid) },
+        results: [],
+      };
+    },
+    first: async (column?: string) => {
+      const row = sqlite.prepare(sql).get(...values) as any;
+      if (!row) return null;
+      return column ? row[column] ?? null : row;
+    },
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nested) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) {
+        if (!nested) sqlite.exec('ROLLBACK');
+        throw error;
+      }
     },
+    withSession() { return { prepare, batch: db.batch, getBookmark: () => null }; },
   };
   await ensureStorageSchema(db);
   // RateLimitService caches table readiness process-wide; a fresh
   // in-memory DB per test needs the table created explicitly.
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
@@ -85,7 +111,7 @@ async function fixture(ctx: test.TestContext) {
   };
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(48),
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     // Stale blob reads: get always misses, so only the D1 claim can
     // stop a second upload from overwriting the first.
@@ -282,17 +308,18 @@ test('M3: cipher reprompt removal and key rewrite require proof', async (ctx) =>
     login: { username: enc(2), password: enc(4) },
   };
 
-  // reprompt 1 -> 0 (either alias, any non-1 value) and key rewrites
-  // are refused session-only; nothing lands.
-  for (const body of [
-    { ...base, reprompt: 0 },
-    { ...base, Reprompt: 0 },
-    { ...base, reprompt: false },
-    { ...base, reprompt: 2 },
-  ]) {
+  // reprompt 1 -> 0 (either alias) is refused session-only with Web
+  // Vault guidance; non-integer values are rejected outright by the
+  // strict reprompt validation. Either way nothing lands.
+  for (const [body, pattern] of [
+    [{ ...base, reprompt: 0 }, /Web Vault/],
+    [{ ...base, Reprompt: 0 }, /Web Vault/],
+    [{ ...base, reprompt: false }, /reprompt must be the integer 0 or 1/],
+    [{ ...base, reprompt: 2 }, /reprompt must be the integer 0 or 1/],
+  ] as const) {
     const res = await handleUpdateCipher(f.req(body, 'PUT'), f.env, OWNER, 'c1');
     assert.equal(res.status, 400, JSON.stringify(body));
-    assert.match((await res.json() as any).message, /Web Vault/);
+    assert.match((await res.json() as any).message, pattern);
   }
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').reprompt, 1);
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').key, enc(3));

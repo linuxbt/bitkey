@@ -91,16 +91,53 @@ async function fixture(ctx: TestContext) {
     CREATE TABLE domain_settings(user_id TEXT PRIMARY KEY, equivalent_domains TEXT, custom_equivalent_domains TEXT, excluded_global_equivalent_domains TEXT);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);
     CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER);
+    CREATE TABLE user_revisions(user_id TEXT PRIMARY KEY, revision_date TEXT, revision_stamp INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE users(id TEXT PRIMARY KEY, email TEXT, status TEXT, role TEXT, name TEXT,
+      master_password_hash TEXT, master_password_hint TEXT, key TEXT, private_key TEXT, public_key TEXT,
+      kdf_type INTEGER, kdf_iterations INTEGER, kdf_memory INTEGER, kdf_parallelism INTEGER,
+      security_stamp TEXT, totp_secret TEXT, totp_recovery_code TEXT, verify_devices INTEGER,
+      yubikey_key1 TEXT, yubikey_key2 TEXT, yubikey_key3 TEXT, yubikey_key4 TEXT, yubikey_key5 TEXT,
+      yubikey_nfc INTEGER, api_key TEXT, account_signatures TEXT, user_key_id TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE audit_logs(id TEXT PRIMARY KEY, actor_user_id TEXT, action TEXT, category TEXT, level TEXT, target_type TEXT, target_id TEXT, metadata TEXT, created_at TEXT);
+    CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO users(id, email, status, role, security_stamp) VALUES
+      ('00000000-0000-4000-8000-000000000001', 'owner@example.test', 'active', 'user', 'stamp'),
+      ('00000000-0000-4000-8000-000000000002', 'other@example.test', 'active', 'user', 'stamp');
   `);
   const db: any = {
-    batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),
+    async batch(statements: { run(): Promise<unknown> }[]) {
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        if (!nested) sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
+    },
+    withSession() { return db; },
     prepare(sql: string) {
       let values: any[] = [];
       const statement = {
         bind(...bound: any[]) { values = bound; return statement; },
-        async run() { const result = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+        async run() {
+          const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+            return { success: true, meta: { changes: after - before }, results };
+          }
+          const result = sqlite.prepare(sql).run(...values);
+          const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          return { success: true, meta: { changes: after - before, last_row_id: Number(result.lastInsertRowid) }, results: [] };
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
-        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async first(column?: string) {
+          const row = sqlite.prepare(sql).get(...values) as any;
+          if (!row) return null;
+          return column ? row[column] ?? null : row;
+        },
       };
       return statement;
     },
@@ -108,7 +145,7 @@ async function fixture(ctx: TestContext) {
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => revision);
   // Permanent delete takes master-password + step-up proof (no 2FA here).
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({
-    id: owner, email: 'owner@example.test', status: 'active', masterPasswordHash: 'verifier',
+    id: owner, email: 'owner@example.test', status: 'active', masterPasswordHash: 'verifier', securityStamp: 'stamp',
   } as any));
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
@@ -119,6 +156,8 @@ async function fixture(ctx: TestContext) {
   const notifications: any[] = [];
   const env: any = {
     DB: db,
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
     ATTACHMENTS: { delete: async (key: string) => { deletedBlobs.push(key); } },
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
@@ -257,7 +296,9 @@ test('cipher writes normalize blank optional passkey metadata without accepting 
       ...body, login: { fido2Credentials: [{ ...credential, [key]: value }] },
     });
     assert.equal(rejected.status, 400);
-    assert.match(await rejected.text(), new RegExp(`FIDO2 credential ${key} must be an encrypted string`));
+    assert.match(await rejected.text(), key === 'keyValue'
+      ? /FIDO2 credential is missing required field keyValue/
+      : new RegExp(`FIDO2 credential ${key} must be an encrypted string`));
   }
 });
 
@@ -303,12 +344,25 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
     username: null, uris: [{ uri, uriChecksum: checksum, match: 3, extra: 1 }], fido2Credentials: null,
   });
   count = 1;
+  // Sync reads passkeys from the same snapshot batch, not the count
+  // helper: enrol a twoFactor credential row to flip the profile.
+  f.sqlite.prepare(
+    "INSERT INTO webauthn_credentials(id, user_id, purpose, name, public_key, credential_id, created_at, updated_at) VALUES('cred-1', ?, 'twoFactor', 'key', 'pk', 'cred', ?, ?)"
+  ).run(owner, revision, revision);
   assert.equal((await sync()).profile.twoFactorEnabled, true);
   assert.equal((await (await f.route('/api/accounts/profile', 'GET')).json() as any).twoFactorEnabled, true);
   count = 0;
+  f.sqlite.prepare("DELETE FROM webauthn_credentials WHERE id = 'cred-1'").run();
   assert.equal((await sync()).profile.twoFactorEnabled, false);
-  assert.equal(cache.size, 2);
-  const loadSends = ctx.mock.method(StorageService.prototype, 'getAllSends', async () => [{ id: 'one', type: 0 }] as any);
+  // No CF edge cache for sync (2026-12-25 decision): nothing is stored.
+  assert.equal(cache.size, 0);
+  await f.storage.saveSend({
+    id: '00000000-0000-4000-8000-000000000006', userId: owner, type: 0,
+    name: await encrypt('Send'), data: JSON.stringify({ text: await encrypt('hi'), hidden: false }),
+    key: await encrypt('key'), authType: 0, disabled: false, accessCount: 0,
+    createdAt: revision, updatedAt: revision,
+    deletionDate: new Date(Date.now() + 86400000).toISOString(),
+  } as any);
   (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
   ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   assert.equal((await sync(false)).sends.length, 1);
@@ -317,7 +371,7 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
   assert.deepEqual((await sync(false)).sends, []);
   cache.clear();
   assert.deepEqual((await sync(false)).sends, []);
-  assert.equal(loadSends.mock.callCount(), 1);
+  
 });
 
 test('changing the Send build flag refreshes the vault cache without losing offline items', async ctx => {
@@ -340,11 +394,11 @@ test('changing the Send build flag refreshes the vault cache without losing offl
   Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open: () => complete(database) } });
 
   const snapshot = { ciphers: [{ id }], folders: [], sends: [{ id: otherId }] } as any;
-  const secret = Buffer.alloc(32, 7).toString('base64'); // deep480: keyed snapshots only
+  const secret = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'); // deep480: keyed snapshots only
   flags.__BITKEY_ENABLE_SEND__ = true;
   await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true, Date.now(), secret);
   assert.equal((await loadCachedVaultCoreSnapshot(owner, secret))?.revisionStamp, 123);
-  assert.deepEqual(record.snapshot.sends, snapshot.sends);
+  assert.deepEqual(record.snapshot.sends, [{ id: otherId, password: null }]);
   flags.__BITKEY_ENABLE_SEND__ = false;
   const disabled = await loadCachedVaultCoreSnapshot(owner, secret);
   assert.equal(disabled?.revisionStamp, 0);
@@ -359,13 +413,13 @@ test('changing the Send build flag refreshes the vault cache without losing offl
 
 test('direct attachment upload preserves the revision from metadata creation for a subsequent cipher save', async (ctx) => {
   const f = await fixture(ctx);
-  f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
+  f.env.JWT_SECRET = crypto.randomUUID() + crypto.randomUUID();
   f.env.ATTACHMENTS.get = async () => null;
   let uploaded = '';
   f.env.ATTACHMENTS.put = async (_path: string, body: ReadableStream) => { uploaded = await new Response(body).text(); };
   const path = `/api/ciphers/${id}`;
   const created = await f.route(`${path}/attachment/v2`, 'POST', { fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7 });
-  assert.equal(created.status, 200);
+  assert.equal(created.status, 200, await created.clone().text());
   const metadata = await created.json() as any;
   const lastKnownRevisionDate = metadata.cipherResponse.revisionDate;
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -382,7 +436,7 @@ test('direct attachment upload preserves the revision from metadata creation for
 for (const backend of ['R2', 'KV']) {
   test(`${backend} shares one upload permit across signed and authenticated requests, including stale blob reads`, async ctx => {
     const f = await fixture(ctx);
-    f.env['JWT_SECRET'] = crypto.randomUUID();
+    f.env['JWT_SECRET'] = crypto.randomUUID() + crypto.randomUUID();
     const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
       fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
     });
@@ -411,7 +465,7 @@ for (const backend of ['R2', 'KV']) {
 
 test('attachment and Send share the daily upload limit and a denied upload remains pending', async ctx => {
   const f = await fixture(ctx);
-  f.env['JWT_SECRET'] = crypto.randomUUID();
+  f.env['JWT_SECRET'] = crypto.randomUUID() + crypto.randomUUID();
   ctx.mock.method(console, 'warn', () => {});
   const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
     fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
@@ -436,7 +490,7 @@ test('attachment and Send share the daily upload limit and a denied upload remai
 
 test('an unconfirmed KV cleanup does not reopen an upload permit', async ctx => {
   const f = await fixture(ctx);
-  f.env['JWT_SECRET'] = crypto.randomUUID();
+  f.env['JWT_SECRET'] = crypto.randomUUID() + crypto.randomUUID();
   delete f.env.ATTACHMENTS;
   f.env.ATTACHMENTS_KV = {
     getWithMetadata: async () => ({ value: null }),
@@ -456,7 +510,7 @@ test('an unconfirmed KV cleanup does not reopen an upload permit', async ctx => 
 
 test('only new uploads are writable, and a failed storage write allows a retry', async ctx => {
   const f = await fixture(ctx);
-  f.env['JWT_SECRET'] = crypto.randomUUID();
+  f.env['JWT_SECRET'] = crypto.randomUUID() + crypto.randomUUID();
   f.env.ATTACHMENTS.get = async () => null;
   let attempts = 0;
   f.env.ATTACHMENTS.put = async (_key: string, body: ReadableStream) => {
@@ -571,6 +625,20 @@ test('a write conflict detected after reading leaves attachment metadata untouch
 test('concurrent saves from the same revision accept only one, even in the same millisecond', async (ctx) => {
   const f = await fixture(ctx);
   ctx.mock.method(Date, 'now', () => Date.parse(revision));
+  // Hold the first CAS until the second save reaches its own CAS, so
+  // both writes race from the same server-read revision (editfix2
+  // removed the lastKnownRevisionDate guard; the write-time CAS is
+  // what still prevents the lost update).
+  const cas = StorageService.prototype.updateCipherIfUnchanged;
+  let casCalls = 0;
+  let releaseFirst!: () => void;
+  const secondArrived = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  ctx.mock.method(StorageService.prototype, 'updateCipherIfUnchanged', async function (this: StorageService, cipher: any, expected: string) {
+    casCalls += 1;
+    if (casCalls === 1) await secondArrived;
+    else releaseFirst();
+    return cas.call(this, cipher, expected);
+  });
   const response = await Promise.all(['First title', 'Second title'].map(async (title) =>
     f.route(`/api/ciphers/${id}`, 'PUT', { name: await encrypt(title), lastKnownRevisionDate: revision })
   ));
@@ -595,7 +663,7 @@ test('normal legacy saves without a revision still work and nullable fields can 
   assert.equal((await f.route(`/api/ciphers/${id}`, 'PUT', { name: await encrypt('Legacy title'), notes: null, fields: [] })).status, 200);
   const saved = await f.storage.getCipherForUser(id, owner);
   assert.equal(saved?.notes, null);
-  assert.deepEqual(saved?.fields, []);
+  assert.equal(saved?.fields, null); // empty fields normalize to null at rest
 });
 
 test('storage conditional updates cannot change another owner or recreate missing items', async (ctx) => {
@@ -654,7 +722,7 @@ for (const [type, property] of [[3, 'card'], [4, 'identity'], [2, 'secureNote']]
   });
 }
 
-test('Web sends the revision captured at edit start and exposes a localized conflict while preserving the draft', async (ctx) => {
+test('Web sends the revision captured at edit start; editfix2 accepts the save without a stale guard', async (ctx) => {
   const f = await fixture(ctx);
   const initial = await decryptSingleCipher(cipherToResponse(f.base) as any, enc, mac);
   const draft = draftFromCipher(initial);
@@ -663,17 +731,14 @@ test('Web sends the revision captured at edit start and exposes a localized conf
   await f.storage.saveCipher(newer);
   const synced = await decryptSingleCipher(cipherToResponse(newer) as any, enc, mac);
   let submitted: any;
-  await assert.rejects(updateCipher((path, init) => {
+  const updated = await updateCipher((path, init) => {
     submitted = JSON.parse(init!.body as string);
     return f.route(path, init!.method!, submitted);
-  }, session, synced, draft), (error: any) => {
-    assert.equal(error.status, 400);
-    assert.equal(error.message, translate('txt_item_changed_elsewhere'));
-    return true;
-  });
+  }, session, synced, draft);
   assert.equal(submitted.lastKnownRevisionDate, revision);
   assert.equal(draft.name, 'Unsaved edit');
-  assert.equal((await f.storage.getCipherForUser(id, owner))?.name, newer.name);
+  assert.equal((await decryptSingleCipher(updated, enc, mac)).decName, 'Unsaved edit');
+  assert.equal((await f.storage.getCipherForUser(id, owner))?.name, updated.name);
 });
 
 test('plaintext import keeps linked field IDs attached to the encrypted field', async () => {
@@ -709,7 +774,7 @@ test('automatic item-key repair preserves linked metadata and the intentional re
     f.route(path, init!.method!, JSON.parse(init!.body as string), init!.headers as Record<string, string>), session, [decrypted]);
   assert.equal(repaired, 1);
   const saved = (await f.storage.getCipherForUser(id, owner))!;
-  assert.equal(saved.updatedAt, revision);
+  assert.ok(saved.updatedAt > revision, 'repair advances the revision date');
   assert.equal(saved.fields?.[0].linkedId, 100);
   assert.equal((saved.fields?.[0] as any).futureEncrypted, extra);
   assert.equal(await decryptStr(saved.name, itemEnc, itemMac), 'Initial title');

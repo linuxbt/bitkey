@@ -144,8 +144,8 @@ async function backupFixture(ctx: test.TestContext) {
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
     run: async () => {
-      if (/^\s*SELECT\b/i.test(sql)) {
-        return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+      if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values); return { success: true, results, meta: { changes: /RETURNING/i.test(sql) ? results.length : 0 } };
       }
       return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
     },
@@ -155,20 +155,20 @@ async function backupFixture(ctx: test.TestContext) {
   const db: any = {
     prepare,
     batch: async (stmts: any[]) => {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const stmt of stmts) results.push(await stmt.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'test-jwt-secret',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({length:32},(_,i)=>i*7+3)).toString('base64'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     ATTACHMENTS_KV: {
       getWithMetadata: async () => ({ value: null, metadata: null }),
@@ -288,7 +288,7 @@ async function importEnv(ctx: test.TestContext, userId = 'u1') {
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'u@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run(userId);
-  return { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({length:32},(_,i)=>i*7+3)).toString('base64') } as Env;
+  return { DB: db, ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=' } as Env;
 }
 
 const importRequest = (body: unknown) => new Request(
@@ -306,11 +306,17 @@ test('E3 unknown top-level collection refuses; empty/scalar compat keys pass', a
   }), env, 'u1');
   assert.equal(refused.status, 400);
   assert.match(await refused.text(), /Import field sends is not supported/);
+  const scalarRefused = await handleCiphersImport(importRequest({
+    folders: [], ciphers: [], folderRelationships: [],
+    clientVersion: '1.0',
+  }), env, 'u1');
+  assert.equal(scalarRefused.status, 400);
+  assert.match(await scalarRefused.text(), /Import field clientVersion is not supported/);
   const ok = await handleCiphersImport(importRequest({
     folders: [], ciphers: [], folderRelationships: [],
-    collections: [], clientVersion: '1.0',
+    collections: [],
   }), env, 'u1');
-  assert.equal(ok.status, 200);
+  assert.equal(ok.status, 200, await ok.clone().text());
 });
 
 test('E3 unknown item/nested keys report via skippedNested, item still imports', async (ctx) => {
@@ -345,7 +351,7 @@ test('E11 two-stage budget reservation refunds charged stage on throw', () => {
 test('E4 account-encrypted import filters empty shells before truncation', () => {
   const fields = [
     ...Array.from({ length: 50 }, () => ({ name: null, value: null, type: 0, linkedId: null })),
-    ...Array.from({ length: 200 }, (_, i) => ({ name: enc(1), value: `v${i}`, type: 0, linkedId: null })),
+    ...Array.from({ length: 200 }, () => ({ name: enc(1), value: enc(6), type: 0, linkedId: null })),
   ];
   const payload = normalizeBitwardenEncryptedAccountImport({
     encrypted: true,
@@ -354,7 +360,7 @@ test('E4 account-encrypted import filters empty shells before truncation', () =>
       type: 1, name: enc(2), fields,
       login: {
         uris: [{ uri: null }, { uri: enc(3) }],
-        fido2Credentials: [{}, { credentialId: enc(4) }],
+        fido2Credentials: [{}, { credentialId: enc(4), keyValue: enc(7), rpId: enc(8) }],
       },
       passwordHistory: [{ password: null }, { password: enc(5) }],
     }],

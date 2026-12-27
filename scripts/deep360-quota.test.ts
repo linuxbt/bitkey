@@ -36,8 +36,9 @@ async function fixture(ctx: test.TestContext) {
       const statement: any = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*SELECT\b/i.test(sql)) {
-            return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
+          if (/RETURNING/i.test(sql) || /^\s*SELECT\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            return { success: true, results, meta: { changes: results.length } };
           }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
@@ -63,8 +64,8 @@ async function fixture(ctx: test.TestContext) {
   const blobs = new Map<string, Uint8Array>();
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),

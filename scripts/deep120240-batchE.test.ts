@@ -69,14 +69,14 @@ test('deep120240 batchE: binding descriptions mark backup-only and WebAuthn eith
     bindings.WEBAUTHN_RP_ID.description.startsWith('Recommended'),
     'WEBAUTHN_RP_ID is the recommended one');
   assert.ok(
-    bindings.WEBAUTHN_RP_ID.description.includes('OR WEBAUTHN_ALLOWED_ORIGINS, not both'),
-    'WEBAUTHN_RP_ID states the either/or');
+    bindings.WEBAUTHN_RP_ID.description.includes('set either this or WEBAUTHN_ALLOWED_ORIGINS, or both'),
+    'WEBAUTHN_RP_ID states either/or-both');
   assert.ok(
-    bindings.WEBAUTHN_ALLOWED_ORIGINS.description.startsWith('Alternative to WEBAUTHN_RP_ID'),
+    bindings.WEBAUTHN_ALLOWED_ORIGINS.description.startsWith('For Web Vault Passkeys'),
     'WEBAUTHN_ALLOWED_ORIGINS is the alternative');
   assert.ok(
-    bindings.WEBAUTHN_ALLOWED_ORIGINS.description.includes('OR WEBAUTHN_RP_ID, not both'),
-    'WEBAUTHN_ALLOWED_ORIGINS states the either/or');
+    bindings.WEBAUTHN_ALLOWED_ORIGINS.description.includes('set either this or WEBAUTHN_RP_ID, or both'),
+    'WEBAUTHN_ALLOWED_ORIGINS states either/or-both');
 });
 
 test('deep120240 batchE: CI.md requires both CodeQL suppression forms', () => {

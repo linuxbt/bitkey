@@ -104,7 +104,13 @@ test('CodeQL suppression registry reconciles with source directives', () => {
     .flatMap((e) => e.isDirectory() ? scan(`${dir}/${e.name}`) : [`${dir}/${e.name}`]);
   for (const file of [...scan('src'), ...scan('webapp'), ...scan('scripts'), ...scan('shared')]) {
     if (!/\.(ts|tsx|js|mjs|cjs)$/.test(file) || file.endsWith('deep840.test.ts')) continue;
-    for (const m of read(file).matchAll(/\/\/ codeql\[([^\]]+)\]/g)) {
+    for (const line of read(file).split('\n')) {
+      const m = line.match(/(?:^|\s)\/\/ codeql\[([^\]]+)\]/);
+      if (!m) continue;
+      // Mentions inside string literals (documented placeholder
+      // forms, scanner fixtures) are not directives.
+      const before = line.slice(0, m.index);
+      if (/['"`]/.test(before)) continue;
       assert.ok(
         entries.some((e) => e.id === m[1] && e.file === file),
         `unregistered directive ${m[1]} in ${file}`
@@ -166,7 +172,12 @@ test('cipher/send/backup source pins', () => {
 test('frontend source pins', () => {
   assert.match(read('webapp/src/lib/app-support.ts'), /cachedInviteCode/);
   assert.match(read('webapp/src/App.tsx'), /nodewarden\.passwordGenerator\.settings/);
-  assert.match(read('webapp/src/components/ImportPage.tsx'), /autoComplete="new-password"/);
+  const importPage = read('webapp/src/components/ImportPage.tsx');
+  // Export passwords are not browser-saved; the master-password
+  // confirmation is current-password, never new-password.
+  assert.doesNotMatch(importPage, /autoComplete="new-password"/);
+  assert.match(importPage, /autoComplete="current-password"/);
+  assert.match(importPage, /autoComplete="off"\s+value=\{zipPassword\}/);
   assert.match(read('webapp/src/lib/download.ts'), /sanitizeDownloadFileName/);
   assert.match(read('webapp/src/lib/crypto.ts'), /decodeCborChecked/);
   assert.match(read('webapp/src/lib/offline-auth.ts'), /macKey\.length !== 16/);

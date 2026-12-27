@@ -220,7 +220,7 @@ test('deep3120: source guards', () => {
   assert.match(read('src/handlers/accounts.ts'), /same-secret re-submit/);
   assert.match(read('src/handlers/accounts.ts'), /identical key slots/);
   assert.match(read('src/handlers/identity.ts'), /rawToken\.length > 4096/);
-  assert.match(read('src/handlers/identity.ts'), /if \(!await storage\.updateDevicePushToken/);
+  assert.match(read('src/handlers/identity.ts'), /await persistPushTokenAndVerify\(env, storage/);
   // remote restore validates original payload first
   const importer = read('src/services/backup-import.ts');
   const remote = importer.slice(importer.indexOf('importRemoteBackupArchiveBytes'));
@@ -247,5 +247,5 @@ test('deep3120: source guards', () => {
   for (const p of ['logins.json', 'bitwarden.csv', 'bitkey.json', 'my-passwords.csv']) {
     assert.ok(read('.gitignore').split('\n').includes(p), p);
   }
-  assert.match(read('CONTRIBUTING.md'), /node scripts\/validate-supply-chain\.mjs\nnpm ci/);
+  assert.match(read('CONTRIBUTING.md'), /node scripts\/validate-supply-chain\.mjs --lockfile\nnode scripts\/validate-supply-chain\.mjs --lockfile-registry\nnpm ci --legacy-peer-deps/);
 });

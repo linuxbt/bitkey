@@ -43,9 +43,13 @@ const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.ur
 function makeDb(sqlite: DatabaseSync) {
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => /^\s*SELECT\b/i.test(sql)
-      ? { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }
-      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } },
+    run: async () => {
+      if (/RETURNING/i.test(sql) || /^\s*SELECT\b/i.test(sql)) {
+        const results = sqlite.prepare(sql).all(...values);
+        return { success: true, results, meta: { changes: results.length } };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -73,10 +77,8 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
   ctx.after(() => sqlite.close());
   const db = makeDb(sqlite);
   await ensureStorageSchema(db);
+  sqlite.exec('PRAGMA foreign_keys = OFF');
   const past = new Date(Date.now() - 40 * 86_400_000).toISOString();
-  sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at) VALUES('u1','o@example.test','x','k',1,6,32,4,'stamp','admin',?,?)"
-  ).run(past, past);
   sqlite.prepare(
     "INSERT INTO ciphers(id,user_id,type,name,data,created_at,updated_at,deleted_at) VALUES('trashed','u1',1,'n','{}',?,?,?)"
   ).run(past, past, past);
@@ -90,13 +92,13 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
   };
   const baseEnv = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: doStub,
     BACKUP_TRANSFER_RUNNER: doStub,
   } as unknown as Env;
   const runScheduled = async (env: Env) => {
     const pending: Promise<unknown>[] = [];
-    await worker.scheduled({} as any, env, { waitUntil: (p: Promise<unknown>) => pending.push(p) } as any);
+    await worker.scheduled({ scheduledTime: Math.floor(Date.now() / 3_600_000) * 3_600_000 } as any, env, { waitUntil: (p: Promise<unknown>) => pending.push(p) } as any);
     await Promise.all(pending);
     return pending.length;
   };
@@ -111,11 +113,15 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
   assert.equal(await runScheduled({ ...baseEnv, JWT_SECRET: 'short' } as Env), 0);
   assert.equal(rowsLeft(), 2, 'weak JWT_SECRET: nothing purged');
   // Secrets fine but first-administrator setup not completed.
-  const readyEnv = { ...baseEnv, JWT_SECRET: 'x'.repeat(48) } as Env;
+  const readyEnv = { ...baseEnv, JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=' } as Env;
   assert.equal(await runScheduled(readyEnv), 0);
   assert.equal(rowsLeft(), 2, 'setup incomplete: nothing purged');
 
-  // Setup completed: the next tick drains the backlog.
+  // Setup completed (first administrator registered): the next tick
+  // drains the backlog.
+  sqlite.prepare(
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES('u1','o@example.test','x','k',1,6,256,4,'stamp','admin','active',?,?)"
+  ).run(past, past);
   sqlite.prepare("INSERT INTO config(key,value) VALUES('registered','true')").run();
   assert.ok(await runScheduled(readyEnv) > 0, 'scheduled work runs after setup');
   assert.equal(rowsLeft(), 0, 'expired trash/Send purged once setup is complete');
@@ -262,17 +268,20 @@ async function accountsFixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(48),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
   } as unknown as Env;
   const clientHash = Buffer.alloc(32, 7).toString('base64');
   const verifier = await new AuthService(env).hashPasswordServer(clientHash);
   const oldPrivate = '7.' + Buffer.alloc(80, 3).toString('base64');
-  const oldPublic = Buffer.alloc(120, 4).toString('base64');
+  const oldPair = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true, ['encrypt', 'decrypt']);
+  const oldPublic = Buffer.from(await crypto.subtle.exportKey('spki', oldPair.publicKey)).toString('base64');
   sqlite.prepare(
     'INSERT INTO users(id,email,master_password_hash,key,private_key,public_key,account_signatures,' +
     'kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,api_key,created_at,updated_at) ' +
-    "VALUES('owner','owner@example.test',?, 'wrapped-old', ?, ?, ?, 1,6,32,4,'stamp-owner','admin','active','api-old'," +
+    "VALUES('owner','owner@example.test',?, 'wrapped-old', ?, ?, ?, 1,6,256,4,'stamp-owner','admin','active','api-old'," +
     "'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
   ).run(verifier, oldPrivate, oldPublic, JSON.stringify(signatures(10)));
   // Stale wrappings of the old user key: trusted device + passkey PRF.
@@ -298,7 +307,10 @@ async function accountsFixture(ctx: test.TestContext) {
 test('35: signed pair rotates atomically with fresh signatures; stale wrappings cleared', async (ctx) => {
   const f = await accountsFixture(ctx);
   const newPrivate = '7.' + Buffer.alloc(80, 5).toString('base64');
-  const newPublic = Buffer.alloc(120, 6).toString('base64');
+  const newPair = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true, ['encrypt', 'decrypt']);
+  const newPublic = Buffer.from(await crypto.subtle.exportKey('spki', newPair.publicKey)).toString('base64');
 
   // Pair change keeping old signatures: refused, nothing changes.
   assert.equal((await f.post({ encryptedPrivateKey: newPrivate, publicKey: newPublic })).status, 400);
@@ -356,15 +368,15 @@ test('37: bad 2FA and recovery-code stripping are audit-logged without secrets',
       yubikey_key4 TEXT, yubikey_key5 TEXT, yubikey_nfc INTEGER, api_key TEXT, updated_at TEXT);
     INSERT INTO users VALUES('owner','stamp-1','active','sealed','sealed',NULL,NULL,NULL,NULL,NULL,0,'api','before');
     CREATE TABLE webauthn_credentials(id TEXT PRIMARY KEY, user_id TEXT, purpose TEXT, credential_id TEXT, created_at TEXT);
-    CREATE TABLE refresh_tokens(token TEXT, user_id TEXT);
+    CREATE TABLE refresh_tokens(token TEXT, user_id TEXT, security_stamp TEXT);
     CREATE TABLE devices(user_id TEXT, device_identifier TEXT, push_token TEXT, push_uuid TEXT);
     CREATE TABLE trusted_two_factor_device_tokens(token TEXT, user_id TEXT, device_identifier TEXT, expires_at INTEGER);
   `);
   const recoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
   const env = {
     DB: makeDb(sqlite),
-    JWT_SECRET: 'x'.repeat(48),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),

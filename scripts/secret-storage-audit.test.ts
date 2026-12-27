@@ -31,7 +31,7 @@ import { UserWriteConflictError } from '../src/services/storage-user-repo';
 import worker from '../src/index';
 import type { Env, User } from '../src/types';
 
-const key = Buffer.alloc(32, 23).toString('base64');
+const key = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 test('account secrets require a key and cannot move between fields or users', async () => {
   const sealed = await sealAccountSecret('TOTP-secret', key, 'user', 'totp_secret');
@@ -51,15 +51,16 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     let values: any[] = []; const stmt = { bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { if (/^\s*SELECT\b/i.test(sql)) return { results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
+      async run() { if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; const info = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) }, results: [] }; } }; return stmt;
   }, async batch(statements: any[]) {
-    sqlite.exec('BEGIN');
+    const nested = Boolean((sqlite as any).isTransaction);
+    if (!nested) sqlite.exec('BEGIN');
     try {
       const results = [];
       for (const statement of statements) results.push(await statement.run());
-      sqlite.exec('COMMIT'); return results;
-    } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
-  } };
+      if (!nested) sqlite.exec('COMMIT'); return results;
+    } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
+  }, withSession() { return db; } };
   await ensureStorageSchema(db);
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: '[REDACTED:secret]' } as Env;
   const signerKey = await ensureBackupSignerKey(env);
@@ -115,7 +116,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   );
   const storage = new StorageService(db, key);
   const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
-    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
+    kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4, securityStamp: 'stamp', role: 'admin', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
   const encoded = Buffer.alloc(1350, 1).toString('base64');
   user.accountSignatures = { wrappedSigningKey: '7.' + encoded, verifyingKey: encoded, signedPublicKey: encoded, securityState: encoded };
   await storage.createUser(user);
@@ -150,7 +151,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     assert.equal((await storage.getUserById(user.id))!.securityStamp, user.securityStamp);
   }
   plainFiles['db.json'] = dbPlain;
-  const replacementKey = Buffer.alloc(32, 61).toString('base64');
+  const replacementKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
   // Trust-anchor MACs are keyed by ACCOUNT_ENCRYPTION_KEY (deep480
   // #1): after rotating it, the stored signer row no longer
   // authenticates, so the admin pins the signer public key out of
@@ -183,10 +184,25 @@ test('upgrading plaintext 2FA and API credentials preserves them and migration i
   sqlite.prepare('INSERT INTO users VALUES(?, ?, ?, ?)').run('old-user', 'old-TOTP', 'old-recovery', 'old-api-key');
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
-    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    first: async (column?: string) => {
+      const row = sqlite.prepare(sql).get(...values) as any;
+      if (!row) return null;
+      return column ? row[column] ?? null : row;
+    },
+    all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
+    run: async () => /RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)
+      ? { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }
+      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) }, results: [] },
   });
-  const db = { prepare } as unknown as D1Database;
+  const db: any = {
+    prepare,
+    batch: async (statements: any[]) => {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
+    withSession() { return db; },
+  };
   await assert.rejects(migrateAccountCredentials(db), /ACCOUNT_ENCRYPTION_KEY/);
   assert.equal(sqlite.prepare('SELECT totp_secret FROM users').get()!.totp_secret, 'old-TOTP');
   await migrateAccountCredentials(db, key);
@@ -223,7 +239,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     appVersion: '2.1.0',
     tableCounts: { users: 1 },
     includes: { attachments: false },
-    blobSummary: {},
+    blobSummary: { attachmentFiles: 0, totalBytes: 0, largestObjectBytes: 0 },
   }));
 
   const container = await encryptBackupV4Payload(dbJson, outerManifest, publicKey, pair.ecdhPublicKey);
@@ -281,8 +297,12 @@ test('signer public key export is read-only and never creates a signer', async c
     let values: any[] = []; const stmt = { bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { if (/^\s*SELECT\b/i.test(sql)) return { results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
-  } };
+      async run() { if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; const info = sqlite.prepare(sql).run(...values); return { success: true, meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) }, results: [] }; } }; return stmt;
+  }, async batch(statements: any[]) {
+    const results = [];
+    for (const statement of statements) results.push(await statement.run());
+    return results;
+  }, withSession() { return db; } };
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: 'test-jwt-secret-for-audit-only-0123456789' } as Env;
   // No signer yet: export returns null and must not create the table or a key.
   assert.equal(await getBackupSignerPublicKeyExport(env), null);

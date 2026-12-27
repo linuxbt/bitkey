@@ -97,13 +97,13 @@ async function fixture(ctx: test.TestContext) {
   sqlite.exec('PRAGMA foreign_keys = OFF');
   // deep43440 H1: sealing refuses low-entropy ACCOUNT keys, so the
   // fixture key needs real character diversity.
-  const accountKey = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 37 + 11) % 256)).toString('base64');
+  const accountKey = 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=';
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_recovery_code,yubikey_key1,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,256,4,'stamp','admin','active',?,'cccccccccccc','now','now')"
   ).run(OWNER, await sealAccountSecret(RECOVERY, accountKey, OWNER, 'totp_recovery_code'));
   const env = {
     DB: db,
-    JWT_SECRET: ['deep43440', 'test', 'secret'].join('-'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
@@ -275,7 +275,7 @@ test('deep43440 C6: send_access alias conflicts refuse before budget', async (ct
   ctx.after(() => { delete flags.__BITKEY_ENABLE_SEND__; });
   const env = {
     DB: {},
-    JWT_SECRET: ['deep43440', 'test', 'secret'].join('-'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
   } as unknown as Env;
   const grant = (fields: Record<string, string>) => handleToken(new Request(
     'https://vault.test/identity/connect/token',

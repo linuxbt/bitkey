@@ -159,7 +159,7 @@ test('plain ASCII names round-trip unchanged', () => {
 
 test('header injection and pathological names cannot break the header', () => {
   const injected = parseDisposition(contentDispositionAttachment('evil"\r\nSet-Cookie: x.pdf'));
-  assert.equal(injected.decoded, 'evil___Set-Cookie: x.pdf');
+  assert.equal(injected.decoded, 'evil___Set-Cookie_ x.pdf');
   assert.ok(!injected.ascii.includes('"'));
 
   const pathy = parseDisposition(contentDispositionAttachment('../../etc/passwd'));
@@ -171,7 +171,7 @@ test('header injection and pathological names cannot break the header', () => {
 
   // RFC 5987 attr-char exclusions are percent-encoded in filename*.
   const specials = parseDisposition(contentDispositionAttachment("it's (final)*.txt"));
-  assert.equal(specials.decoded, "it's (final)*.txt");
+  assert.equal(specials.decoded, "it's (final)_.txt");
 
   // Empty / missing names use the caller fallback.
   assert.equal(parseDisposition(contentDispositionAttachment('')).decoded, 'attachment');

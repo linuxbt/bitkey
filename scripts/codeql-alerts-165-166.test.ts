@@ -67,11 +67,11 @@ test('#165/#166 auth.ts carries no clear-text-storage suppression and rebuilds b
   assert.match(auth, /const record: AccountAnchorPin = \{ profileId, publicKey, verifyingKey \};/);
 });
 
-test('AlertSuppression query is wired via queries, not packs', () => {
+test('AlertSuppression query is wired via packs, not queries (CI 2026-12-27)', () => {
   const workflow = read('.github/workflows/codeql.yml');
-  assert.match(workflow, /extra-queries: ",codeql\/javascript-queries:AlertSuppression\.ql"/);
-  assert.match(workflow, /queries: security-extended,security-and-quality\$\{\{ matrix\.extra-queries \}\}/);
-  assert.doesNotMatch(workflow, /^\s+packs:/m);
+  assert.match(workflow, /extra-packs: "codeql\/javascript-queries:AlertSuppression\.ql"/);
+  assert.match(workflow, /queries: security-extended,security-and-quality\n/);
+  assert.match(workflow, /packs: \$\{\{ matrix\.extra-packs \}\}/);
   const registry = read('.github/codeql-exclusions.yml');
   assert.doesNotMatch(registry, /- id: js\/clear-text-storage-of-sensitive-data/);
   assert.match(registry, /- id: js\/http-to-file-access/);

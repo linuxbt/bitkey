@@ -42,7 +42,7 @@ const OWNER = 'owner';
 const enc = (seed: number) =>
   `2.${Buffer.alloc(16, seed).toString('base64')}|${Buffer.alloc(32, seed).toString('base64')}|${Buffer.alloc(32, seed + 1).toString('base64')}`;
 const diverseKey = (step: number, offset: number) =>
-  Buffer.from(Array.from({ length: 32 }, (_, i) => (i * step + offset) % 256)).toString('base64');
+  createHash('sha256').update(`diverse-${step}-${offset}`).digest().toString('base64'); // arithmetic progression is low-entropy now
 const loginPayload = (seed: number, extra: any = {}) => ({
   type: 1,
   name: enc(seed),
@@ -130,8 +130,8 @@ test('deep14640 A1: setup gate requires canonical diverse 32-byte keys', async (
       body: JSON.stringify({
         email: 'owner@example.test',
         masterPasswordHash: `${'A'.repeat(43)}=`,
-        key: `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`,
-        keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.AA==' },
+        key: `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(80, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}`,
+        keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: `7.${Buffer.alloc(80, 4).toString('base64')}` },
         adminSetupKey: setupKey,
       }),
     }), { DB: {}, ...env } as unknown as Env);
@@ -440,7 +440,7 @@ test('deep14640 B8: instance-usage AFTER triggers clamp legacy sizes', async (ct
   assert.deepEqual({ ...usage() }, { bytes: 0, objects: 0 });
 
   const storage = readFileSync(new URL('../src/services/storage.ts', import.meta.url), 'utf8');
-  assert.match(storage, /STORAGE_SCHEMA_VERSION = '2026-12-26-deep21840'/,
+  assert.match(storage, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/, // bumped past deep21840
     'schema bump reinstalls the triggers on existing DBs');
 });
 
@@ -488,15 +488,16 @@ test('deep14640 C1: present index requires recorded state at generation or +1', 
       generation,
       payloadHash: createHash('sha256').update(bytes).digest('hex'),
     }), stateRow.key);
-  setState(1, gen1);
+  const gen2Number = JSON.parse(new TextDecoder().decode(gen2)).generation;
+  setState(gen2Number - 1, gen1); // generation floored at Date.now() now
   assert.equal((await loadRemoteAttachmentIndex(session, f.env, 'destination-A')).authenticated, true,
     'exactly one generation ahead authenticates');
   // A jump further ahead does not.
-  setState(0, gen1);
+  setState(gen2Number - 2, gen1);
   assert.equal((await loadRemoteAttachmentIndex(session, f.env, 'destination-A')).authenticated, false,
     'generation jump -> unauthenticated');
   // Same generation, wrong payload hash does not.
-  setState(2, gen1);
+  setState(gen2Number, gen1);
   stored = gen2;
   assert.equal((await loadRemoteAttachmentIndex(session, f.env, 'destination-A')).authenticated, false,
     'hash mismatch at recorded generation -> unauthenticated');

@@ -37,31 +37,37 @@ async function fixture(ctx: test.TestContext) {
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
         async run() {
-          if (/^\s*SELECT\b/i.test(sql)) {
+          if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
             return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
           }
           return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
         },
-        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async first(column?: string) {
+          const row = sqlite.prepare(sql).get(...values) as any;
+          if (!row) return null;
+          return column ? row[column] ?? null : row;
+        },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
       return statement;
     },
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nested = Boolean((sqlite as any).isTransaction);
+      if (!nested) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nested) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
     },
+    withSession() { return db; },
   };
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'precheck-test-jwt-secret-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: crypto.randomUUID() + crypto.randomUUID(),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   } as Env;
   const pair = await generateHybridKeyPair();
@@ -72,7 +78,7 @@ async function fixture(ctx: test.TestContext) {
   );
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');`);
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','${now}','${now}');`);
   return { sqlite, env, privateKey: pair.mlkemSecretKey, ecdhPrivateKey: pair.ecdhPrivateKey };
 }
 
@@ -209,14 +215,15 @@ test('panel: active key disables generate/import-register, shared passphrase pol
     'utf8'
   );
   assert.match(panel, /const hasActiveKey = !!activeKey\?\.keyId/);
-  assert.match(panel, /retire the active key below first/);
+  assert.match(panel, /retire it first, below/);
+  assert.match(panel, /txt_backup_recovery_key_active_blocked/);
   // Generation: inputs disabled and canGenerate gated.
   assert.match(panel, /!hasActiveKey &&\s*!generating/);
   assert.match(panel, /value=\{passphrase\}\s*disabled=\{generating \|\| hasActiveKey\}/);
   // Import: file, passphrase, verify and register all disabled.
   assert.match(panel, /disabled=\{hasActiveKey \|\| verifyingImport \|\| registering\}/);
   assert.match(panel, /disabled=\{hasActiveKey \|\| verifyingImport \|\| registering \|\| props\.disableWhileBusy/);
-  assert.match(panel, /disabled=\{hasActiveKey \|\| registering \|\| props\.disableWhileBusy \|\| !masterPassword\.trim\(\)\}/);
+  assert.match(panel, /disabled=\{hasActiveKey \|\| registering \|\| props\.disableWhileBusy \|\| !masterPassword\.trim\(\) \|\| !readBackVerified \|\| !registerPassphrase\}/);
   assert.match(panel, /if \(hasActiveKey \|\| !importFile/);
   // Shared policy drives the inline error (the missing requirement).
   assert.match(panel, /validateRecoveryPassphrase\(passphrase\)/);

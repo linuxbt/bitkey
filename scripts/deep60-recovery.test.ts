@@ -56,14 +56,29 @@ import type { Env, User } from '../src/types';
 // 5. db.enc cap covers real V4 container overhead,
 // 6. recovery-code lifecycle (one-time step-up, no pre-mint, no revival).
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:deep60-recovery:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update('batch4:deep60-recovery:jwt').digest('hex');
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => /^\s*SELECT\b/i.test(sql)
-      ? { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }
-      : { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } },
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -81,12 +96,12 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,role,status,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',0,600000,'stamp','admin','active','now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run();
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    JWT_SECRET: fixtureJwt(),
+    ACCOUNT_ENCRYPTION_KEY: fixtureKey('account'),
   } as unknown as Env;
   return { sqlite, db, env };
 }
@@ -169,7 +184,8 @@ test('2. registration proof of possession: wrong key cannot answer, right key re
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   const admin = {
     id: 'owner', email: 'owner@example.test', role: 'admin', status: 'active',
-    masterPasswordHash: 'verifier', totpSecret: null, totpRecoveryCode: null,
+    masterPasswordHash: 'verifier', securityStamp: 'stamp',
+    totpSecret: null, totpRecoveryCode: null,
     yubikeyKey1: null, yubikeyKey2: null, yubikeyKey3: null, yubikeyKey4: null,
     yubikeyKey5: null, yubikeyNfc: false,
   } as unknown as User;
@@ -202,7 +218,7 @@ test('3. signer reset recovers from sealing-secret rotation; previous signer not
   // Rotate the sealing secret: the stored private key no longer unseals.
   const rotatedEnv = {
     ...f.env,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 99).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: fixtureKey('account-rotated'),
   } as Env;
   await assert.rejects(ensureBackupSignerKey(rotatedEnv), /signer-key\/reset/);
 
@@ -423,9 +439,9 @@ test('6c. recovery-code endpoint returns the rotated replacement after step-up u
 });
 
 
-test('6d. post-step-up validation failures surface the rotated recovery code', async (ctx) => {
+test('6d. validation failures never burn the code; post-step-up failures surface the rotation', async (ctx) => {
   const f = await fixture(ctx);
-  const user = lifecycleUser({ kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as Partial<User>);
+  const user = lifecycleUser({ kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 } as Partial<User>);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
@@ -438,43 +454,49 @@ test('6d. post-step-up validation failures surface the rotated recovery code', a
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ masterPasswordHash: 'hash', ...body }),
     }), f.env, 'owner');
-  // Each step consumes the recovery code as step-up proof, then fails
-  // validation: the replacement must ride the header (and be the stored
-  // code), or the user silently loses their only recovery path. The next
-  // step spends the header code, proving it is the live one.
+  // Parameter validation runs before step-up: a malformed request
+  // must not burn the one-time recovery code — no rotation header,
+  // and the stored code is still the live one for the next attempt.
   let code = RECOVERY;
-  const expectRotatedFailure = async (resp: Response, pattern: RegExp) => {
+  const expectUnconsumedFailure = async (resp: Response, pattern: RegExp) => {
     assert.equal(resp.status, 400);
     assert.match(await resp.text(), pattern);
-    const rotated = resp.headers.get('X-NodeWarden-New-Recovery-Code');
-    assert.ok(rotated && rotated !== code);
-    assert.equal(user.totpRecoveryCode, rotated);
-    code = rotated;
+    assert.equal(resp.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+    assert.equal(user.totpRecoveryCode, code);
   };
 
-  await expectRotatedFailure(
+  await expectUnconsumedFailure(
     await post(handlePutTwoFactorYubiKeyConfig, { recoveryCode: code }),
     /Yubico Client ID and Secret Key are required/);
-  await expectRotatedFailure(
+  await expectUnconsumedFailure(
     await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: 'invalid', recoveryCode: code }),
     /Invalid YubiKey OTP/);
-  await expectRotatedFailure(
+  await expectUnconsumedFailure(
     await post(handleSetKeys, { key: 'garbage', recoveryCode: code }),
     /key is not a valid encrypted string/);
-  await expectRotatedFailure(
+  await expectUnconsumedFailure(
     await post(handleChangePassword, { recoveryCode: code }),
     /newMasterPasswordHash and key must be provided together/);
-  // Replacing the authenticator: step-up via recovery code, then a bad
-  // token for the new secret must still surface the rotation.
-  await expectRotatedFailure(
-    await post(handleSetTotpStatus, {
-      enabled: true, secret: 'JBSWY3DPEHPK3PXQ', token: '000000', recoveryCode: code,
-    }),
-    /Invalid TOTP token/);
+  // Replacing the authenticator: step-up via recovery code is
+  // consumed first, then a bad token for the new secret fails — the
+  // rotated replacement must ride the header (and be the stored
+  // code), or the user silently loses their only recovery path.
+  const totpFailure = await post(handleSetTotpStatus, {
+    enabled: true, secret: 'JBSWY3DPEHPK3PXQ', token: '000000', recoveryCode: code,
+  });
+  assert.equal(totpFailure.status, 400);
+  assert.match(await totpFailure.text(), /Invalid TOTP token/);
+  const rotated = totpFailure.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated && rotated !== code);
+  assert.equal(user.totpRecoveryCode, rotated);
+  code = rotated;
 
   // A failed step-up consumes nothing: no header, stored code unchanged.
-  const failed = await post(handlePutTwoFactorYubiKeyConfig,
-    { recoveryCode: 'AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH' });
+  // (Valid Yubico shape, so the request reaches step-up at all.)
+  const failed = await post(handlePutTwoFactorYubiKeyConfig, {
+    yubicoClientId: '12345', yubicoSecretKey: 'abcDEF123+/=',
+    recoveryCode: 'AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH',
+  });
   assert.equal(failed.status, 400);
   assert.match(await failed.text(), /step-up verification failed/);
   assert.equal(failed.headers.get('X-NodeWarden-New-Recovery-Code'), null);

@@ -54,7 +54,7 @@ async function fixture(ctx: test.TestContext, cipherCount = 5) {
   const env = {
     DB: db,
     JWT_SECRET: 'inner-rigorous-test-jwt-secret-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({length:32},(_,i)=>i*7+3)).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=',
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     ATTACHMENTS: {
       get: async (key: string) => {

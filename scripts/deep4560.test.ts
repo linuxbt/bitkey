@@ -39,7 +39,7 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES('owner','owner@example.test','hash','key',1,6,32,4,'stamp','admin','active','now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES('owner','owner@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run();
   return { sqlite, storage: new StorageService(db) };
 }
@@ -108,7 +108,8 @@ test('deep4560: send purge, restore promotion, quiesce window, supply shapes', (
   // deep4800: the conditional delete dropped its GLOB predicate
   // (exact-equality guard) so garbage deletion_dates can purge;
   // the two selection queries keep theirs.
-  assert.equal(sends.split('deletion_date GLOB').length - 1, 2);
+  assert.equal(sends.split('SEND_PURGE_SELECTION').length - 1, 3);
+  assert.match(sends, /SEND_DELETION_DATE_NORM} GLOB \$\{SEND_DELETION_DATE_GLOB\}/);
   const imp = read('src/services/backup-import.ts');
   assert.ok(imp.indexOf('promoted = true;') < imp.indexOf('await clearBackupTrustAnchorsVerified(env);'));
   assert.match(imp, /do not re-run the restore/);

@@ -74,7 +74,7 @@ async function fixture(ctx: test.TestContext, seedUser = true) {
   const env = {
     DB: db,
     JWT_SECRET: 'deep25440-test-jwt-secret-longer-than-32-chars',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
     WEBAUTHN_ALLOWED_ORIGINS: 'https://vault.test',
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,

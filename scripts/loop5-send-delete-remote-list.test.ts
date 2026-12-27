@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,6 +33,12 @@ import { createBackupDestinationRecord } from '../shared/backup-schema';
 //    (never the URL); invite audit metadata carries only the SHA-256
 //    invite id, never the code.
 
+// Fixture server secrets must clear the low-entropy/dummy gates:
+// deterministic sha256-derived 32-byte keys, distinct per role.
+const fixtureKey = (label: string) =>
+  createHash('sha256').update(`batch4:loop5-send-delete-remote-list:${label}`).digest('base64');
+const fixtureJwt = () =>
+  createHash('sha256').update(`batch4:loop5-send-delete-remote-list:jwt`).digest('hex');
 const OWNER = 'owner';
 const RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 const enc = (seed: number) =>
@@ -43,7 +50,18 @@ async function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
-    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    run: async () => {
+      // D1 run() returns rows for SELECT / RETURNING statements and
+      // counts trigger writes in meta.changes; node:sqlite run()
+      // discards rows, so route those through all() + total_changes.
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        const results = sqlite.prepare(sql).all(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before }, results };
+      }
+      return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+    },
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
     all: async () => ({ success: true, results: sqlite.prepare(sql).all(...values) }),
   });
@@ -60,9 +78,9 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = fixtureKey('account');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
     OWNER, 'owner@example.test',
     await sealAccountSecret('JBSWY3DPEHPK3PXP', accountKey, OWNER, 'totp_secret'),
@@ -82,9 +100,9 @@ async function fixture(ctx: test.TestContext) {
   };
   const env = {
     DB: db,
-    JWT_SECRET: 'loop5-test-secret-loop5-test-secret-0123456789',
+    JWT_SECRET: fixtureJwt(),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
-    BACKUP_SETTINGS_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString('base64'),
+    BACKUP_SETTINGS_ENCRYPTION_KEY: fixtureKey('backup-settings'),
     BACKUP_ALLOWED_HOSTS: 'backup.example.test',
     ATTACHMENTS_KV: kv,
     NOTIFICATIONS_HUB: {
@@ -112,7 +130,7 @@ async function fixture(ctx: test.TestContext) {
   const sendCount = () => Number((sqlite.prepare('SELECT COUNT(*) AS n FROM sends').get() as any).n);
   const actor = {
     id: OWNER, email: 'owner@example.test', role: 'admin', status: 'active',
-    masterPasswordHash: 'hash',
+    masterPasswordHash: 'hash', securityStamp: 'stamp-1',
   } as unknown as User;
   return { sqlite, db, env, blobs, req, seedSend, sendCount, actor };
 }

@@ -24,10 +24,12 @@ test('lost-trust for another device requires MP + step-up', () => {
   assert.ok(fn.includes('verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult)'));
 });
 
-test('import SSH shell and incomplete FIDO2 are skipped', () => {
+test('import SSH shell kept, incomplete FIDO2 core fields skipped', () => {
   const src = read('src/handlers/import.ts');
-  assert.ok(src.includes('Number(importedType) === 5 && !cipher.sshKey'));
-  assert.ok(src.includes('picked?.counter == null'));
+  // SSH items are never skipped whole (client import lost 7/29);
+  // FIDO2 requires core identity/key fields, counter may be null.
+  assert.ok(src.includes('SSH items are never skipped whole'));
+  assert.ok(src.includes('!picked?.credentialId || !picked?.keyValue || !picked?.rpId'));
 });
 
 test('Send create requires text/fileName content', () => {

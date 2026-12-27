@@ -40,7 +40,7 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',0,600000,'stamp','now','now')").run();
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) => stmt.bind(...values.map((v) => v === undefined ? null : v));
-  const env = { DB: db, JWT_SECRET: 'x'.repeat(40), ACCOUNT_ENCRYPTION_KEY: '1R0HPuhHr2ritABBgTyGtH42ZXVGjc18CDDjFvgCpY4=' } // deep49440 F1: seal refuses constant-byte keys as unknown as Env;
+  const env = { DB: db, JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=', ACCOUNT_ENCRYPTION_KEY: '1R0HPuhHr2ritABBgTyGtH42ZXVGjc18CDDjFvgCpY4=' } // deep49440 F1: seal refuses constant-byte keys as unknown as Env;
   return { sqlite, db, safeBind, env };
 }
 
@@ -152,18 +152,27 @@ test('backup export enforces restore size limits and warns at 80%', async (ctx) 
   const f = await fixture(ctx);
   const pair = await generateHybridKeyPair();
   await registerBackupPublicKey(f.env, (await exportPublicKey({ publicKey: pair.mlkemPublicKey, ecdhPublicKey: pair.ecdhPublicKey })).json, 'owner');
-  // Legacy oversize vault predating the vault-data quota triggers.
-  f.sqlite.exec('DROP TRIGGER IF EXISTS quota_vault_ciphers_insert');
-  f.sqlite.exec('DROP TRIGGER IF EXISTS quota_vault_ciphers_update');
-  const insertBigCipher = (bytes: number) => {
-    f.sqlite.prepare("DELETE FROM ciphers WHERE id='big'").run();
-    f.sqlite.prepare("INSERT INTO ciphers(id,user_id,type,data,created_at,updated_at) VALUES('big','owner',1,?,'now','now')")
-      .run(JSON.stringify({ login: { username: 'x'.repeat(bytes) } }));
+  // A database near the 32 MiB restore limit, built from rows that
+  // each respect the 1 MiB row cap and the 24 MiB per-user vault
+  // quota (split across two users) so only the backup size limits
+  // are exercised.
+  f.sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES('owner2','owner2@example.test','verifier','key','7.AA==',1,6,256,4,'stamp2','user','active','now','now')").run();
+  f.sqlite.prepare("UPDATE users SET private_key='7.AA==', kdf_type=1, kdf_iterations=6, kdf_memory=256, kdf_parallelism=4, role='admin', status='active' WHERE id='owner'").run();
+  const insertBigCiphers = (totalBytes: number) => {
+    f.sqlite.prepare("DELETE FROM ciphers WHERE id LIKE 'big-%'").run();
+    const chunk = 900 * 1024;
+    const count = Math.ceil(totalBytes / chunk);
+    for (let i = 0; i < count; i += 1) {
+      f.sqlite.prepare("INSERT INTO ciphers(id,user_id,type,data,created_at,updated_at) VALUES(?,?,1,?,'now','now')")
+        .run(`big-${i}`, i % 2 ? 'owner2' : 'owner',
+          JSON.stringify({ login: { username: 'x'.repeat(chunk) } }));
+    }
   };
-  insertBigCipher(27 * 1024 * 1024);
+  insertBigCiphers(27 * 1024 * 1024);
   const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: false });
-  assert.ok((archive.manifest.sizeWarnings || []).length >= 1, 'expected 80% size warning in manifest');
-  insertBigCipher(33 * 1024 * 1024);
+  assert.ok((archive.manifest.sizeWarnings || []).some((w) => /Backup database is at \d+%/.test(w)),
+    'expected 80% size warning in manifest');
+  insertBigCiphers(33 * 1024 * 1024);
   await assert.rejects(buildBackupArchive(f.env, new Date(), { includeAttachments: false }), /too large to restore/);
 });
 

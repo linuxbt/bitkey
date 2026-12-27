@@ -73,9 +73,30 @@ test('anonymous recovery guessing cannot consume the authenticated master-passwo
       bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+      async run() {
+        if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          return { success: true, results, meta: { changes: results.length } };
+        }
+        return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+      },
     };
     return stmt;
+  },
+  _batchQueue: Promise.resolve(),
+  async batch(statements: any[]) {
+    const runBatch = async () => {
+      sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    };
+    const queued = this._batchQueue.then(runBatch, runBatch);
+    this._batchQueue = queued.catch(() => undefined);
+    return queued;
   } };
   const env = { DB: db } as Env;
   const auth = new AuthService(env);
@@ -86,7 +107,8 @@ test('anonymous recovery guessing cannot consume the authenticated master-passwo
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: user.email, masterPasswordHash: 'wrong-hash', recoveryCode: 'wrong-code' }),
   }), env);
-  for (let attempt = 0; attempt < 10; attempt++) assert.equal((await submit()).status, 400);
+  // Cross-IP recover account budget is 5/hour now.
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal((await submit()).status, 400);
   assert.equal((await submit()).status, 429);
   const accountRows = sqlite.prepare("SELECT ip FROM login_attempts_ip WHERE ip LIKE 'account:login:%'").all();
   assert.deepEqual(accountRows, []);
@@ -109,6 +131,19 @@ test('device permanent trust and single-device deletion require fresh password p
   const trust = ctx.mock.method(StorageService.prototype, 'updateTrustedTwoFactorTokensExpiryByDevice', async () => 1);
   const remove = ctx.mock.method(StorageService.prototype, 'deleteDevice', async () => false);
   ctx.mock.method(StorageService.prototype, 'getDevice', async () => null);
+  ctx.mock.method(StorageService.prototype, 'hasExtendableTrustedTwoFactorTokenByDevice', async () => true);
+  // Delete precheck sees targets on each submit; the residue check
+  // after the bound-row deletes sees none left.
+  let deleteTargetChecks = 0;
+  ctx.mock.method(StorageService.prototype, 'hasDeviceDeleteTargets', async () => ++deleteTargetChecks <= 3);
+  let boundDeletes = 0;
+  const fakeDb: any = { prepare(sql: string) {
+    const stmt: any = { bind: () => stmt,
+      async first() { return null; },
+      async all() { return { results: [] }; },
+      async run() { if (/^DELETE/i.test(sql)) boundDeletes += 1; return { success: true, results: [], meta: { changes: 1 } }; } };
+    return stmt;
+  }, async batch(statements: any[]) { const out = []; for (const st of statements) out.push(await st.run()); return out; } };
   ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByDevice', async () => 0);
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByDevice', async () => 0);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
@@ -118,13 +153,13 @@ test('device permanent trust and single-device deletion require fresh password p
   for (const handler of [handleTrustDevicePermanently, handleDeleteDevice]) {
     const submit = (masterPasswordHash?: string) => handler(new Request('https://localhost/api/devices/device', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),
-    }), {} as Env, user.id, 'device');
+    }), { DB: fakeDb } as Env, user.id, 'device');
     assert.equal((await submit()).status, 400);
     assert.equal((await submit('wrong')).status, 400);
     assert.equal((await submit('correct')).status, 200);
   }
   assert.equal(trust.mock.callCount(), 1);
-  assert.equal(remove.mock.callCount(), 1);
+  assert.ok(boundDeletes >= 2, 'bound trust/session rows deleted via DB');
 });
 
 for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const) {
@@ -140,13 +175,14 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
     ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => [{ id: 'key-one' }, { id: 'key-two' }]);
     ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
     ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 2);
+    user.totpSecret = 'JBSWY3DPEHPK3PXP';
     user.totpRecoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
     ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential', async () => true);
     ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
     ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => '$s2$new-verifier');
     const req = new Request('https://localhost/api/accounts/security', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'correct', recoveryCode: 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567',
-        newMasterPasswordHash: 'new', type: 0, id: 1,
+        newMasterPasswordHash: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=', type: 0, id: 1,
         key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
     });
     const env = { DB: {} } as Env;
@@ -163,8 +199,8 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
 
 test('an administrator ban revokes the target API key permanently', async ctx => {
   const target = { id: 'target', email: 'target@example.test', status: 'active', securityStamp: 'old-stamp', apiKey: 'sha256:old-key' } as User;
-  const actor = { id: 'admin', email: 'admin@example.test', status: 'active', role: 'admin', masterPasswordHash: 'stored' } as User;
-  ctx.mock.method(StorageService.prototype, 'getUserById', async () => target);
+  const actor = { id: 'admin', email: 'admin@example.test', status: 'active', role: 'admin', securityStamp: 'admin-stamp', masterPasswordHash: 'stored' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async (id: string) => id === 'admin' ? actor : target);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
@@ -195,7 +231,15 @@ test('a password change or ban between proof verification and persistence blocks
   const db: any = { prepare(sql: string) {
     let values: any[] = [];
     const stmt = { bind(...args: any[]) { values = args; return stmt; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } };
+      async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+      async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+      async run() {
+        if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          return { success: true, results, meta: { changes: results.length } };
+        }
+        return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+      } };
     return stmt;
   } };
   for (const status of ['active', 'banned']) {

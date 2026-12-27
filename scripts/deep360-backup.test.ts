@@ -92,7 +92,7 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'test-jwt-secret-for-deep360-backup',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
   } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
@@ -114,7 +114,7 @@ async function fixture(ctx: test.TestContext) {
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`
+     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(now, now);
   const pair = await generateHybridKeyPair();
   await registerBackupPublicKey(
@@ -327,6 +327,11 @@ test('4: prune ordering ignores remote mtime (touch cannot evict newer history)'
       return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${body}</multistatus>`, { status: 207 });
     }
     if (init.method === 'DELETE') { deleted.push(pathname.slice(1)); return new Response(null, { status: 204 }); }
+    if (init.method === 'HEAD') {
+      return deleted.includes(pathname.slice(1))
+        ? new Response(null, { status: 404 })
+        : new Response(null, { status: 200, headers: { 'Content-Length': '10' } });
+    }
     return new Response(null, { status: 405 });
   });
   const record = createBackupDestinationRecord('webdav', 0);

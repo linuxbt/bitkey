@@ -31,24 +31,40 @@ async function fixture(ctx: test.TestContext) {
       let values: any[] = [];
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async run() {
+          if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            return { success: true, results, meta: { changes: results.length } };
+          }
+          return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+        },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
       return statement;
     },
+    _batchQueue: Promise.resolve(),
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      const runBatch = async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) results.push(await statement.run());
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      };
+      const queued = this._batchQueue.then(runBatch, runBatch);
+      this._batchQueue = queued.catch(() => undefined);
+      return queued;
     },
   };
   await ensureStorageSchema(db);
-  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
+  // Archives must contain an active administrator (deep2640) and
+  // audit rows FK to users; seed the admin the fixture acts as.
+  sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at)
+    VALUES ('admin','admin@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','active','now','now')`);
+  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
   env.ATTACHMENTS_KV = {
@@ -139,7 +155,7 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
   const { env, sqlite, storage, privateKey, ecdhPrivateKey } = await fixture(ctx);
   sqlite.exec(`ALTER TABLE webauthn_credentials DROP COLUMN encrypted_direct_user_key;
     INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','now','now');
+    VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','now','now');
     INSERT INTO webauthn_credentials (id,user_id,name,public_key,credential_id,encrypted_user_key,supports_prf,created_at,updated_at)
     VALUES ('id','user','name','public','credential','4.legacy',1,'now','now')`);
   await ensureStorageSchema(env.DB);
@@ -191,7 +207,7 @@ test('legacy portable field is cleared on first read; portable-only values are u
   assert.equal('portable' in rewritten, false);
   assert.equal(JSON.parse(await decryptBackupSettingsRuntime(JSON.stringify(rewritten), env)).destinations[0].destination.password, 'provider-secret');
   // A legacy portable-only value (empty runtime) has no read path left.
-  const portableOnly = JSON.stringify({ version: 3, portableOnly: true, runtime: { iv: '', ciphertext: '' }, portable: envelope.portable });
+  const portableOnly = JSON.stringify({ version: 3, portableOnly: true, runtime: { iv: Buffer.alloc(12, 3).toString('base64'), ciphertext: Buffer.alloc(32, 4).toString('base64') }, portable: envelope.portable });
   assert.equal(await normalizeImportedBackupSettingsValue(portableOnly, env, 'UTC', true), null);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, portableOnly);
   await assert.rejects(loadBackupSettings(storage, env), BackupSettingsUnreadableError);
@@ -246,7 +262,7 @@ test('restore discards injected provider/unknown config and disables imported pl
   // signature check can reject it.
   tamperedDb.config = [...(tamperedDb.config || []), { key: 'registered', value: 'tampered' }];
   plainFiles['db.json'] = new TextEncoder().encode(JSON.stringify(tamperedDb));
-  await assert.rejects(importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true), /signature/i);
+  await assert.rejects(importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true), /signature|table count mismatch/i);
   // The unmodified plaintext archive restores and strips provider/unknown keys.
   plainFiles['db.json'] = plain;
   await importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true);
@@ -256,7 +272,7 @@ test('attachment export embeds blobs before signing so the signature matches the
   const { env, sqlite, privateKey, ecdhPrivateKey } = await fixture(ctx);
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','${now}','${now}');
     INSERT INTO folders (id,user_id,name,created_at,updated_at) VALUES ('f1','u1','f','${now}','${now}');
     INSERT INTO ciphers (id,user_id,type,folder_id,name,notes,favorite,data,reprompt,key,created_at,updated_at)
     VALUES ('c1','u1',1,'f1','login','',0,'{}',0,'7.AA==','${now}','${now}');
@@ -361,14 +377,20 @@ test('remote backup cannot be enabled without an active hybrid recovery key', as
       let values: any[] = [];
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async run() {
+          if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+            const results = sqlite.prepare(sql).all(...values);
+            return { success: true, results, meta: { changes: results.length } };
+          }
+          return { success: true, results: [], meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+        },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
       return statement;
     },
   };
-  const env = { DB: db, JWT_SECRET: 'bulk-boundary-test-jwt-secret-0123456789', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
+  const env = { DB: db, JWT_SECRET: 'bulk-boundary-test-jwt-secret-0123456789', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
   const enabled = [{ schedule: { enabled: true } }];
   const disabled = [{ schedule: { enabled: false } }];
 
@@ -426,26 +448,30 @@ test('backup settings CAS rejects stale writers and the settings lock serializes
   assert.deepEqual(order, ['a-start', 'a-end', 'b']);
 });
 
-async function backupAdminUser() {
+async function backupAdminUser(sqlite?: any) {
   // Each fixture gets a fresh in-memory DB; clear the limiter's static
   // table-ready flags so it recreates its tables there.
   const { RateLimitService } = await import('../src/services/ratelimit');
   (RateLimitService as any).strictBudgetTableReady = false;
   (RateLimitService as any).loginIpTableReady = false;
+  const masterPasswordHash = await createPasswordVerifier('client-hash');
+  // freshActorAfterProof re-reads the row: keep it identical.
+  sqlite?.prepare('UPDATE users SET master_password_hash = ?, security_stamp = ? WHERE id = ?')
+    .run(masterPasswordHash, 'stamp', 'admin');
   return {
     id: 'admin', email: 'admin@example.test', role: 'admin', status: 'active',
-    masterPasswordHash: await createPasswordVerifier('client-hash'),
+    masterPasswordHash, securityStamp: 'stamp',
     totpSecret: null, totpRecoveryCode: null, yubiKeyPublicIds: null,
   } as any;
 }
 
 test('concurrent retire and enable-save never leave an enabled schedule without a key', async ctx => {
-  const { env, storage } = await fixture(ctx);
+  const { env, storage, sqlite } = await fixture(ctx);
   env.BACKUP_ALLOWED_HOSTS = 'backup.example.test';
   await saveBackupSettings(storage, env, backupSettings());
   const active = await getActiveBackupPublicKey(env);
   assert.ok(active?.keyId);
-  const admin = await backupAdminUser();
+  const admin = await backupAdminUser(sqlite);
   const { handleRetireBackupPublicKey, handleUpdateAdminBackupSettings } = await import('../src/handlers/backup');
   const retire = () => handleRetireBackupPublicKey(new Request('https://vault.example.test/api/admin/backup/public-key/retire', {
     method: 'POST', body: JSON.stringify({ keyId: active.keyId, masterPasswordHash: 'client-hash' }),
@@ -464,9 +490,9 @@ test('concurrent retire and enable-save never leave an enabled schedule without 
 });
 
 test('retiring a wrong keyId does not disable schedules', async ctx => {
-  const { env, storage } = await fixture(ctx);
+  const { env, storage, sqlite } = await fixture(ctx);
   await saveBackupSettings(storage, env, backupSettings());
-  const admin = await backupAdminUser();
+  const admin = await backupAdminUser(sqlite);
   const { handleRetireBackupPublicKey } = await import('../src/handlers/backup');
   const response = await handleRetireBackupPublicKey(new Request('https://vault.example.test/api/admin/backup/public-key/retire', {
     method: 'POST', body: JSON.stringify({ keyId: 'not-the-active-key', masterPasswordHash: 'client-hash' }),

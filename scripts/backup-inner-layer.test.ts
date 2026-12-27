@@ -43,7 +43,7 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'inner-layer-test-jwt-secret-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=',
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   } as Env;
   const pair = await generateHybridKeyPair();
@@ -54,7 +54,7 @@ async function fixture(ctx: test.TestContext) {
   );
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');`);
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','${now}','${now}');`);
   for (let i = 0; i < 5; i += 1) {
     sqlite.prepare(`INSERT INTO ciphers (id,user_id,type,name,notes,favorite,data,reprompt,key,created_at,updated_at)
       VALUES (?, 'u1', 1, ?, '', 0, '{}', 0, '7.AA==', ?, ?)`).run(`c${i}`, `login-${i}`, now, now);

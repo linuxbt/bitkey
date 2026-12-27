@@ -161,7 +161,7 @@ test('new backups refuse a pure ML-KEM recipient (no classical leg)', async () =
 
 test('pure ML-KEM recovery file format is rejected', async () => {
   const pair = await generateHybridKeyPair();
-  const passphrase = 'Correct horse battery staple 1';
+  const passphrase = 'Correct horse battery staple 1!';
   const file = await encryptHybridPrivateKeyFile(
     {
       mlkemPrivateKey: pair.mlkemSecretKey,
@@ -176,7 +176,7 @@ test('pure ML-KEM recovery file format is rejected', async () => {
 
 test('hybrid recovery file bundles both private legs and binds both public keys', async () => {
   const pair = await generateHybridKeyPair();
-  const passphrase = 'Correct horse battery staple 1';
+  const passphrase = 'Correct horse battery staple 1!';
   const file = await encryptHybridPrivateKeyFile(
     {
       mlkemPrivateKey: pair.mlkemSecretKey,
@@ -192,7 +192,7 @@ test('hybrid recovery file bundles both private legs and binds both public keys'
   assert.deepEqual(keys.mlkemPrivateKey, pair.mlkemSecretKey);
   assert.deepEqual(keys.ecdhPrivateKey, pair.ecdhPrivateKey);
   assert.deepEqual(keys.ecdhPublicKey, pair.ecdhPublicKey);
-  await assert.rejects(decryptRecoveryPrivateKeys(file, 'Wrong passphrase 123'), /authentication failed/);
+  await assert.rejects(decryptRecoveryPrivateKeys(file, 'Wrong passphrase 123!'), /authentication failed/);
   // Swapping the header classical public key breaks AAD/fingerprint checks.
   const other = await generateHybridKeyPair();
   const { bytesToBase64Url } = await import('../src/crypto/backup-v4/base64.js');
@@ -236,7 +236,7 @@ test('pure ML-KEM public key export is rejected on import', async () => {
     publicKey: bytesToBase64Url(publicKey),
     keyId: '0'.repeat(64),
   });
-  await assert.rejects(importPublicKey(legacyJson), /Unsupported format version/);
+  await assert.rejects(importPublicKey(legacyJson), /Invalid public key format: unexpected fields/);
 });
 
 test('container encoding rejects inconsistent block counts', async () => {
@@ -295,7 +295,7 @@ test('backup source-authentication signature verifies only the exact signed fiel
 
 
 test('recovery drill: hybrid keygen -> backup -> recovery-file restore', async () => {
-  const passphrase = 'Drill passphrase 12345';
+  const passphrase = 'Drill passphrase 12345!';
   const generated = await generateRecoveryKey({ passphrase });
   assert.equal(generated.recoveryFile.header.formatVersion, 2);
   const chunks = [new TextEncoder().encode('drill payload')];

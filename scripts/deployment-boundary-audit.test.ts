@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { Buffer } from 'node:buffer';
 import ts from 'typescript';
 import { BackupTransferRunner } from '../src/durable/backup-transfer-runner';
 import { StorageService } from '../src/services/storage';
@@ -61,22 +62,43 @@ test('local restore, remote restore and exports reject the same active backup le
 });
 
 test('clearing audit history requires fresh proof before deleting any row', async ctx => {
-  const actor = { id: 'admin', role: 'admin', status: 'active', masterPasswordHash: 'stored', email: 'admin@example.test' } as User;
+  const actor = { id: 'admin', role: 'admin', status: 'active', masterPasswordHash: 'stored', email: 'admin@example.test', securityStamp: 'stamp' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => actor);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (proof: string) => proof === 'correct');
-  const clear = ctx.mock.method(StorageService.prototype, 'clearAuditLogs', async () => 3);
+  // The handler clears via the repo function on env.DB directly;
+  // count the delete batches on a fake DB (3 rows, then done).
+  let clearCalls = 0;
+  const fakeDb = {
+    prepare: (sql: string) => ({
+      bind: () => ({
+        run: async () => {
+          if (sql.startsWith('DELETE FROM audit_logs')) {
+            clearCalls += 1;
+            return { success: true, meta: { changes: 3 } };
+          }
+          return { success: true, meta: { changes: 0 } };
+        },
+        first: async () => null,
+        all: async () => ({ success: true, results: [] }),
+      }),
+    }),
+    batch: async (statements: any[]) => Promise.all(statements.map((st) => st.run())),
+  };
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   const submit = (masterPasswordHash?: string) => handleAdminClearAuditLogs(new Request('https://vault/api/admin/audit', {
     method: 'DELETE', body: JSON.stringify({ masterPasswordHash }),
-  }), {} as Env, actor);
+  }), { DB: fakeDb } as unknown as Env, actor);
   assert.equal((await submit()).status, 400);
   assert.equal((await submit('wrong')).status, 400);
-  assert.equal(clear.mock.callCount(), 0);
+  assert.equal(clearCalls, 0);
   const response = await submit('correct');
   assert.equal(response.status, 200);
-  assert.equal((await response.json() as any).deleted, 3);
-  assert.equal(clear.mock.callCount(), 1);
+  const cleared = await response.json() as any;
+  assert.equal(cleared.deleted, 3);
+  assert.equal(cleared.truncated, false);
+  assert.equal(clearCalls, 1);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
 });
 
@@ -86,8 +108,18 @@ test('KV provisioning rejects malicious project names before invoking Wrangler (
   let config = `name = "${title}"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\n`;
   const id = 'a'.repeat(32);
   const modules: Record<string, unknown> = {
+    'node:buffer': { Buffer },
     'node:path': path,
-    'node:fs': { readFileSync: () => config, writeFileSync: (_file: string, value: string) => { config = value; } },
+    'node:fs': {
+      readFileSync: () => config,
+      writeFileSync: (_file: string, value: string) => { config = value; },
+      // ensure-kv reads the config through a single fd now.
+      openSync: () => 3,
+      closeSync: () => {},
+      fstatSync: () => ({ size: Buffer.byteLength(config), nlink: 1, mode: 0o644 }),
+      readSync: (_fd: number, buffer: Buffer, offset: number, length: number, position: number) =>
+        Buffer.from(config).copy(buffer, offset, position, position + length),
+    },
     'node:child_process': { execFileSync(file: string, args: string[], options: any) {
       calls.push({ file, args, options });
       return args.at(-1) === 'list' ? '[]' : `id = "${id}"`;
@@ -101,7 +133,7 @@ test('KV provisioning rejects malicious project names before invoking Wrangler (
   assert.ok(!config.includes(id));
 });
 
-test('PWA activation removes old runtime caches and never serves their connector while offline', async () => {
+test('PWA activation purges older-than-previous caches, keeps the previous pair, and never serves their connector while offline', async () => {
   const source = ts.createSourceFile('vite.config.ts', readFileSync('webapp/vite.config.ts', 'utf8'), ts.ScriptTarget.Latest, true);
   const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'buildServiceWorkerSource');
   assert.ok(declaration);
@@ -119,9 +151,11 @@ test('PWA activation removes old runtime caches and never serves their connector
   let activation!: Promise<unknown>;
   listeners.activate({ waitUntil: (promise: Promise<unknown>) => { activation = promise; } });
   await activation;
-  assert.deepEqual([...cacheNames].sort(), ['nodewarden-pwa-new-release-runtime', 'nodewarden-pwa-new-release-shell', 'other-app']);
+  // The previous version's pair survives activation (a pre-deploy
+  // page may still lazy-load its chunks); anything older is purged.
+  assert.deepEqual([...cacheNames].sort(), ['nodewarden-pwa-new-release-runtime', 'nodewarden-pwa-new-release-shell', 'nodewarden-pwa-runtime', 'other-app']);
   let response!: Promise<Response>;
-  listeners.fetch({ request: new Request('https://vault.test/webauthn-connector.html'), respondWith: (promise: Promise<Response>) => { response = promise; } });
+  listeners.fetch({ request: new Request('https://vault.test/webauthn-connector.html'), respondWith: (promise: Promise<Response>) => { response = promise; }, waitUntil: () => {} });
   assert.equal((await response).status, 503);
   assert.ok(opened.every(name => name.startsWith('nodewarden-pwa-new-release-')));
 });

@@ -81,7 +81,7 @@ test('deep15840: offline record is rewritten with the hydrated profile, guarded 
 test('deep15840: copy buttons carry accessible labels', () => {
   const detail = read('webapp/src/components/vault/VaultDetailView.tsx');
   assert.match(detail,
-    /password-history-copy-btn" aria-label=\{t\('txt_copy'\)\}/);
+    /password-history-copy-btn\" aria-label=\{`\$\{t\('txt_copy'\)\} \$\{t\('txt_password'\)\}`\}/);
   const totp = read('webapp/src/components/TotpCodesPage.tsx');
   assert.match(totp, /aria-label=\{`\$\{t\('txt_copy'\)\}: \$\{name\}`\}/);
 });

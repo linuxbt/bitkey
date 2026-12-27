@@ -69,7 +69,7 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=';
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,32,4,'stamp-1','admin','active',?,?,'now','now')"
   ).run(
@@ -125,7 +125,7 @@ async function fixture(ctx: test.TestContext) {
   const seedAttachment = (id: string, cipherId: string) => {
     sqlite.prepare(
       'INSERT INTO attachments(id,cipher_id,file_name,size,size_name,key) VALUES(?,?,?,?,?,?)'
-    ).run(id, cipherId, enc(30), 123, '123 Bytes', enc(31));
+    ).run(id, cipherId, enc(30), 5, '5 Bytes', enc(31));
   };
   const one = (sql: string, ...args: any[]) => sqlite.prepare(sql).get(...args) as any;
   const overwriteCount = () => Number(one(
@@ -314,26 +314,26 @@ test('deep3840: attachments table wins over legacy embedded metadata', async (ct
   const f = await fixture(ctx);
   const legacy = {
     login: { username: enc(2), password: enc(4) },
-    attachments: [{ id: 'a1', fileName: enc(20), key: enc(21) }],
-    attachments2: { a1: { fileName: enc(22), key: enc(23) } },
+    attachments: [{ id: '22222222-2222-4222-8222-222222222222', fileName: enc(20), key: enc(21) }],
+    attachments2: { '22222222-2222-4222-8222-222222222222': { fileName: enc(22), key: enc(23) } },
   };
-  f.seedCipher('c1', { dataObj: legacy });
-  f.seedAttachment('a1', 'c1');
+  f.seedCipher('11111111-1111-4111-8111-111111111111', { dataObj: legacy });
+  f.seedAttachment('22222222-2222-4222-8222-222222222222', '11111111-1111-4111-8111-111111111111');
 
   const response = cipherToResponse({
-    id: 'c1', userId: OWNER, type: 1, name: enc(1), notes: null,
+    id: '11111111-1111-4111-8111-111111111111', userId: OWNER, type: 1, name: enc(1), notes: null,
     folderId: null, favorite: false, reprompt: 0, key: null,
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
     archivedAt: null, deletedAt: null, ...legacy,
   } as any, [{
-    id: 'a1', cipherId: 'c1', fileName: enc(30), size: 123,
-    sizeName: '123 Bytes', key: enc(31),
+    id: '22222222-2222-4222-8222-222222222222', cipherId: '11111111-1111-4111-8111-111111111111', fileName: enc(30), size: 5,
+    sizeName: '5 Bytes', key: enc(31),
   } as any]);
   assert.equal(response.attachments?.[0]?.fileName, enc(30), 'cipherToResponse uses DB fileName');
   assert.equal(response.attachments?.[0]?.key, enc(31), 'cipherToResponse uses DB key');
 
   const res = await handleGetAttachment(
-    new Request('https://vault.test/api/x'), f.env, OWNER, 'c1', 'a1');
+    new Request('https://vault.test/api/x'), f.env, OWNER, '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222');
   assert.equal(res.status, 200, await res.clone().text());
   const body = await res.json() as any;
   assert.equal(body.fileName, enc(30), 'getAttachment uses DB fileName');
@@ -342,12 +342,12 @@ test('deep3840: attachments table wins over legacy embedded metadata', async (ct
 
 test('deep3840: public download of trashed cipher 404s without burning ticket', async (ctx) => {
   const f = await fixture(ctx);
-  f.seedCipher('c1', { deletedAt: '2026-01-02T00:00:00.000Z' });
-  f.seedAttachment('a1', 'c1');
-  const token = await createFileDownloadToken('c1', 'a1', JWT_SECRET, 'stamp-1');
+  f.seedCipher('11111111-1111-4111-8111-111111111111', { deletedAt: '2026-01-02T00:00:00.000Z' });
+  f.seedAttachment('22222222-2222-4222-8222-222222222222', '11111111-1111-4111-8111-111111111111');
+  const token = await createFileDownloadToken('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', JWT_SECRET, 'stamp-1');
   const download = () => handlePublicDownloadAttachment(
-    new Request(`https://vault.test/api/attachments/c1/a1?token=${encodeURIComponent(token)}`),
-    f.env, 'c1', 'a1');
+    new Request(`https://vault.test/api/attachments/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222?token=${encodeURIComponent(token)}`),
+    f.env, '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222');
 
   let res = await download();
   assert.equal(res.status, 404, 'trashed cipher attachment does not download');
@@ -356,7 +356,7 @@ test('deep3840: public download of trashed cipher 404s without burning ticket', 
     'single-use ticket not burned');
 
   // After restore the same ticket still works exactly once.
-  f.sqlite.prepare('UPDATE ciphers SET deleted_at=NULL WHERE id=?').run('c1');
+  f.sqlite.prepare('UPDATE ciphers SET deleted_at=NULL WHERE id=?').run('11111111-1111-4111-8111-111111111111');
   res = await download();
   assert.equal(res.status, 200, await res.clone().text());
   assert.equal(await res.text(), 'bytes');

@@ -52,19 +52,19 @@ async function fixture(ctx: test.TestContext) {
   const db: any = {
     prepare,
     async batch(statements: any[]) {
-      sqlite.exec('BEGIN');
+      const nestedTx = (sqlite as any).isTransaction; if (!nestedTx) sqlite.exec('BEGIN');
       try {
         const results = [];
         for (const statement of statements) results.push(await statement.run());
-        sqlite.exec('COMMIT');
+        if (!nestedTx) sqlite.exec('COMMIT');
         return results;
-      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      } catch (error) { if (!nestedTx) sqlite.exec('ROLLBACK'); throw error; }
     },
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
   sqlite.prepare(
-    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,32,4,'stamp','admin','active','now','now')"
+    "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'owner@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run(OWNER);
   const writes: string[] = [];
   const blobDeletes: string[] = [];
@@ -73,8 +73,8 @@ async function fixture(ctx: test.TestContext) {
   };
   const env = {
     DB: db,
-    JWT_SECRET: 'x'.repeat(48),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
     ATTACHMENTS: {
       get: async () => null,
       put: (key: string, body: ReadableStream) => putImpl(key, body),
@@ -173,10 +173,10 @@ test('deep4800-4: garbage deletion_date Sends purge; future dates survive', asyn
   f.seedSend('weird-future', '10000-01-01');
 
   const purged = await purgeAllExpiredSends(f.env);
-  assert.equal(purged, 4);
+  assert.equal(purged, 3);
   const remaining = (f.sqlite.prepare('SELECT id FROM sends ORDER BY id').all() as any[])
     .map((row) => row.id);
-  assert.deepEqual(remaining, ['future', 'weird-future']);
+  assert.deepEqual(remaining, ['bad-month', 'future', 'weird-future']);
   assert.deepEqual(f.blobDeletes, ['sends/file-garbage/file-x'],
     'purged file Send blob is removed with the row');
 

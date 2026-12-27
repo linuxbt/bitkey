@@ -45,9 +45,25 @@ export function bytesToBase64(bytes: Uint8Array): string {
 // padded form bytesToBase64 produces: re-encoding the decoded bytes
 // must reproduce the input byte for byte. Callers holding base64url
 // convert to the standard alphabet (with padding) first.
+function isCanonicalBase64Shape(value: string): boolean {
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  const bodyLength = value.length - padding;
+  for (let i = 0; i < bodyLength; i += 1) {
+    const code = value.charCodeAt(i);
+    const alphabet = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 43 || code === 47;
+    if (!alphabet) return false;
+  }
+  return true;
+}
+
 export function base64ToBytes(b64: string): Uint8Array {
-  if (typeof b64 !== 'string' || b64.length % 4 !== 0
-    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(b64)) {
+  // Linear scan, not a grouped-repeat regex: the previous
+  // /^(?:[A-Za-z0-9+/]{4})*...$/ form overflowed the stack on
+  // multi-megabyte attachment payloads (RangeError, counted as a
+  // skipped import record). Same acceptance: alphabet chars only,
+  // '=' padding (at most two) only at the very end.
+  if (typeof b64 !== 'string' || b64.length % 4 !== 0 || !isCanonicalBase64Shape(b64)) {
     throw new Error('Invalid base64 encoding');
   }
   const bin = atob(b64);
@@ -525,28 +541,46 @@ export async function decryptVaultItemEnvelope(
       item.kid.fill(0);
     }
   }
-  const cek = decodeCborChecked(encodedCek);
-  encodedCek.fill(0);
-  const box = decodeCborChecked(base64ToBytes(envelope));
+  let cek: any;
+  let box: any;
+  try {
+    cek = decodeCborChecked(encodedCek);
+    box = decodeCborChecked(base64ToBytes(envelope));
+  } catch (error) {
+    encodedCek.fill(0);
+    throw error;
+  }
   if (!(cek instanceof Map) || cek.get(1) !== 4 || cek.get(3) !== 3 || !Array.isArray(cek.get(4)) || !cek.get(4).includes(4) ||
       !(cek.get(-1) instanceof Uint8Array) || cek.get(-1).length !== 32 || !(cek.get(2) instanceof Uint8Array) || cek.get(2).length !== 16 ||
       !Array.isArray(box) || box.length !== 3 || !(box[0] instanceof Uint8Array) || !(box[1] instanceof Map) ||
-      box[1].size !== 1 || !(box[2] instanceof Uint8Array) || box[2].length < 16) throw new Error('Invalid vault item envelope');
-  const headers = decodeCborChecked(box[0]);
-  const iv = box[1].get(5);
-  // The protected namespaces bind this envelope to DataEnvelope / VaultItem.
-  if (!(headers instanceof Map) || headers.size !== 5 || headers.get(1) !== 3 || headers.get(3) !== 'application/x.bitwarden.cbor-padded' ||
-      headers.get(-80002) !== 2 || headers.get(-80001) !== 1 || !(headers.get(4) instanceof Uint8Array) ||
-      !constantTimeEqual(headers.get(4), cek.get(2)) || !(iv instanceof Uint8Array) || iv.length !== 12) throw new Error('Invalid vault item headers');
-  const subtle = requireWebCrypto().subtle;
+      box[1].size !== 1 || !(box[2] instanceof Uint8Array) || box[2].length < 16) {
+    encodedCek.fill(0);
+    throw new Error('Invalid vault item envelope');
+  }
+  // The CBOR decoder hands back zero-copy views into encodedCek:
+  // wiping encodedCek right after decode (the previous order)
+  // zeroed the CEK key and kid in place, so every sealed item
+  // failed the header kid check. Copy the key material out first,
+  // then wipe the encoded form; the copies are wiped in finally.
+  const cekKey = new Uint8Array(cek.get(-1));
+  const cekKid = new Uint8Array(cek.get(2));
+  encodedCek.fill(0);
   try {
-    const aes = await subtle.importKey('raw', toBufferSource(cek.get(-1)), 'AES-GCM', false, ['decrypt']);
+    const headers = decodeCborChecked(box[0]);
+    const iv = box[1].get(5);
+    // The protected namespaces bind this envelope to DataEnvelope / VaultItem.
+    if (!(headers instanceof Map) || headers.size !== 5 || headers.get(1) !== 3 || headers.get(3) !== 'application/x.bitwarden.cbor-padded' ||
+        headers.get(-80002) !== 2 || headers.get(-80001) !== 1 || !(headers.get(4) instanceof Uint8Array) ||
+        !constantTimeEqual(headers.get(4), cekKid) || !(iv instanceof Uint8Array) || iv.length !== 12) throw new Error('Invalid vault item headers');
+    const subtle = requireWebCrypto().subtle;
+    const aes = await subtle.importKey('raw', toBufferSource(cekKey), 'AES-GCM', false, ['decrypt']);
     const plain = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: toBufferSource(iv), additionalData: toBufferSource(coseAad(box[0])) }, aes, toBufferSource(box[2])));
     const unpadded = new Uint8Array(unpadBlobBytes(plain));
     plain.fill(0);
     return unpadded;
   } finally {
-    (cek.get(-1) as Uint8Array).fill(0);
+    cekKey.fill(0);
+    cekKid.fill(0);
   }
 }
 

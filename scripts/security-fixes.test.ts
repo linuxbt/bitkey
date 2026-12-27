@@ -42,7 +42,8 @@ const localeUtils = createRequire(import.meta.url)('./i18n-utils.cjs') as {
   writeLocale: (fileName: string, variableName: string, table: unknown, header: string) => void;
 };
 
-const JWT_SECRET = 'security-fixes-test-secret-with-32-plus-chars';
+const JWT_SECRET = crypto.randomUUID() + crypto.randomUUID();
+const ACCOUNT_ENCRYPTION_KEY = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64');
 
 function baseUser(overrides: Partial<User> = {}): User {
   return {
@@ -103,7 +104,7 @@ test('password hint responses do not disclose account existence or hints', async
 
 test('changing the master password revokes remembered 2FA devices', async (ctx) => {
   mockAudit(ctx);
-  const user = baseUser({ kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
+  const user = baseUser({ kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 });
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
@@ -116,13 +117,13 @@ test('changing the master password revokes remembered 2FA devices', async (ctx) 
   const submit = (extra: Record<string, unknown>) => handleChangePassword(new Request('https://vault.example.test/api/accounts/password', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ masterPasswordHash: 'old', newMasterPasswordHash: 'new', ...extra,
-        key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
+      body: JSON.stringify({ masterPasswordHash: Buffer.alloc(32, 5).toString('base64'), newMasterPasswordHash: Buffer.alloc(32, 6).toString('base64'), ...extra,
+        key: `2.${Buffer.alloc(16, 1).toString('base64')}|${Buffer.alloc(80, 2).toString('base64')}|${Buffer.alloc(32, 3).toString('base64')}` }),
   }), { JWT_SECRET } as unknown as Env, user.id);
   // Existing TOTP factor: master password alone no longer suffices.
   assert.equal((await submit({})).status, 400);
   const response = await submit({ currentTotpToken: currentTotpCode(user.totpSecret!) });
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 200, await response.clone().text());
   assert.equal(revoke.mock.callCount(), 1);
   assert.deepEqual(revoke.mock.calls[0].arguments, [user.id]);
 });
@@ -152,7 +153,7 @@ test('banning a user rotates the security stamp and revokes remembered devices',
   mockAudit(ctx);
   const admin = baseUser({ id: 'admin', role: 'admin', email: 'admin@example.test', totpRecoveryCode: 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567' });
   const target = baseUser({ id: 'target', email: 'target@example.test' });
-  ctx.mock.method(StorageService.prototype, 'getUserById', async () => target);
+  ctx.mock.method(StorageService.prototype, 'getUserById', async (id: string) => id === admin.id ? admin : target);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
   const revoke = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
@@ -162,9 +163,9 @@ test('banning a user rotates the security stamp and revokes remembered devices',
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status: 'banned', masterPasswordHash: 'admin-verifier', recoveryCode: admin.totpRecoveryCode }),
-  }), { JWT_SECRET, DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+  }), { JWT_SECRET, DB: stepUpTestDb(ctx).db,
     NOTIFICATIONS_HUB: { idFromName: () => 'target', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env, admin, target.id);
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 200, await response.clone().text());
   assert.equal(target.status, 'banned');
   assert.notEqual(target.securityStamp, 'stamp-before');
   assert.equal(revoke.mock.callCount(), 1);
@@ -218,14 +219,14 @@ test('registration rejects malformed email addresses before creating an account'
   for (const email of ['@example.com', 'owner@example', 'owner name@example.com', 'owner@@example.com']) {
     const response = await handleRegister(new Request('https://vault.example.test/api/accounts/register', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, masterPasswordHash: 'test', key: 'test' }),
+      body: JSON.stringify({ email, masterPasswordHash: Buffer.alloc(32, 5).toString('base64'), key: 'test' }),
     }), { JWT_SECRET } as Env);
     assert.equal(response.status, 400, email);
     assert.match(await response.text(), /Invalid email address/);
   }
   const response = await handleRegister(new Request('https://vault.example.test/api/accounts/register', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: `${'a'.repeat(100_000)}!`, masterPasswordHash: 'test', key: 'test' }),
+    body: JSON.stringify({ email: `${'a'.repeat(100_000)}!`, masterPasswordHash: Buffer.alloc(32, 5).toString('base64'), key: 'test' }),
   }), { JWT_SECRET } as Env);
   assert.equal(response.status, 400);
 });
@@ -324,16 +325,42 @@ function stepUpTestDb(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
   sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER)');
+  sqlite.exec('CREATE TABLE invites(code TEXT PRIMARY KEY, created_by TEXT, used_by TEXT, expires_at TEXT, status TEXT, created_at TEXT, updated_at TEXT)');
+  sqlite.exec("CREATE TABLE audit_logs(id TEXT PRIMARY KEY, actor_user_id TEXT, action TEXT, category TEXT DEFAULT 'system', level TEXT DEFAULT 'info', target_type TEXT, target_id TEXT, metadata TEXT, created_at TEXT)");
+  sqlite.exec('CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT)');
   const db: any = { prepare(sql: string) {
     let values: any[] = [];
     const stmt = {
       bind(...args: any[]) { values = args; return stmt; },
-      async first() { return sqlite.prepare(sql).get(...values) ?? null; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
-      async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+      async first(column?: string) {
+        const row = sqlite.prepare(sql).get(...values) as any;
+        if (!row) return null;
+        return column ? row[column] ?? null : row;
+      },
+      async run() {
+        const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        if (/RETURNING/i.test(sql) || /^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql)) {
+          const results = sqlite.prepare(sql).all(...values);
+          const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+          return { success: true, meta: { changes: after - before }, results };
+        }
+        const info = sqlite.prepare(sql).run(...values);
+        const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
+        return { success: true, meta: { changes: after - before, last_row_id: Number(info.lastInsertRowid) }, results: [] };
+      },
+      async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
     };
     return stmt;
-  }, async batch(stmts: any[]) { return Promise.all(stmts.map((stmt) => stmt.run())); } };
+  }, async batch(stmts: any[]) {
+    const nested = Boolean((sqlite as any).isTransaction);
+    if (!nested) sqlite.exec('BEGIN');
+    try {
+      const results = [];
+      for (const stmt of stmts) results.push(await stmt.run());
+      if (!nested) sqlite.exec('COMMIT');
+      return results;
+    } catch (error) { if (!nested) sqlite.exec('ROLLBACK'); throw error; }
+  }, withSession() { return db; } };
   return { sqlite, db };
 }
 
@@ -392,7 +419,7 @@ test('step-up: TOTP proof accepts a current code and rejects a wrong one', async
 
 test('step-up failures are recorded in the cross-IP account budget and the hourly cap blocks proof', async (ctx) => {
   const { sqlite, db } = stepUpTestDb(ctx);
-  const env = { DB: db } as Env;
+  const env = { DB: db, JWT_SECRET, ACCOUNT_ENCRYPTION_KEY } as Env;
   const user = baseUser({ totpSecret: null, yubikeyKey1: 'cccccccccccc', totpRecoveryCode: STEP_UP_RECOVERY });
   // Authenticated budget row (deep360 #33 separation).
   const key = `account:stepup:${createHash('sha256').update(user.id).digest('hex')}:auth`;
@@ -434,7 +461,7 @@ test('registering a login passkey while a factor exists requires step-up at atte
   const { db } = stepUpTestDb(ctx);
   const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
-  ctx.mock.method(StorageService.prototype, 'saveAccountPasskeyChallenge', async () => {});
+  ctx.mock.method(StorageService.prototype, 'saveAccountPasskeyChallenge', async () => true);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   const submit = (extra: Record<string, unknown>) => handleGetAccountPasskeyAttestationOptions(
@@ -480,13 +507,14 @@ test('key replacement and API-key view/rotate require step-up when a factor exis
 test('backup and admin operations require step-up beyond the master password', async (ctx) => {
   mockAudit(ctx);
   const { db } = stepUpTestDb(ctx);
-  const env = { DB: db } as Env;
+  const env = { DB: db, JWT_SECRET, ACCOUNT_ENCRYPTION_KEY } as Env;
   const admin = baseUser({ role: 'admin', totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => admin);
   let invites = 0;
-  ctx.mock.method(StorageService.prototype, 'createInvite', async () => { invites += 1; });
+  ctx.mock.method(StorageService.prototype, 'createInvite', async () => { invites += 1; return true; });
 
   const invite = (body: Record<string, unknown>) => handleAdminCreateInvite(
     new Request('https://vault.example.test/api/admin/invites', {
@@ -496,7 +524,7 @@ test('backup and admin operations require step-up beyond the master password', a
   assert.equal((await invite({ masterPasswordHash: 'hash' })).status, 400);
   assert.equal(invites, 0);
   const created = await invite({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY });
-  assert.equal(created.status, 201);
+  assert.equal(created.status, 201, await created.clone().text());
   assert.equal(invites, 1);
   // Recovery-code step-up is one-time now that admin wires the sink: the
   // replacement rides the response header and is the only valid code.
@@ -520,8 +548,7 @@ test('backup and admin operations require step-up beyond the master password', a
 test('invite list is masked, delete resolves the opaque id, audit settings and Yubico credentials require step-up', async (ctx) => {
   mockAudit(ctx);
   const { sqlite, db } = stepUpTestDb(ctx);
-  sqlite.exec('CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT)');
-  const env = { DB: db } as Env;
+  const env = { DB: db, JWT_SECRET, ACCOUNT_ENCRYPTION_KEY } as Env;
   const admin = baseUser({ role: 'admin', totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
@@ -532,7 +559,10 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
 
   const code = '0123456789abcdef0123456789abcdef01234567';
-  const invite = { code, status: 'active', createdBy: admin.id, usedBy: null,
+  // Stored rows carry SHA-256(code); the opaque list id is that hash.
+  const storedCode = createHash('sha256').update(code).digest('hex');
+  sqlite.prepare('INSERT INTO invites(code, created_by, expires_at, status, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)').run(storedCode, admin.id, new Date(Date.now() + 3600_000).toISOString(), 'active', new Date().toISOString(), new Date().toISOString());
+  const invite = { code: storedCode, status: 'active', createdBy: admin.id, usedBy: null,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 3600_000).toISOString() };
   ctx.mock.method(StorageService.prototype, 'listInvites', async () => [invite]);
@@ -554,7 +584,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.equal(deletedCode, '');
   const deleted = await del({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY });
   assert.equal(deleted.status, 204);
-  assert.equal(deletedCode, code);
+  assert.equal(deletedCode, storedCode);
   const rotatedAfterDelete = deleted.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotatedAfterDelete && rotatedAfterDelete !== STEP_UP_RECOVERY);
 
@@ -588,12 +618,20 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.equal(putConfig.status, 200);
   const rotated2 = putConfig.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated2 && rotated2 !== rotated1);
-  const bootstrapBlocked = await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: 'invalid' });
+  // OTP shape is judged before proof: a malformed OTP neither reaches
+  // step-up nor burns the one-time recovery code.
+  const bootstrapMalformed = await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: 'invalid' });
+  assert.match(await bootstrapMalformed.text(), /Invalid YubiKey OTP/);
+  assert.equal(admin.totpRecoveryCode, rotated2);
+  const shapeValidOtp = 'c'.repeat(44);
+  const bootstrapBlocked = await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: shapeValidOtp });
   assert.match(await bootstrapBlocked.text(), /step-up/);
+  assert.equal(admin.totpRecoveryCode, rotated2);
+  ctx.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
   const bootstrapPassed = await post(handleBootstrapTwoFactorYubiKeyConfig,
-    { otp: 'invalid', recoveryCode: rotated2 });
-  assert.match(await bootstrapPassed.text(), /Invalid YubiKey OTP/);
-  // Step-up consumed rotated2 before the OTP check failed: the replacement
+    { otp: shapeValidOtp, recoveryCode: rotated2 });
+  assert.match(await bootstrapPassed.text(), /Unable to initialize Yubico validation credentials/);
+  // Step-up consumed rotated2 before the credential request failed: the replacement
   // must ride the header or the recovery path is silently destroyed.
   const rotated3 = bootstrapPassed.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated3 && rotated3 !== rotated2);

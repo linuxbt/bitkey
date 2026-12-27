@@ -34,7 +34,8 @@ test('ciphers: typed guard, empty update no-op, org forced, folder EncString', (
     || ciphers.includes('deep1080'));
   assert.ok(read('src/handlers/folders.ts').includes('isValidEncString'));
   assert.ok(read('src/handlers/import.ts').includes('deep1080'));
-  assert.ok(read('src/handlers/sync.ts').includes('max-age=3600'));
+  // Sync is now private, no-store (stronger than the old max-age=3600).
+  assert.ok(read('src/handlers/sync.ts').includes("'Cache-Control': 'private, no-store'"));
 });
 
 test('backup: xml entities, content-length null, utc names, no delete old archive', () => {
@@ -59,8 +60,8 @@ test('send: current row, budget refunds, expiration, boolean, pbkdf2, parseDate'
   assert.ok(priv.includes('file_upload_pending'));
   const shared = read('src/handlers/sends-shared.ts');
   assert.ok(shared.includes('600_000'));
-  assert.ok(read('src/services/storage-send-repo.ts').includes('COALESCE(disabled,0)=0')
-    || read('src/services/storage-send-repo.ts').includes('COALESCE(disabled, 0) = 0'));
+  // Disabled predicate now also accepts legacy text 'false'/'0'/'' spellings.
+  assert.ok(read('src/services/storage-send-repo.ts').includes("lower(TRIM(disabled, char(9,10,13,32))) IN ('false', '0', '')"));
 });
 
 test('admin/ci: audit validation, LIKE escape, COUNT, 405, gitignore, scripts', () => {

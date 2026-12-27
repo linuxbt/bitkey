@@ -129,7 +129,7 @@ test('deep25440 G3: recovery file header/kdf/aead/top-level exact key sets', () 
 // ---- G4: RSA SPKI probe + modulus at registration ----
 test('deep25440 G4: registration rejects shape-only RSA key, accepts real 2048/4096', async (ctx) => {
   ctx.mock.method(StorageService.prototype, 'getUserCount', async () => 0);
-  const wrappedKey = `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`;
+  const wrappedKey = `2.${b64(16, 1)}|${b64(80, 2)}|${b64(32, 3)}`;
   const register = (publicKey: string) => handleRegister(new Request(
     'https://vault.example.test/api/accounts/register',
     {
@@ -144,8 +144,8 @@ test('deep25440 G4: registration rejects shape-only RSA key, accepts real 2048/4
     },
   ), {
     DB: {},
-    JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'),
+    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
+    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
   } as unknown as Env);
 
   // Right shape, garbage bytes.

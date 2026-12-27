@@ -76,14 +76,14 @@ test('YUBICO_VALIDATION_URLS capped', () => {
 test('vite fs.deny synced with gitignore final-low shapes', () => {
   const vite = read('webapp/vite.config.ts');
   const gitignore = read('.gitignore');
-  const section = gitignore.split('# final-low:')[1] || '';
+  const section = (gitignore.split('# final-low:')[1] || '').split('\n\n# ')[0];
   const shapes = section.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#') && !line.includes(' '));
   assert.ok(shapes.length >= 30);
   for (const shape of shapes) assert.ok(vite.includes(`'**/${shape}'`), shape);
   // deep18240: the deep14640 .gitignore segment (separator-less zip
   // renames + local wrangler config) must stay synced too — the two
   // shapes that were missing from fs.deny are named explicitly.
-  const deep14640Section = gitignore.split('# deep14640:')[1] || '';
+  const deep14640Section = (gitignore.split('# deep14640:')[1] || '').split('\n\n# ')[0];
   const deep14640Shapes = deep14640Section.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#') && !line.includes(' '));
   assert.ok(deep14640Shapes.length >= 4);
   for (const shape of ['vault*.zip', 'wrangler.toml.local']) {
@@ -94,7 +94,7 @@ test('vite fs.deny synced with gitignore final-low shapes', () => {
 
 test('backup restore progress overlay is a modal dialog with focus trap', () => {
   const page = read('webapp/src/components/BackupCenterPage.tsx');
-  assert.match(page, /import ConfirmDialog, \{ useDialogFocusTrap \} from '@\/components\/ConfirmDialog';/);
+  assert.match(page, /import ConfirmDialog, \{ useDialogFocusTrap, useDialogLifecycle \} from '@\/components\/ConfirmDialog';/);
   assert.match(page, /const restoreProgressTrap = useDialogFocusTrap<HTMLElement>\(!!restoreProgress\);/);
   assert.match(
     page,
