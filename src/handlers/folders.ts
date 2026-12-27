@@ -145,6 +145,20 @@ export async function handleGetFolder(_request: Request, env: Env, userId: strin
 // clients send either spelling); both spellings at once must agree,
 // never let one silently shadow the other.
 function readFolderName(body: Record<string, unknown>): { name: unknown; conflict: boolean } {
+  // deep120240 batchB: a separator variant of name (na-me, NAME_
+  // style spellings are not canonical) beside or instead of
+  // name/Name was silently ignored; only an identical echo is
+  // accepted, anything else conflicts like a differing Name.
+  const canonical = Object.prototype.hasOwnProperty.call(body, 'name')
+    ? body.name : body.Name;
+  for (const key of Object.keys(body)) {
+    if ((!key.includes('-') && !key.includes('_'))
+      || key.replace(/[-_]/g, '').toLowerCase() !== 'name') continue;
+    const agree = body[key] === canonical
+      || (typeof body[key] === 'string' && typeof canonical === 'string'
+        && (body[key] as string).trim() === canonical.trim());
+    if (!agree) return { name: canonical, conflict: true };
+  }
   const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
   const hasAlias = Object.prototype.hasOwnProperty.call(body, 'Name');
   if (hasName && hasAlias) {
@@ -393,6 +407,18 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
+// deep120240 batchB: Ids beside ids must name the same set
+// (see ciphers bulkIdsAliasConflict); a differing PascalCase
+// list was silently ignored and the batch deleted the other set.
+function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
+  const alias = parseBulkIds((body as Record<string, unknown>).Ids, 20000);
+  if (!alias || alias.length !== ids.length) return true;
+  const idSet = new Set(ids);
+  return alias.some((id) => !idSet.has(id));
+}
+
 // POST /api/folders/delete
 export async function handleBulkDeleteFolders(request: Request, env: Env, userId: string): Promise<Response> {
   // deep31440: folder reads/writes anchor to the primary, like
@@ -414,6 +440,9 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
   const ids = parseBulkIds(body?.ids, 20000);
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
+  }
+  if (bulkIdsAliasConflict(body, ids)) {
+    return errorResponse('Conflicting values for ids', 400);
   }
   if (!ids.length) {
     return new Response(null, { status: 204 });

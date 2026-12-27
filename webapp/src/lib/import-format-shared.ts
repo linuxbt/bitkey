@@ -56,14 +56,64 @@ export function noteUnsupportedSection(
   result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
 }
 
+// deep120240 batchC L3: folder spellings that differ only by
+// backslash vs slash ('a\b' vs 'a/b') normalize to one folder
+// here; that merge used to be silent. Track the raw spellings
+// seen per normalized name (per payload, off-payload so nothing
+// extra reaches the wire) and count each new colliding spelling
+// once in additionalGroupingCount. A '(none)' grouping is
+// discarded (items import unfiled); count it in
+// skippedRelationshipCount instead of dropping it silently —
+// once per declaration in ensureImportFolder, once per item
+// relationship in addFolder.
+interface FolderSpellingState {
+  spellings: Map<string, Set<string>>;
+  noneDeclarationCounted: boolean;
+}
+const folderSpellingStates = new WeakMap<CiphersImportPayload, FolderSpellingState>();
+
+function folderSpellingState(result: CiphersImportPayload): FolderSpellingState {
+  let state = folderSpellingStates.get(result);
+  if (!state) {
+    state = { spellings: new Map(), noneDeclarationCounted: false };
+    folderSpellingStates.set(result, state);
+  }
+  return state;
+}
+
+function noteFolderSpelling(result: CiphersImportPayload, rawName: string, normalized: string): void {
+  const state = folderSpellingState(result);
+  const seen = state.spellings.get(normalized) || new Set<string>();
+  if (!seen.has(rawName)) {
+    if (seen.size > 0) {
+      result.additionalGroupingCount = (result.additionalGroupingCount || 0) + 1;
+      noteUnsupportedSection(
+        result,
+        'folder names differing only by backslash/slash (merged into one folder)');
+    }
+    seen.add(rawName);
+    state.spellings.set(normalized, seen);
+  }
+}
+
+function noteNoneFolderDeclaration(result: CiphersImportPayload): void {
+  const state = folderSpellingState(result);
+  if (state.noneDeclarationCounted) return;
+  state.noneDeclarationCounted = true;
+  result.skippedRelationshipCount = (result.skippedRelationshipCount || 0) + 1;
+}
+
 // deep55440 E3: an explicitly declared folder/vault with no items
 // (or none referencing it) still exists in the source and must be
 // recreated empty instead of vanishing. Same-name folders merge
 // into one here (addFolder does the same); that merge is a known
 // list-only limitation, not changed in this batch.
 export function ensureImportFolder(result: CiphersImportPayload, folderName: unknown): void {
-  const name = txt(folderName).replace(/\\/g, '/');
-  if (!name || name === '(none)') return;
+  const raw = txt(folderName);
+  const name = raw.replace(/\\/g, '/');
+  if (!name) return;
+  if (name === '(none)') { noteNoneFolderDeclaration(result); return; }
+  noteFolderSpelling(result, raw, name);
   if (!result.folders.some((folder) => folder.name === name)) {
     result.folders.push({ name });
   }
@@ -637,6 +687,70 @@ export function processKvp(cipher: Record<string, unknown>, key: string, value: 
   cipher.fields = fields;
 }
 
+// deep120240 batchC L2: columns a CSV parser does not map are
+// preserved as custom fields instead of being silently dropped
+// (promoted from import-formats-csv-misc so every CSV parser
+// shares the one implementation).
+export function preserveUnmappedColumns(
+  cipher: Record<string, unknown>,
+  row: Record<string, string>,
+  mapped: ReadonlySet<string>
+): void {
+  for (const [key, value] of Object.entries(row)) {
+    if (!mapped.has(key)) processKvp(cipher, key, value, false);
+  }
+}
+
+// Keys that are bookkeeping, not user data: preserving them as
+// custom fields would bloat every item, and attachment/passkey/
+// history collections are already counted as dropped by the
+// dispatcher, so re-preserving them here would double-report.
+const UNKNOWN_JSON_METADATA_KEYS = new Set([
+  'id', 'uuid', 'guid', 'created', 'createdat', 'creationdate',
+  'modified', 'modifiedat', 'lastmodified', 'lastmodifiedat',
+  'updated', 'updatedat', 'revisiondate', 'deleted', 'trashed',
+  'archived', 'deleteddate', 'archiveddate', 'deletedat',
+  'archivedat', 'state', 'status', 'icon', 'favicon',
+  'attachments', 'attachments2', 'fileattachments',
+  'file_attachments', 'attachedfiles', 'attached_files',
+  'passkeys', 'passkey', 'fido2credentials', 'passwordhistory',
+  'passwordhistories', 'previouspasswords', 'oldpasswords',
+]);
+
+// deep120240 batchC L2: JSON keys a parser does not map are
+// preserved as custom fields (structured values as JSON, secret-
+// shaped keys/values hidden) instead of vanishing. Empty values
+// and bookkeeping keys above are skipped. Returns how many keys
+// were preserved.
+export function preserveUnknownJsonKeys(
+  cipher: Record<string, unknown>,
+  record: Record<string, unknown> | null | undefined,
+  mapped: ReadonlySet<string>,
+  prefix = ''
+): number {
+  if (!record || typeof record !== 'object') return 0;
+  let preserved = 0;
+  for (const [key, value] of Object.entries(record)) {
+    if (mapped.has(key)) continue;
+    if (UNKNOWN_JSON_METADATA_KEYS.has(key.toLowerCase().replace(/[^a-z0-9_]/g, ''))) continue;
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' && !value) continue;
+    if (Array.isArray(value) && !value.length) continue;
+    if (isPlainImportRecord(value) && !Object.keys(value).length) continue;
+    const text = typeof value === 'string'
+      ? value
+      : typeof value === 'number' || typeof value === 'boolean'
+        ? String(value)
+        : JSON.stringify(value);
+    if (!text) continue;
+    const hidden = isSecretFieldName(key)
+      || (typeof value === 'object' && /password|secret|token|private[\s_-]?key/i.test(text));
+    processKvp(cipher, prefix ? `${prefix}.${key}` : key, text, hidden);
+    preserved += 1;
+  }
+  return preserved;
+}
+
 // Set the login password, preserving any additional distinct password
 // field as a hidden custom field instead of silently dropping it (many
 // exports carry a second password/passphrase field). An identical repeat
@@ -673,8 +787,16 @@ export function makeLoginCipher(): Record<string, unknown> {
 }
 
 export function addFolder(result: CiphersImportPayload, folderName: string, cipherIndex: number): void {
-  const name = txt(folderName).replace(/\\/g, '/');
-  if (!name || name === '(none)') return;
+  const raw = txt(folderName);
+  const name = raw.replace(/\\/g, '/');
+  if (!name) return;
+  if (name === '(none)') {
+    // deep120240 batchC L3: the '(none)' grouping is discarded;
+    // count the lost relationship for the summary.
+    result.skippedRelationshipCount = (result.skippedRelationshipCount || 0) + 1;
+    return;
+  }
+  noteFolderSpelling(result, raw, name);
   let i = result.folders.findIndex((f) => f.name === name);
   if (i < 0) {
     i = result.folders.length;

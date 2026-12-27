@@ -876,13 +876,25 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           keptFolderIndex.set(index, keptFolderIndex.size);
           return true;
         });
+        const keptRelationships = (working.folderRelationships || []).flatMap((rel) => {
+          const value = keptFolderIndex.get(rel.value);
+          return value === undefined ? [] : [{ key: rel.key, value }];
+        });
+        // deep120240 batchC L5: relationships discarded with an
+        // oversized folder are counted for the summary instead
+        // of vanishing (items import unfiled).
+        const discardedRelationships =
+          (working.folderRelationships || []).length - keptRelationships.length;
         working = {
           ...working,
           folders: keptFolders,
-          folderRelationships: (working.folderRelationships || []).flatMap((rel) => {
-            const value = keptFolderIndex.get(rel.value);
-            return value === undefined ? [] : [{ key: rel.key, value }];
-          }),
+          folderRelationships: keptRelationships,
+          ...(discardedRelationships > 0
+            ? {
+                skippedRelationshipCount:
+                  (working.skippedRelationshipCount || 0) + discardedRelationships,
+              }
+            : {}),
         };
       }
     }
@@ -1031,8 +1043,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // distinct folders (the server creates each one), and folders
     // with a blank name still count; name-based dedupe undercounted
     // both, and skippedSourceFolders is already index-based.
+    // deep120240 batchC L4: the plaintext route merges same-name
+    // source folders into one folder per distinct name
+    // (importVault keys folders by name), so count distinct
+    // names there; the encrypted-raw route creates each source
+    // folder entry, so it keeps the per-entry count.
+    // plaintextDraftConversion is the existing route flag.
+    const distinctFolderNames = new Set(
+      (working.folders || [])
+        .map((folder) => String((folder as Record<string, unknown>)?.name || '').trim())
+        .filter(Boolean)
+    );
     result.folderCount = options.folderMode === 'original'
-      ? Math.max(0, (working.folders || []).length - skippedSourceFolders.size)
+      ? Math.max(0, (plaintextDraftConversion
+          ? distinctFolderNames.size
+          : (working.folders || []).length) - skippedSourceFolders.size)
       : 0;
     // Distinct source folders skipped, not the per-chunk sum.
     result.skippedFolderCount = options.folderMode === 'original'

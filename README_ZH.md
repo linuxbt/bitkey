@@ -535,7 +535,7 @@ npm run dev:kv
 
 然后打开 `https://localhost:8787`（dev 脚本带 `--local-protocol https`，因为 Worker 拒绝明文 HTTP；对 localhost 的自签名证书警告选择继续访问），用 `.dev.vars` 里的 `ADMIN_SETUP_KEY` 注册首位管理员并登录。`npm run dev` 是对 `wrangler.toml` 的等效命令；`npm run dev:local` 使用被 gitignore 的 `wrangler.my.toml`（见下方固定 ID 说明）。功能开关与部署相同，例如 `$env:ENABLE_SEND = '1'; npm run dev:kv`（邀请注册同样需要 `ENABLE_INVITES=1`，默认关闭）。本地开发用 Web Vault Passkey 时，`.dev.vars` 须带确切的开发来源：`WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787`（不带尾部斜杠；仓库的 `.dev.vars.example` 已包含）——生产域名的值与 localhost 不匹配，Passkey 仪式会失败。
 
-> **首次部署成功后必做（本地部署强制）：** 在**本地、被 gitignore 的**配置中固定真实的 `database_id` 和 KV 命名空间 `id`——任一 ID 缺失或仍是占位符时 `deploy:local`/`dev:local` 直接报错中止————把 `wrangler.kv.toml` 复制为 `wrangler.my.toml`，在其中填好占位 ID 行，用 `npm run deploy:local` 部署。生产 ID 不应被迫写进受跟踪模板或公开 fork。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID（或 `wrangler.my.toml`）抄过去。Git 集成（Workers Builds）部署只能看到仓库，需要把 ID 放在私有 fork 的模板里，或改用本地部署。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
+> **首次部署成功后必做（本地部署强制）：** 在**本地、被 gitignore 的**配置中固定真实的 `database_id` 和 KV 命名空间 `id`——任一 ID 缺失或仍是占位符时 `deploy:local`/`dev:local` 直接报错中止————把 `wrangler.kv.toml` 复制为 `wrangler.my.toml`，在其中填好占位 ID 行，用 `npm run deploy:local` 部署。生产 ID 不应被迫写进受跟踪模板或公开 fork。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID（或 `wrangler.my.toml`）抄过去。Git 集成（Workers Builds）部署无法 pin ID——供应链校验器拒绝受跟踪模板里固定的生产 ID，私有 fork 也不行——只能按名称解析资源；改名或第二实例时改用本地 `npm run deploy:local` 部署，或明确接受按名称解析的风险。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
 
 ---
 

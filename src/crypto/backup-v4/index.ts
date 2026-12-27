@@ -426,6 +426,10 @@ export async function exportPublicKey(options: ExportPublicKeyOptions): Promise<
   }
   // Fail closed on a malformed SPKI point instead of registering it.
   await probeEcdhPublicKey(options.ecdhPublicKey);
+  // deep120240 L3: probe the ML-KEM leg too, as importPublicKey
+  // does — a right-length but malformed encapsulation key must
+  // fail at export, not at first backup.
+  probeMlkemPublicKey(options.publicKey);
   const keyId = await computeHybridKeyId(options.publicKey, options.ecdhPublicKey);
   const output = {
     format: 'bitkey-backup-public',

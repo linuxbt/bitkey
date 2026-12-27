@@ -10,6 +10,8 @@ import {
   parseCsv,
   parseCsvRows,
   preserveAdditionalGroupings,
+  preserveUnmappedColumns,
+  preserveUnknownJsonKeys,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -27,18 +29,6 @@ function noteUnsupported(result: CiphersImportPayload, label: string, count = 1)
   if (count <= 0) return;
   result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
   result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
-}
-
-// deep115440 batch5: columns a parser does not map are preserved
-// as custom fields instead of being silently dropped.
-function preserveUnmappedColumns(
-  cipher: Record<string, unknown>,
-  row: Record<string, string>,
-  mapped: ReadonlySet<string>
-): void {
-  for (const [key, value] of Object.entries(row)) {
-    if (!mapped.has(key)) processKvp(cipher, key, value, false);
-  }
 }
 
 export function parseArcCsv(textRaw: string): CiphersImportPayload {
@@ -491,6 +481,9 @@ export function parseLastPassCsv(textRaw: string): CiphersImportPayload {
       if (txt(row.username)) processKvp(noteCipher, 'username', row.username, false);
       if (row.password) processKvp(noteCipher, 'password', row.password, true);
       if (txt(row.totp)) processKvp(noteCipher, 'totp', row.totp, true);
+      // deep120240 batchC L2: unmapped columns ride as custom fields.
+      preserveUnmappedColumns(noteCipher, row,
+        new Set(['url', 'username', 'password', 'extra', 'name', 'grouping', 'fav', 'totp']));
       const idx = result.ciphers.push(noteCipher) - 1;
       addFolder(result, txt(row.grouping).replace(/[\x00-\x1F\x7F-\x9F]/g, ''), idx);
       continue;
@@ -505,6 +498,8 @@ export function parseLastPassCsv(textRaw: string): CiphersImportPayload {
     login.totp = val(row.totp);
     const uri = normalizeUri(row.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    preserveUnmappedColumns(cipher, row,
+      new Set(['url', 'username', 'password', 'extra', 'name', 'grouping', 'fav', 'totp']));
     const idx = result.ciphers.push(cipher) - 1;
     addFolder(result, txt(row.grouping).replace(/[\x00-\x1F\x7F-\x9F]/g, ''), idx);
   }
@@ -656,6 +651,13 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
       const uri = normalizeUri(String(row.domain ?? row.url ?? ''));
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
+      // deep120240 batchC L2: unmapped AUTHENTIFIANT keys are
+      // preserved as custom fields instead of vanishing.
+      preserveUnknownJsonKeys(cipher, row, new Set([
+        'title', 'login', 'secondaryLogin', 'email', 'password',
+        'otpSecret', 'otpUrl', 'otp', 'totp', 'domain', 'url',
+        'note', 'category', 'collections',
+      ]));
       const idx = result.ciphers.push(cipher) - 1;
       // Category + every collection are groupings; only the first
       // can become the folder. The rest are preserved as custom
@@ -734,6 +736,23 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       current = current ? `${current}/${name}` : name;
       folder = ensureFolder(current);
     }
+    // deep120240 batchC L6: group-level CustomData has no item to
+    // land on; count and name it instead of dropping it silently.
+    for (const customData of qd(group, 'CustomData')) {
+      const count = qd(customData, 'String')
+        .filter((str) => (qd(str, 'Value')[0]?.textContent ?? '') !== '').length;
+      if (count) {
+        noteUnsupported(result, 'KeePass group CustomData (not imported)', count);
+      }
+    }
+    // Group expiry likewise cannot be carried; count it when set.
+    for (const times of qd(group, 'Times')) {
+      const expires = txt(qd(times, 'Expires')[0]?.textContent).toLowerCase();
+      const expiryTime = txt(qd(times, 'ExpiryTime')[0]?.textContent);
+      if (expiryTime && ['true', '1'].includes(expires)) {
+        noteUnsupported(result, 'KeePass group expiry (not imported)');
+      }
+    }
     for (const entry of qd(group, 'Entry')) {
       if (isRecycleBin) { skipImportItem(result); continue; }
       const cipher = makeLoginCipher();
@@ -801,6 +820,17 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       for (const binaries of qd(entry, 'Binaries')) {
         const count = qd(binaries, 'Binary').length;
         if (count) noteUnsupported(result, 'KeePass entry binaries (not imported)', count);
+      }
+      // deep120240 batchC L6: an entry expiry date has no native
+      // slot; preserve it as a custom field and count it instead
+      // of importing the entry as if it never expires.
+      for (const times of qd(entry, 'Times')) {
+        const expires = txt(qd(times, 'Expires')[0]?.textContent).toLowerCase();
+        const expiryTime = txt(qd(times, 'ExpiryTime')[0]?.textContent);
+        if (expiryTime && ['true', '1'].includes(expires)) {
+          processKvp(cipher, 'ExpiryTime', expiryTime, false);
+          noteUnsupported(result, 'KeePass entry expiry (preserved as a custom field)');
+        }
       }
       const idx = result.ciphers.push(cipher) - 1;
       if (!isRoot && folder >= 0) result.folderRelationships.push({ key: idx, value: folder });

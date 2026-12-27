@@ -1702,8 +1702,11 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 skippedTotalLimitAttachments += 1;
                 continue;
               }
-              totalAttachmentBytes += encryptedBytes.length;
-
+              // deep120240 batchC L8: the aggregate budget is
+              // charged only once the attachment is kept (below,
+              // after the oversized skip) — charging here let a
+              // skipped oversized file eat budget and starve
+              // later attachments into total-limit skips.
               // Legacy attachments may carry their key wrapped under
               // the user key (pre-item-key format) or no attachment
               // key at all (blob encrypted directly under the item or
@@ -1737,6 +1740,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 skippedOversizedAttachments += 1;
                 continue;
               }
+              totalAttachmentBytes += encryptedBytes.length;
               const fileNameRaw = String(info.fileName || attachment?.fileName || '').trim();
               let fileName = fileNameRaw || `attachment-${attachmentId}`;
               if (fileNameRaw && looksLikeCipherString(fileNameRaw)) {

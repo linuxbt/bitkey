@@ -166,7 +166,14 @@ async function toInviteResponse(request: Request, invite: Invite, revealCode = f
     // Stored rows carry SHA-256(code) as code, which is the id;
     // reveal (plaintext in hand) and legacy plaintext rows hash here.
     id: !revealCode && isStoredInviteHash(invite.code) ? invite.code : await inviteId(invite.code),
-    code: revealCode ? invite.code : `\u2022\u2022\u2022\u2022${invite.code.slice(-4)}`,
+    // deep120240: a stored hash may show its last 4 (it is already
+    // the public id); a legacy plaintext row is fully masked — its
+    // last 4 are part of the live invite code.
+    code: revealCode
+      ? invite.code
+      : isStoredInviteHash(invite.code)
+        ? `\u2022\u2022\u2022\u2022${invite.code.slice(-4)}`
+        : '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022',
     status: invite.status,
     createdBy: invite.createdBy,
     usedBy: invite.usedBy,

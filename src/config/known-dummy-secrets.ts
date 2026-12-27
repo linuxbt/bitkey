@@ -59,9 +59,12 @@ export const MIN_SERVER_KEY_DISTINCT_CHARS = 8;
 // is one period repeated at least three times (truncated final
 // repeat allowed) is patterned, however diverse the block looks.
 // A random key has such a period with negligible probability.
+// deep120240 L2: two repeats are already only the block's guessing
+// cost ("ABCDEFGH" x2 as a TOTP secret, a 16-byte block doubled
+// into a 32-byte key), so the period may run to half the length.
 function hasPeriodicSequence(length: number, equal: (a: number, b: number) => boolean): boolean {
   if (length < 12) return false;
-  const maxPeriod = Math.floor(length / 3);
+  const maxPeriod = Math.floor(length / 2);
   for (let period = 1; period <= maxPeriod; period += 1) {
     let periodic = true;
     for (let index = period; index < length; index += 1) {

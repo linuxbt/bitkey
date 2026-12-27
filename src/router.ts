@@ -59,6 +59,13 @@ const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
 
 function isVaultWrite(path: string, method: string): boolean {
   if (method !== 'POST' && method !== 'PUT') return false;
+  // deep120240: attachment metadata creation is a vault write. The
+  // v2 form also matches the large-upload shape (v2 reads as an
+  // attachment id), so it used to consume no daily budget at all and
+  // pending-row churn was unbounded; the bare form already counted.
+  // Byte uploads (POST/PUT .../attachment/:id) stay on the
+  // fileUploads budget only, as before.
+  if (method === 'POST' && /^\/api\/ciphers\/[^/]+\/attachment(\/v2)?$/i.test(path)) return true;
   if (!/^\/api\/(ciphers|folders|sends)(\/|$)/i.test(path)) return false;
   // Cleanup stays available. Imports and file bodies have their own shared budgets.
   return path !== '/api/ciphers/import' && !/\/(delete|delete-permanent|share)$/i.test(path) && !isLargeUploadPath(path);

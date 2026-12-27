@@ -7,6 +7,8 @@ import {
   convertToNoteIfNeeded,
   extractTotpValue,
   isDeletedOrArchivedImportItem,
+  isPlainImportRecord,
+  noteUnsupportedSection,
   isTotpFieldName,
   makeLoginCipher,
   normalizeUri,
@@ -277,6 +279,7 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
 }
 
 function parseOnePasswordFieldsIntoCipher(
+  result: CiphersImportPayload,
   cipher: Record<string, unknown>,
   fields: any[],
   designationKey: string,
@@ -284,6 +287,11 @@ function parseOnePasswordFieldsIntoCipher(
   nameKey: string
 ): void {
   for (const field of fields || []) {
+    // deep120240 batchC L1: malformed field entries counted+named.
+    if (!field || typeof field !== 'object' || Array.isArray(field)) {
+      noteUnsupportedSection(result, '1Password fields (not an object; not imported)');
+      continue;
+    }
     const raw = field?.[valueKey];
     if (raw === null || raw === undefined || raw === '') continue;
     const designation = txt(field?.[designationKey]).toLowerCase();
@@ -391,7 +399,13 @@ function parseOnePasswordPasswordHistory(
   // keep their password (the payload builder dates them at import)
   // instead of being dropped. Excess entries are counted so the import
   // summary warns about the truncation.
+  for (const h of history || []) {
+    if (!h || typeof h !== 'object' || Array.isArray(h)) {
+      noteUnsupportedSection(result, '1Password password history (not an object; not imported)');
+    }
+  }
   const parsed = (history || [])
+    .filter((h) => isPlainImportRecord(h))
     .map((h) => ({ password: secretVal(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
     .filter((x) => !!x.password)
     .sort((a, b) => (Date.parse(String(b.lastUsedDate || '')) || 0) - (Date.parse(String(a.lastUsedDate || '')) || 0));
@@ -450,10 +464,28 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
       };
     }
 
+    // deep120240 batchC L1: malformed 1pif sections counted+named.
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, '1Password items (not an object; not imported)');
+      continue;
+    }
+    for (const [label, section] of [
+      ['details fields', details?.fields],
+      ['details sections', details?.sections],
+      ['password history', details?.passwordHistory],
+      ['URLs', item?.URLs ?? item?.secureContents?.URLs ?? item?.overview?.URLs],
+      ['tags', item?.overview?.tags ?? item?.openContents?.tags],
+    ] as Array<[string, unknown]>) {
+      if (section != null && !Array.isArray(section)) {
+        noteUnsupportedSection(result, `1Password ${label} (not a list; not imported)`);
+      }
+    }
     const uris: string[] = [];
     const locationUri = normalizeUri(item?.location || '');
     if (locationUri) uris.push(locationUri);
-    for (const u of item?.URLs || item?.secureContents?.URLs || item?.overview?.URLs || []) {
+    const rawUrls1pif = item?.URLs || item?.secureContents?.URLs || item?.overview?.URLs || [];
+    for (const u of Array.isArray(rawUrls1pif) ? rawUrls1pif : []) {
       const uri = normalizeUri(u?.url || u?.u || '');
       if (uri) uris.push(uri);
     }
@@ -469,10 +501,18 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
     }
     setLoginPassword(cipher, 'password', details?.password);
     cipher.notes = val(details?.notesPlain);
-    parseOnePasswordPasswordHistory(result, cipher, details?.passwordHistory || []);
-    parseOnePasswordFieldsIntoCipher(cipher, details?.fields || [], 'designation', 'value', 'name');
-    for (const section of details?.sections || []) {
-      parseOnePasswordFieldsIntoCipher(cipher, section?.fields || [], 'n', 'v', 't');
+    parseOnePasswordPasswordHistory(result, cipher, Array.isArray(details?.passwordHistory) ? details.passwordHistory : []);
+    parseOnePasswordFieldsIntoCipher(result, cipher, Array.isArray(details?.fields) ? details.fields : [], 'designation', 'value', 'name');
+    for (const section of Array.isArray(details?.sections) ? details.sections : []) {
+      if (!section || typeof section !== 'object' || Array.isArray(section)) {
+        noteUnsupportedSection(result, '1Password sections (not an object; fields not imported)');
+        continue;
+      }
+      if (section.fields != null && !Array.isArray(section.fields)) {
+        noteUnsupportedSection(result, '1Password section fields (not a list; fields not imported)');
+        continue;
+      }
+      parseOnePasswordFieldsIntoCipher(result, cipher, section?.fields || [], 'n', 'v', 't');
     }
     convertToNoteIfNeeded(cipher);
     const idx = result.ciphers.push(cipher) - 1;
@@ -490,18 +530,65 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
 }
 
 export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { accounts?: any[] };
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  const accounts = Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+  // deep120240 batchC L1: malformed document/accounts/vaults/
+  // items/sections are skipped, counted and named (Passky
+  // pattern) instead of a clean empty import or a crash.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, '1Password document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { accounts?: unknown };
+  if (parsed.accounts != null && !Array.isArray(parsed.accounts)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, '1Password accounts (not a list; entries not imported)');
+  }
+  const accounts = Array.isArray(parsed.accounts) ? parsed.accounts : [];
   for (const account of accounts) {
-    for (const vault of account?.vaults || []) {
+    if (!account || typeof account !== 'object' || Array.isArray(account)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, '1Password accounts (not an object; entries not imported)');
+      continue;
+    }
+    if (account.vaults != null && !Array.isArray(account.vaults)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, '1Password vaults (not a list; entries not imported)');
+    }
+    for (const vault of Array.isArray(account.vaults) ? account.vaults : []) {
+      if (!vault || typeof vault !== 'object' || Array.isArray(vault)) {
+        skipImportItem(result);
+        noteUnsupportedSection(result, '1Password vault (not an object; entries not imported)');
+        continue;
+      }
       const vaultName = txt(vault?.attrs?.name);
       // deep55440 E3: an explicitly declared vault is recreated
       // as a folder even when it holds no items (or only items
       // filed under their tags).
       if (vaultName) ensureImportFolder(result, vaultName);
-      for (const item of vault?.items || []) {
+      if (vault.items != null && !Array.isArray(vault.items)) {
+        skipImportItem(result);
+        noteUnsupportedSection(result, '1Password vault items (not a list; entries not imported)');
+      }
+      for (const item of Array.isArray(vault.items) ? vault.items : []) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          skipImportItem(result);
+          noteUnsupportedSection(result, '1Password items (not an object; not imported)');
+          continue;
+        }
         if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
+        for (const [label, section] of [
+          ['overview URLs', item?.overview?.urls],
+          ['login fields', item?.details?.loginFields],
+          ['details sections', item?.details?.sections],
+          ['password history', item?.details?.passwordHistory],
+          ['tags', item?.overview?.tags],
+        ] as Array<[string, unknown]>) {
+          if (section != null && !Array.isArray(section)) {
+            noteUnsupportedSection(result, `1Password ${label} (not a list; not imported)`);
+          }
+        }
         const cipher = makeLoginCipher();
         const categoryType = onePasswordCategoryType(item?.categoryUuid);
         if (categoryType === 2) {
@@ -548,7 +635,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
 
         {
           const urls: string[] = [];
-          for (const u of item?.overview?.urls || []) {
+          for (const u of Array.isArray(item?.overview?.urls) ? item.overview.urls : []) {
             const uri = normalizeUri(u?.url || '');
             if (uri) urls.push(uri);
           }
@@ -573,7 +660,11 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
           }
         }
 
-        for (const loginField of item?.details?.loginFields || []) {
+        for (const loginField of Array.isArray(item?.details?.loginFields) ? item.details.loginFields : []) {
+          if (!loginField || typeof loginField !== 'object' || Array.isArray(loginField)) {
+            noteUnsupportedSection(result, '1Password login fields (not an object; not imported)');
+            continue;
+          }
           const exactLv = typeof loginField?.value === 'string' ? loginField.value : txt(loginField?.value);
           const lv = txt(exactLv);
           if (!exactLv) continue;
@@ -602,9 +693,21 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             fieldType === 'P' || designation.includes('totp') || isTotpFieldName(fieldName));
         }
 
-        for (const section of item?.details?.sections || []) {
+        for (const section of Array.isArray(item?.details?.sections) ? item.details.sections : []) {
+          if (!section || typeof section !== 'object' || Array.isArray(section)) {
+            noteUnsupportedSection(result, '1Password sections (not an object; fields not imported)');
+            continue;
+          }
+          if (section.fields != null && !Array.isArray(section.fields)) {
+            noteUnsupportedSection(result, '1Password section fields (not a list; fields not imported)');
+            continue;
+          }
           const fieldTitle = txt(section?.title);
-          for (const field of section?.fields || []) {
+          for (const field of Array.isArray(section.fields) ? section.fields : []) {
+            if (!field || typeof field !== 'object' || Array.isArray(field)) {
+              noteUnsupportedSection(result, '1Password section fields (not an object; not imported)');
+              continue;
+            }
             const fieldId = txt(field?.id);
             const parsedField = readOnePasswordFieldValue(field?.value);
             const fieldType = parsedField.kind.toLowerCase();
@@ -758,7 +861,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             processKvp(cipher, fieldTitleLocal || fieldId || 'field', fieldValue, hidden);
           }
         }
-        parseOnePasswordPasswordHistory(result, cipher, item?.details?.passwordHistory || []);
+        parseOnePasswordPasswordHistory(result, cipher, Array.isArray(item?.details?.passwordHistory) ? item.details.passwordHistory : []);
         convertToNoteIfNeeded(cipher);
         const idx = result.ciphers.push(cipher) - 1;
         // Every tag is a grouping, and the vault is one too; only the

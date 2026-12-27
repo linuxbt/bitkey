@@ -1065,6 +1065,7 @@ export default defineConfig(({ mode }) => {
           '**/*.p8',
           '**/*.pkcs12',
           '**/*wireguard*.conf',
+          '**/wg*.conf',
           '**/*.tfvars',
           '**/wallet.dat',
           '**/*.bak',

@@ -184,6 +184,49 @@ function isDecOrProofFieldKey(key: string): boolean {
     || (letter >= 'a' && letter <= 'z');
 }
 
+// deep120240 batchB: separator variants of known cipher fields
+// (folder-id, FOLDER_ID, secure-note, exp-month, ...) strip like
+// their snake spellings, mirroring isCipherVariantFieldKey in
+// handlers/ciphers.ts. Canonical camel/Pascal keys carry no
+// separator, so username/privateKey/fileName are never matched.
+const CIPHER_KNOWN_FIELD_NORMALIZED = new Set([
+  'id', 'userId', 'type', 'name', 'notes', 'folderId', 'favorite',
+  'reprompt', 'key', 'data', 'organizationId', 'collectionIds',
+  'edit', 'viewPassword', 'organizationUseTotp', 'encryptedFor',
+  'permissions', 'creationDate', 'revisionDate', 'createdAt',
+  'updatedAt', 'archivedAt', 'archivedDate', 'deletedAt',
+  'deletedDate', 'login', 'card', 'identity', 'secureNote',
+  'sshKey', 'bankAccount', 'driversLicense', 'passport', 'fields',
+  'passwordHistory', 'attachments', 'attachments2',
+  'lastKnownRevisionDate', 'preserveRevisionDate',
+  'masterPasswordHash', 'currentTotpToken', 'totpToken',
+  'recoveryCode', 'username', 'password', 'totp', 'uri', 'uris',
+  'fido2Credentials', 'autofillOnPageLoad',
+  'httpAuthenticationEnabled', 'passwordRevisionDate',
+  'uriChecksum', 'match', 'credentialId', 'keyType',
+  'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId', 'rpName',
+  'userHandle', 'userDisplayName', 'cardholderName', 'brand',
+  'number', 'expMonth', 'expYear', 'code', 'title', 'firstName',
+  'middleName', 'lastName', 'address1', 'address2', 'address3',
+  'city', 'state', 'postalCode', 'country', 'company', 'email',
+  'phone', 'ssn', 'passportNumber', 'licenseNumber', 'bankName',
+  'nameOnAccount', 'accountType', 'accountNumber',
+  'routingNumber', 'branchNumber', 'pin', 'swiftCode', 'iban',
+  'bankContactPhone', 'dateOfBirth', 'issuingCountry',
+  'issuingState', 'issueDate', 'expirationDate',
+  'issuingAuthority', 'licenseClass', 'surname', 'givenName',
+  'sex', 'birthPlace', 'nationality', 'passportType',
+  'nationalIdentificationNumber', 'privateKey', 'publicKey',
+  'keyFingerprint', 'fingerprint', 'value', 'linkedId',
+  'lastUsedDate', 'fileName', 'fileSize', 'size', 'sizeName',
+].map((field) => field.replace(/[-_]/g, '').toLowerCase()));
+
+function isCipherVariantFieldKey(key: string): boolean {
+  return (key.includes('-') || key.includes('_'))
+    && CIPHER_KNOWN_FIELD_NORMALIZED.has(
+      key.replace(/[-_]/g, '').toLowerCase());
+}
+
 function stripNestedSnakeAliases(value: unknown, depth = 0): void {
   if (!value || typeof value !== 'object' || depth > 32) return;
   if (Array.isArray(value)) {
@@ -192,7 +235,8 @@ function stripNestedSnakeAliases(value: unknown, depth = 0): void {
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (CIPHER_NESTED_SNAKE_ALIASES.has(key) || isDecOrProofFieldKey(key)) {
+    if (CIPHER_NESTED_SNAKE_ALIASES.has(key) || isDecOrProofFieldKey(key)
+      || isCipherVariantFieldKey(key)) {
       delete record[key];
     } else {
       stripNestedSnakeAliases(record[key], depth + 1);

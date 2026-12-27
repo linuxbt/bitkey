@@ -420,7 +420,8 @@ test('H8 TOTP registration secret needs >= 8 distinct characters', () => {
   assert.equal(isTotpSecretStrongEnough('JBSWY3DPEHPK3PXP'), true);
   assert.equal(isTotpSecretStrongEnough('AAAAAAAAAAAAAAAA'), false);
   assert.equal(isTotpSecretStrongEnough('ABABABABABABABAB'), false);
-  assert.equal(isTotpSecretStrongEnough('ABCDEFGHABCDEFGH'), true);
+  // deep120240 L2: two repeats of one block are patterned too.
+  assert.equal(isTotpSecretStrongEnough('ABCDEFGHABCDEFGH'), false);
 });
 
 test('H9 PRF entry points assert an exact 48-byte prfKey', async () => {

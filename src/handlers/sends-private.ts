@@ -63,7 +63,28 @@ const SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE = 'Send email verification is not supp
 const SEND_SNAKE_PROTECTION_FIELDS = [
   'max_access_count', 'expiration_date', 'deletion_date',
   'hide_email', 'auth_type',
+  // deep120240 batchB: a client-supplied password hash is never
+  // an input — the server derives it from `password`. Sending
+  // passwordHash/passwordHashB64 (or the snake spellings) was
+  // silently ignored, so a Send the client believed was
+  // password-protected by that hash was created/left without
+  // that protection. Presence is a 400 on create/file-v2/update,
+  // whatever the value (including null: the field itself is the
+  // unsupported claim, and no official client sends it).
+  'passwordHash', 'PasswordHash', 'passwordHashB64',
+  'PasswordHashB64', 'password_hash', 'password_hash_b64',
 ] as const;
+
+// deep120240 batchB: separator variants of the protection/proof
+// fields (max-access-count, MAX_ACCESS_COUNT, pass-word,
+// master-password-hash, ...) take the same rejection; canonical
+// camel/Pascal spellings carry no separator and never match.
+const SEND_PROTECTION_FIELD_NORMALIZED = new Set([
+  'maxAccessCount', 'expirationDate', 'deletionDate', 'hideEmail',
+  'authType', 'password', 'passwordHash', 'passwordHashB64',
+  'masterPasswordHash', 'currentTotpToken', 'totpToken',
+  'recoveryCode',
+].map((field) => field.replace(/[-_]/g, '').toLowerCase()));
 
 function snakeProtectionFieldError(body: unknown): Response | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
@@ -71,6 +92,12 @@ function snakeProtectionFieldError(body: unknown): Response | null {
     if (Object.prototype.hasOwnProperty.call(body, field)) {
       return errorResponse(`Unsupported field: ${field}`, 400);
     }
+  }
+  for (const key of Object.keys(body as Record<string, unknown>)) {
+    if ((!key.includes('-') && !key.includes('_'))
+      || !SEND_PROTECTION_FIELD_NORMALIZED.has(
+        key.replace(/[-_]/g, '').toLowerCase())) continue;
+    return errorResponse(`Unsupported field: ${key}`, 400);
   }
   return null;
 }
@@ -1693,6 +1720,18 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
   return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 
+// deep120240 batchB: Ids beside ids must name the same set
+// (see ciphers bulkIdsAliasConflict); a differing PascalCase
+// list was silently ignored and the batch deleted the other set.
+function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
+  const alias = parseBulkIds((body as Record<string, unknown>).Ids);
+  if (!alias || alias.length !== ids.length) return true;
+  const idSet = new Set(ids);
+  return alias.some((id) => !idSet.has(id));
+}
+
 export async function handleBulkDeleteSends(request: Request, env: Env, userId: string): Promise<Response> {
   // deep49440 B1: primary-anchored entry; the rebound env carries
   // the session into every helper below (lagging-replica reads made
@@ -1710,6 +1749,9 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
   const ids = parseBulkIds(body?.ids);
   if (!ids) {
     return errorResponse('ids array is required', 400);
+  }
+  if (bulkIdsAliasConflict(body, ids)) {
+    return errorResponse('Conflicting values for ids', 400);
   }
 
   const sends = await storage.getSendsByIds(ids, userId);

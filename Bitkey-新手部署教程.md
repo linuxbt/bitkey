@@ -658,7 +658,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。普通 `npm run deploy` 路径下，`ensure-kv` 只把解析出的 ID 写进 `wrangler.deploy.toml`——即为本次部署复制的、被 gitignore 的 `wrangler.kv.toml` 副本——受跟踪模板不会被改动，该副本也不要提交；本地部署仍按上文把 ID 固定到 `wrangler.my.toml`。
 
-资源 ID 是定位资源的标识，不能代替账号授权，提交进**私有** fork 不算凭据泄露——但从来不是必需的。若你用 Cloudflare Workers Builds（Git 集成）部署，构建只能看到仓库：要么把固定 ID 放在私有 fork 的模板里，要么把该 Worker 改为本地 `npm run deploy:local` 部署。不要把生产 ID 发到公开 fork。
+资源 ID 是定位资源的标识，不能代替账号授权，但生产 ID 不要提交进任何 fork（私有、公开都不行）：供应链校验器会拒绝受跟踪模板里固定的生产 ID，所以 Cloudflare Workers Builds（Git 集成）部署根本无法 pin ID——构建只能看到仓库、只能按名称解析资源。改名（Worker/资源）或部署第二实例时，把该 Worker 改为本地 `npm run deploy:local` 部署（ID 固定在被 gitignore 的 `wrangler.my.toml` 里），或明确接受按名称解析的风险（改名会新建一个空 KV 命名空间；用默认名的第二实例会悄悄连上生产数据库和生产 KV）。
 
 ### 9.1 改名（Worker 或资源改名）
 
@@ -666,7 +666,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - **没有固定 KV `id` 就改 Worker 名，部署脚本会按新名字新建一个空的 KV 命名空间。** 部署会成功、保险库能打开，但所有附件看起来全没了——文件还在旧命名空间里，只是被晾在一边。改名前先在 `wrangler.my.toml` 固定现有 KV `id`（和 `database_id`）；已经中招的，把旧命名空间的 ID 固定回去重新部署即可重新挂上。
 - 只改 `database_name` 而不写 `database_id`，同样会让 Worker 连到另一个（新建的或别人的）数据库，而不是存着你保险库的那个。
-- 只在控制台改名也不够：下一次部署会用部署所用 Wrangler 文件里的 `name` 覆盖。在 `wrangler.my.toml` 里改名（用 Git 构建的还要同步模板），且改之前 ID 已固定。
+- 只在控制台改名也不够：下一次部署会用部署所用 Wrangler 文件里的 `name` 覆盖。在 `wrangler.my.toml` 里改名、改之前 ID 已固定，并用 `npm run deploy:local` 部署；Git 集成构建无法 pin ID（见上），在 Git 集成下改名会按新名字解析 KV——先切到 `deploy:local`，或明确接受按名称解析的风险。
 
 ### 9.2 在同一账号部署第二实例
 
@@ -773,7 +773,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复，或用恢复 CLI 合并 blob（`--external-blobs-dir`，见下 Deep360 说明）；只保留归档文件会丢附件。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。审计日志保留选「永久保留」或「不限制条数」仍受该硬上限约束：每位操作者最多保留最新 50,000 条。
 - 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。Web Vault 登录表单有可选 TOTP 验证码框：已启用 TOTP 时可与主密码一次提交，省一轮两步验证请求；填错或过期仍会进入原两步验证流程，不填则与旧流程相同。
-- 安全完善（IP 分类 / Passkey 二步 UV / 资源 ID）：备份目的地、图标代理、WebAuthn 允许源与 DNS 解析结果共用同一套 IP 分类——回环、私网、链路本地、CGNAT、文档/基准/特殊用途段、IPv4-mapped/compatible、NAT64 与 6to4 内嵌地址一律拒绝，IPv6 只放行全球单播 2000::/3 内的正常地址，无法解析的 IP 形式默认拒绝；正常公网备份端点与域名不受影响。Passkey 二步验证现在强制用户验证（UV）：注册与登录断言都要求 PIN/指纹/人脸，服务端同时校验 userVerified，只支持触摸的老式 FIDO 密钥将无法再用于 Passkey 二步验证（主密码、TOTP、YubiKey 不受影响，官方客户端的 PIN/生物识别照常）。生产 D1/KV 资源 ID 固定方式不变：写进本地被 gitignore 的 `wrangler.my.toml` 并用 `npm run deploy:local` 部署（缺失/占位 ID 会中止）；用 Git 集成构建的，把真实 ID 只写进私有 fork 的模板，不要提交到公开仓库，也不要填假 ID。
+- 安全完善（IP 分类 / Passkey 二步 UV / 资源 ID）：备份目的地、图标代理、WebAuthn 允许源与 DNS 解析结果共用同一套 IP 分类——回环、私网、链路本地、CGNAT、文档/基准/特殊用途段、IPv4-mapped/compatible、NAT64 与 6to4 内嵌地址一律拒绝，IPv6 只放行全球单播 2000::/3 内的正常地址，无法解析的 IP 形式默认拒绝；正常公网备份端点与域名不受影响。Passkey 二步验证现在强制用户验证（UV）：注册与登录断言都要求 PIN/指纹/人脸，服务端同时校验 userVerified，只支持触摸的老式 FIDO 密钥将无法再用于 Passkey 二步验证（主密码、TOTP、YubiKey 不受影响，官方客户端的 PIN/生物识别照常）。生产 D1/KV 资源 ID 固定方式不变：写进本地被 gitignore 的 `wrangler.my.toml` 并用 `npm run deploy:local` 部署（缺失/占位 ID 会中止）；Git 集成构建无法 pin ID（校验器拒绝受跟踪模板里固定的生产 ID）、只能按名称解析——改名或第二实例时切到本地 `npm run deploy:local`，或明确接受按名称解析的风险；生产 ID 不要提交进任何 fork，也不要填假 ID。
 - deep840 校验收紧：备份目的地改账号或路径时需重新输入凭据（只改显示名等不影响）；条目 type/name、文件夹空名、Send 日期与密码迭代次数、TOTP 密钥长度等非法值会被拒绝，正常客户端不受影响。网站图标变量已从模板移除（默认关闭不变）。
 
 - Deep360（配置/CI/认证残余）：cron 触发器首次部署即生效，但定时备份、回收站/过期 Send 清理、维护上限清扫与孤儿 blob 清理在「无 dummy 密钥、`JWT_SECRET` 已设置且足够强、首管理员注册完成」之前都是 no-op——注册前仍须核对绑定，因为闸门分不清你的数据库与用默认名误连的已注册数据库。配置漂移检测现在会比较 `workers_dev`/`preview_urls`、强制 `wrangler.my.toml` 固定 `database_id`/KV `id`（缺失或占位符会中止 `deploy:local`/`dev:local`），并允许 KV+R2 双绑迁移状态（只警告不中止；两个都不绑仍报错；本地删掉模板仍有的绑定算漂移）。Lockfile 校验把 peer 依赖绑定到其声明范围：只经 peer 边可达的包不能再以任意版本入图，非 optional 的 peer 缺失报错，optional peer 只要存在也必须满足范围。备份恢复演练在隔离实例做（独立 Worker/D1/存储/Secret）；把演练归档恢复回生产会清掉刚建的信任锚，之后须重新注册恢复公钥、重新 pin 签名公钥、重填目的地凭据并核对一次新备份。已签名的账户密钥对可与针对新密钥对的新 account signatures（新签名）成套原子轮换（只换密钥对或包裹 user key、保留旧签名会被拒绝）；任何密钥轮换还会清掉受信设备与账户 Passkey PRF 副本里旧 user key 的包裹，轮换后须重新信任设备、重新启用 Passkey 直接解锁——Passkey 凭据本身登录/二步验证仍有效。主密码正确后二步验证失败（TOTP/YubiKey/Passkey/恢复码/remember token）现在会写审计日志（采样、只记 provider 与原因、永不记提交的 token），用恢复码剥掉全部因子也会写一条 security 级审计事件。

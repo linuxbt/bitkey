@@ -57,6 +57,7 @@ import {
 import { LIMITS } from '../config/limits';
 import {
   BackupRunInvalidatedError,
+  type PruneRemoteBackupArchivesResult,
   type RemoteBackupTransferSession,
   type RemoteBackupFile,
   createRemoteBackupTransferSession,
@@ -1037,6 +1038,38 @@ export function dedupeRegisteredArchiveNames(
   return { countable, duplicates };
 }
 
+/**
+ * Unregister archives after a retention prune (deep120240). Only two
+ * kinds leave the index: archives this run actually pruned, and
+ * duplicate copies the listing confirms are missing (deep117840 C1 —
+ * their representative carries the same blob refs). Everything else
+ * stays registered, in particular a missing countable archive: the
+ * old "not retained" sweep dropped it, so the next run no longer
+ * saw it as blocking-missing and the orphan-blob scan could delete
+ * external blobs that archive still needs. A listed archive that
+ * was neither retained nor pruned (non-canonical listing row, failed
+ * delete) likewise stays registered, fail-closed. Copies still in
+ * the listing stay too: if their representative was pruned, a copy
+ * becomes countable next run instead of being forgotten.
+ */
+export function unregisterPrunedArchives(
+  index: Pick<RemoteAttachmentIndex, 'archives' | 'archiveRegisteredAt'>,
+  deduped: { duplicates: ReadonlySet<string> },
+  result: Pick<PruneRemoteBackupArchivesResult,
+    'prunedArchiveNames' | 'missingRegisteredNames' | 'listedArchiveNames'>
+): void {
+  const pruned = new Set(result.prunedArchiveNames);
+  const missing = new Set(result.missingRegisteredNames);
+  const listed = new Set(result.listedArchiveNames);
+  for (const fileName of Array.from(index.archives.keys())) {
+    const missingDuplicate = deduped.duplicates.has(fileName)
+      && missing.has(fileName) && !listed.has(fileName);
+    if (!pruned.has(fileName) && !missingDuplicate) continue;
+    index.archives.delete(fileName);
+    index.archiveRegisteredAt.delete(fileName);
+  }
+}
+
 export async function rebuildRemoteArchiveRegistry(
   session: RemoteBackupTransferSession,
   env: Env,
@@ -1878,29 +1911,11 @@ export async function executeConfiguredBackup(
             for (const blobName of result.deletedAttachmentBlobNames) {
               remoteAttachmentIndex.blobs.delete(blobName);
             }
-            const retained = new Set(result.retainedArchiveNames);
-            // deep117840 C1: a duplicate copy the listing confirms
-            // is gone from the destination is unregistered — kept
-            // registered, it blocked orphan-blob pruning forever.
-            // Only duplicates: a missing countable archive stays
-            // registered and fail-closed, and a duplicate still in
-            // the listing stays registered as before.
-            const missing = new Set(result.missingRegisteredNames);
-            const listed = new Set(result.listedArchiveNames);
-            for (const fileName of Array.from(remoteAttachmentIndex.archives.keys())) {
-              // Copies are not in the retained set (prune never saw
-              // them) but stay registered: if their representative
-              // was pruned, a copy becomes countable next run instead
-              // of being forgotten and re-downloaded.
-              if (deduped.duplicates.has(fileName)
-                && missing.has(fileName) && !listed.has(fileName)) {
-                remoteAttachmentIndex.archives.delete(fileName);
-                remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
-              } else if (!retained.has(fileName) && !deduped.duplicates.has(fileName)) {
-                remoteAttachmentIndex.archives.delete(fileName);
-                remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
-              }
-            }
+            // deep120240: unregister only what this run actually
+            // pruned plus listing-confirmed-missing duplicates; a
+            // missing countable archive stays registered (see
+            // unregisterPrunedArchives).
+            unregisterPrunedArchives(remoteAttachmentIndex, deduped, result);
             await touchLease();
             await assertRunStillValid('attachment index persist after pruning');
             await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));

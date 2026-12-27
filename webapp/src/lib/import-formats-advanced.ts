@@ -13,6 +13,7 @@ import {
   parseCsv,
   parseCsvRows,
   preserveAdditionalGroupings,
+  preserveUnknownJsonKeys,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -56,6 +57,20 @@ export function parseMSecureCsv(textRaw: string): CiphersImportPayload {
       const uri = normalizeUri(splitPipedField(row[4] || '') || '');
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val((row[3] || '').split('\\n').join('\n'));
+      // deep120240 batchC L6: columns past the positional login
+      // layout were dropped; preserve piped label|index|value
+      // entries (and bare values) as custom fields.
+      for (let i = 7; i < row.length; i++) {
+        const entry = row[i] ?? '';
+        if (!txt(entry)) continue;
+        const parts = entry.split('|');
+        if (parts.length >= 3 && /^\d*$/.test(txt(parts[1]))) {
+          const value = parts.slice(2).join('|');
+          if (value) processKvp(cipher, txt(parts[0]) || `column ${i + 1}`, value, false);
+        } else {
+          processKvp(cipher, `column ${i + 1}`, entry, false);
+        }
+      }
     } else if (type === 'Credit Card') {
       cipher.type = 3;
       cipher.login = null;
@@ -82,6 +97,17 @@ export function parseMSecureCsv(textRaw: string): CiphersImportPayload {
         .filter((idx) => row[idx] && noteRegex.test(row[idx]))
         .map((idx) => `${txt(row[idx]).split('|')[0]}: ${splitPipedField(row[idx])}`);
       cipher.notes = [...rawNotes, ...indexedNotes].join('\n') || null;
+      // deep120240 batchC L6: piped entries the card mapping did
+      // not consume (other than the indexed note slots above)
+      // are preserved as custom fields instead of vanishing.
+      for (let i = 3; i < row.length; i++) {
+        const entry = row[i] ?? '';
+        if (!noteRegex.test(entry) || [4, 5, 8, 10, 11].includes(i)) continue;
+        if (/^(Security Code|Name on Card)\|\d*\|/.test(entry)) continue;
+        const parts = entry.split('|');
+        const value = parts.slice(2).join('|');
+        if (value) processKvp(cipher, txt(parts[0]) || `column ${i + 1}`, value, false);
+      }
       cipher.card = {
         number: cardNumber,
         cardholderName: holder,
@@ -337,11 +363,20 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
     }
     login.totp = val(row.login_totp);
 
-    const parseData = (data: string) => {
+    const parseData = (data: string, label: string) => {
       if (!txt(data)) return;
       for (const line of data.split(/\r?\n/)) {
         const pos = line.indexOf(':');
-        if (pos < 0) continue;
+        if (pos < 0) {
+          // deep120240 batchC L6: a line with no key delimiter
+          // was dropped silently; preserve it (masked, its
+          // content is unlabelled) and count it.
+          if (txt(line)) {
+            processKvp(cipher, `${label} line`, line, true);
+            noteUnsupported(result, `Zoho ${label} lines without a key (preserved as custom fields)`);
+          }
+          continue;
+        }
         const key = txt(line.slice(0, pos));
         // Strip at most one delimiter space; any further whitespace is part
         // of the value and must survive for password fields.
@@ -356,8 +391,8 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
         else processKvp(cipher, key, rawValue, false);
       }
     };
-    parseData(row.SecretData || '');
-    parseData(row.CustomData || '');
+    parseData(row.SecretData || '', 'SecretData');
+    parseData(row.CustomData || '', 'CustomData');
     // deep43440 E14: unmapped columns ride as custom fields.
     const mappedZoho = new Set(['Password Name', 'Secret Name', 'Favorite',
       'Notes', 'Password URL', 'Secret URL', 'login_totp', 'SecretData',
@@ -693,6 +728,15 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
         noteUnsupported(result, `Passman custom field type "${t}" (preserved as a custom field)`);
       }
     }
+    // deep120240 batchC L2: unmapped item keys (and otp subkeys
+    // past the secret) are preserved as custom fields.
+    preserveUnknownJsonKeys(cipher, c, new Set([
+      'label', 'username', 'email', 'password', 'url', 'otp',
+      'description', 'custom_fields', 'tags',
+    ]));
+    if (isPlainImportRecord(c.otp)) {
+      preserveUnknownJsonKeys(cipher, c.otp, new Set(['secret']), 'otp');
+    }
     const idx = result.ciphers.push(cipher) - 1;
     // Passman items carry several tags but only one folder here: the
     // first tag becomes the folder and the rest are preserved as
@@ -721,6 +765,19 @@ export function parsePasskyJson(textRaw: string): CiphersImportPayload {
   }
   const parsed = parsedRaw as { encrypted?: boolean; passwords?: unknown };
   if (parsed.encrypted === true) throw new Error('Unable to import an encrypted passky backup.');
+  // deep120240 batchC L2: unknown top-level sections are counted
+  // and named instead of vanishing.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['encrypted', 'passwords'].includes(section)
+      || ['version', 'exportedat', 'createdat', 'updatedat'].includes(section.toLowerCase())) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => entry != null
+          && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length
+      : value && typeof value === 'object'
+        ? (Object.keys(value).length > 0 ? 1 : 0)
+        : txt(value) !== '' ? 1 : 0;
+    if (count > 0) noteUnsupported(result, `Passky ${section} (not imported)`, count);
+  }
   if (parsed.passwords != null && !Array.isArray(parsed.passwords)) {
     skipImportItem(result);
     noteUnsupported(result, 'Passky passwords (not a list; entries not imported)');
@@ -741,6 +798,8 @@ export function parsePasskyJson(textRaw: string): CiphersImportPayload {
     const uri = normalizeUri(String(p.website || ''));
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(p.message);
+    preserveUnknownJsonKeys(cipher, p,
+      new Set(['website', 'username', 'password', 'message']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -764,6 +823,18 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
   if (parsed.folders != null && !Array.isArray(parsed.folders)) {
     noteUnsupported(result, 'Psono folders (not a list; folders not imported)');
   }
+  // deep120240 batchC L2: unknown top-level sections counted+named.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['items', 'folders'].includes(section)
+      || ['version', 'exportedat', 'createdat', 'updatedat'].includes(section.toLowerCase())) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => entry != null
+          && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length
+      : value && typeof value === 'object'
+        ? (Object.keys(value).length > 0 ? 1 : 0)
+        : txt(value) !== '' ? 1 : 0;
+    if (count > 0) noteUnsupported(result, `Psono ${section} (not imported)`, count);
+  }
 
   function parseItem(item: any, folderName: string | null) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -774,6 +845,24 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
     if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); return; }
     const type = txt(item.type);
     const cipher = makeLoginCipher();
+    // deep120240 batchC L2: keys outside every known Psono item
+    // shape are preserved as custom fields on the imported item.
+    const preservePsonoUnknown = (target: Record<string, unknown>) => {
+      preserveUnknownJsonKeys(target, item, new Set([
+        'type',
+        'website_password_title', 'website_password_notes',
+        'website_password_username', 'website_password_password',
+        'website_password_url',
+        'application_password_title', 'application_password_notes',
+        'application_password_username', 'application_password_password',
+        'totp_title', 'totp_notes', 'totp_code',
+        'bookmark_title', 'bookmark_notes', 'bookmark_url',
+        'note_title', 'note_notes',
+        'environment_variables_title', 'environment_variables_notes',
+        'environment_variables_variables', 'environment_variables',
+        'variables',
+      ]));
+    };
     if (type === 'website_password') {
       cipher.name = val(item.website_password_title, '--');
       cipher.notes = val(item.website_password_notes);
@@ -782,6 +871,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       login.password = secretVal(item.website_password_password);
       const uri = normalizeUri(item.website_password_url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
+      preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;
@@ -792,6 +882,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       const login = cipher.login as Record<string, unknown>;
       login.username = val(item.application_password_username);
       login.password = secretVal(item.application_password_password);
+      preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;
@@ -800,6 +891,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       cipher.name = val(item.totp_title, '--');
       cipher.notes = val(item.totp_notes);
       (cipher.login as Record<string, unknown>).totp = val(item.totp_code);
+      preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;
@@ -809,6 +901,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       cipher.notes = val(item.bookmark_notes);
       const uri = normalizeUri(item.bookmark_url || '');
       (cipher.login as Record<string, unknown>).uris = uri ? [{ uri, match: null }] : null;
+      preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;
@@ -863,6 +956,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
           }
         }
       }
+      preservePsonoUnknown(secure);
       const idx = result.ciphers.push(secure) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;
@@ -878,6 +972,15 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
         skipImportItem(result);
         noteUnsupported(result, 'Psono folders (not an object; not imported)');
         continue;
+      }
+      // deep120240 batchC L2: folder keys past name/items/folders
+      // have no item to land on; count and name them.
+      for (const [key, value] of Object.entries(f)) {
+        if (['name', 'items', 'folders', 'id', 'uuid'].includes(key)) continue;
+        if (value == null || txt(value) === '' && typeof value !== 'object') continue;
+        if (Array.isArray(value) && !value.length) continue;
+        if (isPlainImportRecord(value) && !Object.keys(value).length) continue;
+        noteUnsupported(result, `Psono folder field "${key}" (not imported)`);
       }
       const name = parent ? `${parent}/${txt(f.name)}` : txt(f.name);
       // deep55440 E3: an explicitly declared folder with no items
@@ -912,6 +1015,18 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
     return result;
   }
   const parsed = parsedRaw as { folders?: unknown; items?: unknown };
+  // deep120240 batchC L2: unknown top-level sections counted+named.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['folders', 'items'].includes(section)
+      || ['version', 'exportedat', 'createdat', 'updatedat'].includes(section.toLowerCase())) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => entry != null
+          && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length
+      : value && typeof value === 'object'
+        ? (Object.keys(value).length > 0 ? 1 : 0)
+        : txt(value) !== '' ? 1 : 0;
+    if (count > 0) noteUnsupported(result, `PasswordBoss ${section} (not imported)`, count);
+  }
   if (parsed.folders != null && !Array.isArray(parsed.folders)) {
     noteUnsupported(result, 'PasswordBoss folders (not a list; folders not imported)');
   }
@@ -1029,6 +1144,17 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
     if (Array.isArray(ids.custom_fields)) {
       for (const cf of ids.custom_fields) processKvp(base as Record<string, unknown>, cf?.name || '', cf?.value || '', false);
     }
+    // deep120240 batchC L2: unmapped item/identifier keys are
+    // preserved as custom fields instead of vanishing.
+    preserveUnknownJsonKeys(base as Record<string, unknown>, item,
+      new Set(['name', 'type', 'identifiers', 'login_url', 'folder']));
+    preserveUnknownJsonKeys(base as Record<string, unknown>, ids, new Set([
+      'notes', 'username', 'email', 'password', 'totp', 'url',
+      'cardNumber', 'nameOnCard', 'security_code', 'custom_fields',
+      'expiry', 'expirationDate', 'expiryDate', 'expDate',
+      'validThru', 'valid_thru', 'expMonth', 'expiryMonth',
+      'expYear', 'expiryYear',
+    ]));
     const idx = result.ciphers.push(base as Record<string, unknown>) - 1;
     const folderId = item?.folder;
     if (folderId && folderNameById.has(String(folderId))) addFolder(result, folderNameById.get(String(folderId)) || '', idx);

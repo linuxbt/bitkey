@@ -960,7 +960,15 @@ function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: nu
     : null;
   const creationDate = typeof item.creationDate === 'string' && item.creationDate.trim()
     ? item.creationDate.trim() : null;
-  return JSON.stringify({ v: 1, fields, object, login, fido2Credentials, passwordHistory, secureNote, creationDate });
+  // deep120240 batchC L7: exact name/notes ride in the extension
+  // JSON; the name/notes columns are formula-escaped (tab prefix)
+  // and trimmed on re-import, so values starting with '=' or
+  // carrying edge whitespace changed on a CSV round trip. The
+  // importer prefers these and falls back to the columns for
+  // older files.
+  const name = item.name == null ? null : csvText(item.name);
+  const notes = item.notes == null ? null : csvText(item.notes);
+  return JSON.stringify({ v: 1, fields, object, login, fido2Credentials, passwordHistory, secureNote, creationDate, name, notes });
 }
 
 function buildFolderNameById(foldersRaw: unknown): Map<string, string> {

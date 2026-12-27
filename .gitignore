@@ -231,6 +231,7 @@ auth.json
 *.pgp
 *.ovpn
 *wireguard*.conf
+wg*.conf
 *.tfstate
 *.tfstate.*
 *.tfvars

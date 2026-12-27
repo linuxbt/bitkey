@@ -298,6 +298,194 @@ export function normalizeExcludedGlobalTypes(input: unknown): number[] {
   return out;
 }
 
+// deep120240 batchB: live-write strictness. The normalizers above
+// stay lenient for stored/imported data (drop/truncate/resolve),
+// but on the live update route every silently-dropped piece is a
+// rule the client believes it set: a snake_case/variant-spelled
+// domain key, a non-boolean excluded, a domain entry that does
+// not normalize, a group that dedups below two, an over-cap list
+// the normalizer would truncate, an unknown global type, or an
+// equivalentDomains list that disagrees with the active custom
+// groups (custom silently won). All are a 400 here, checked by
+// the handler before password/step-up so no proof is burned.
+// The Web Vault sends equivalentDomains as exactly the active
+// (non-excluded) custom groups, so the semantic (merged,
+// order/casing/www-insensitive) comparison passes it unchanged.
+function normalizedDomainKey(key: string): string {
+  return key.replace(/[-_]/g, '').toLowerCase();
+}
+
+const DOMAIN_LIVE_KNOWN_KEYS = [
+  'equivalentDomains', 'customEquivalentDomains',
+  'excludedGlobalEquivalentDomains', 'globalEquivalentDomains',
+  'masterPasswordHash', 'currentTotpToken', 'totpToken',
+  'recoveryCode', 'domains', 'excluded', 'id', 'type',
+] as const;
+const DOMAIN_LIVE_KNOWN_NORMALIZED = new Set(
+  DOMAIN_LIVE_KNOWN_KEYS.map(normalizedDomainKey));
+
+// A separator variant (equivalent_domains, EQUIVALENT-DOMAINS,
+// ex-cluded, ...) of a known field: canonical camel/Pascal
+// spellings carry no separator and never match.
+function domainVariantKey(record: Record<string, unknown>): string | null {
+  for (const key of Object.keys(record)) {
+    if (!key.includes('-') && !key.includes('_')) continue;
+    if (DOMAIN_LIVE_KNOWN_NORMALIZED.has(normalizedDomainKey(key))) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function liveDomainGroupError(
+  group: unknown, field: string
+): { domains: string[] } | { error: string } {
+  if (!Array.isArray(group)) return { error: `${field} entries must be arrays` };
+  if (group.length > MAX_DOMAINS_PER_GROUP) {
+    return { error: `${field} groups must contain at most ${MAX_DOMAINS_PER_GROUP} domains` };
+  }
+  const domains = new Set<string>();
+  for (const entry of group) {
+    if (typeof entry !== 'string' || !normalizeDomain(entry)) {
+      return { error: `${field} domains must be valid domain strings` };
+    }
+    domains.add(normalizeDomain(entry));
+  }
+  if (domains.size < 2) {
+    return { error: `${field} groups must contain at least two distinct domains` };
+  }
+  return { domains: [...domains] };
+}
+
+export function liveDomainSettingsError(
+  payload: Record<string, unknown>
+): string | null {
+  const variant = domainVariantKey(payload);
+  if (variant) return `Unsupported field: ${variant}`;
+  const present = (keys: string[]) => keys.filter(
+    (key) => Object.prototype.hasOwnProperty.call(payload, key)
+      && payload[key] !== undefined);
+  const equivalentKeys = present(['equivalentDomains', 'EquivalentDomains']);
+  const customKeys = present([
+    'customEquivalentDomains', 'CustomEquivalentDomains']);
+  const excludedKeys = present([
+    'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+    'globalEquivalentDomains', 'GlobalEquivalentDomains',
+  ]);
+  for (const key of [...equivalentKeys, ...customKeys, ...excludedKeys]) {
+    if (!Array.isArray(payload[key])) return `${key} must be an array`;
+  }
+  // Every spelling present is validated, not only the first: a
+  // malformed second spelling was silently shadowed before.
+  for (const key of equivalentKeys) {
+    let equivalentTotal = 0;
+    const groups = payload[key] as unknown[];
+    if (groups.length > MAX_DOMAIN_GROUPS) {
+      return `equivalentDomains must contain at most ${MAX_DOMAIN_GROUPS} groups`;
+    }
+    for (const group of groups) {
+      const checked = liveDomainGroupError(group, 'equivalentDomains');
+      if ('error' in checked) return checked.error;
+      equivalentTotal += checked.domains.length;
+      if (equivalentTotal > MAX_TOTAL_DOMAINS) {
+        return `equivalentDomains must contain at most ${MAX_TOTAL_DOMAINS} domains`;
+      }
+    }
+  }
+  for (const key of customKeys) {
+    let customTotal = 0;
+    const rules = payload[key] as unknown[];
+    if (rules.length > MAX_DOMAIN_GROUPS) {
+      return `customEquivalentDomains must contain at most ${MAX_DOMAIN_GROUPS} groups`;
+    }
+    for (const item of rules) {
+      if (Array.isArray(item)) {
+        const checked = liveDomainGroupError(item, 'customEquivalentDomains');
+        if ('error' in checked) return checked.error;
+        customTotal += checked.domains.length;
+        if (customTotal > MAX_TOTAL_DOMAINS) {
+          return `customEquivalentDomains must contain at most ${MAX_TOTAL_DOMAINS} domains`;
+        }
+        continue;
+      }
+      if (!item || typeof item !== 'object') {
+        return 'customEquivalentDomains entries must be objects';
+      }
+      const record = item as Record<string, unknown>;
+      const innerVariant = domainVariantKey(record);
+      if (innerVariant) return `Unsupported field: ${innerVariant}`;
+      for (const excludedKey of ['excluded', 'Excluded']) {
+        if (Object.prototype.hasOwnProperty.call(record, excludedKey)
+          && typeof record[excludedKey] !== 'boolean') {
+          return 'customEquivalentDomains excluded must be a boolean';
+        }
+      }
+      for (const idKey of ['id', 'Id']) {
+        if (!Object.prototype.hasOwnProperty.call(record, idKey)) continue;
+        const id = record[idKey];
+        if (id !== null && id !== undefined
+          && (typeof id !== 'string'
+            || id.trim().length > MAX_CUSTOM_DOMAIN_ID_LENGTH)) {
+          return `customEquivalentDomains id must be a string of at most ${MAX_CUSTOM_DOMAIN_ID_LENGTH} characters`;
+        }
+      }
+      const domainsRaw = Object.prototype.hasOwnProperty.call(record, 'domains')
+        ? record.domains
+        : record.Domains;
+      if (domainsRaw === undefined) {
+        return 'customEquivalentDomains domains are required';
+      }
+      const checked = liveDomainGroupError(
+        domainsRaw, 'customEquivalentDomains');
+      if ('error' in checked) return checked.error;
+      customTotal += checked.domains.length;
+      if (customTotal > MAX_TOTAL_DOMAINS) {
+        return `customEquivalentDomains must contain at most ${MAX_TOTAL_DOMAINS} domains`;
+      }
+    }
+  }
+  for (const key of excludedKeys) {
+    for (const item of payload[key] as unknown[]) {
+      const record = item && typeof item === 'object' && !Array.isArray(item)
+        ? item as Record<string, unknown>
+        : null;
+      if (record) {
+        const innerVariant = domainVariantKey(record);
+        if (innerVariant) return `Unsupported field: ${innerVariant}`;
+        for (const excludedKey of ['excluded', 'Excluded']) {
+          if (Object.prototype.hasOwnProperty.call(record, excludedKey)
+            && typeof record[excludedKey] !== 'boolean') {
+            return 'globalEquivalentDomains excluded must be a boolean';
+          }
+        }
+      }
+      const type = record
+        ? (Object.prototype.hasOwnProperty.call(record, 'type')
+          ? record.type : record.Type)
+        : item;
+      // An unknown integer type stays accepted (a newer client
+      // may know global rules this server's list has not synced;
+      // the normalizer drops it) — only a non-integer entry,
+      // which could never name a rule, is refused.
+      if (typeof type !== 'number' || !Number.isInteger(type)) {
+        return 'excludedGlobalEquivalentDomains entries must be integer global domain types';
+      }
+    }
+  }
+  // Both lists sent: equivalentDomains must be the active custom
+  // groups semantically (merged), or one of the two readings the
+  // client sent would be silently discarded.
+  if (equivalentKeys.length && customKeys.length) {
+    const active = customRulesToActiveEquivalentDomains(
+      normalizeCustomEquivalentDomains(payload[customKeys[0]]));
+    if (equivalentDomainGroupsSemanticKey(payload[equivalentKeys[0]])
+      !== equivalentDomainGroupsSemanticKey(active)) {
+      return 'equivalentDomains must match the active customEquivalentDomains groups';
+    }
+  }
+  return null;
+}
+
 export function buildDomainsResponse(
   equivalentDomains: string[][],
   customEquivalentDomains: CustomEquivalentDomain[],

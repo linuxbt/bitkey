@@ -222,14 +222,21 @@ test('deep12240: create refuses malformed login lists and scalars', async (ctx) 
 
 test('deep12240: create keeps httpAuth, strips org fields, archived semantics', async (ctx) => {
   const f = await fixture(ctx);
+  // deep120240 batchB: snake organization_id is org scope (501,
+  // checked before the folder_id snake-spelling 400); it no
+  // longer strips silently into a successful create.
   let res = await handleCreateCipher(f.req({
+    ...loginPayload(52, { httpAuthenticationEnabled: true }),
+    organization_id: 'org-2', folder_id: 'f9',
+  }), f.env, OWNER);
+  assert.equal(res.status, 501);
+  res = await handleCreateCipher(f.req({
     ...loginPayload(52, { httpAuthenticationEnabled: true }),
     // deep49440 H2: non-empty org/collection scope is now 501;
     // null/[] echoes still strip like the other server-owned fields.
     organizationId: null, collectionIds: [], edit: false,
     viewPassword: false, organizationUseTotp: true, encryptedFor: 'u2',
-    permissions: { delete: false }, organization_id: 'org-2',
-    folder_id: 'f9', created_at: 'x',
+    permissions: { delete: false },
   }), f.env, OWNER);
   assert.equal(res.status, 200);
   const body: any = await res.json();

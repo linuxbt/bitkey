@@ -15,6 +15,7 @@ import {
   equivalentDomainGroupsSemanticKey,
   excludedGlobalTypesSemanticKey,
   hasCustomEquivalentDomainExcludedConflict,
+  liveDomainSettingsError,
   normalizeCustomEquivalentDomains,
   normalizeEquivalentDomains,
   normalizeExcludedGlobalTypes,
@@ -213,6 +214,12 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       return errorResponse(`${key} must be an array`, 400);
     }
   }
+  // deep120240 batchB: live strictness (snake/variant keys,
+  // non-boolean excluded, unnormalizable or under-two groups,
+  // over-cap lists, unknown global types, equivalent/custom
+  // active-group disagreement) before password/step-up.
+  const liveError = liveDomainSettingsError(payload);
+  if (liveError) return errorResponse(liveError, 400);
   const aliasConflict = domainAliasConflict(payload);
   if (aliasConflict) {
     return errorResponse(`Conflicting values for ${aliasConflict}`, 400);

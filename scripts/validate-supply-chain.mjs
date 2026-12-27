@@ -1600,6 +1600,9 @@ const MUST_IGNORE = [
   'backup-dump.sql',
   'terraform.tfstate',
   'client.ovpn',
+  // deep120240 batchE: WireGuard client configs (private keys).
+  'wg0.conf',
+  'nested/wg-client.conf',
   'src/secrets.json',
   'webapp/src/api-token.txt',
   // deep1680: remaining credential/export shapes.

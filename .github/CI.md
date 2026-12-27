@@ -57,13 +57,16 @@ seeing new rules and CVEs. Bump them by hand:
 
 ## Dismissing a finding without weakening the gate
 
-- CodeQL: suppress in source with a standalone `// codeql[<rule-id>]`
-  directive immediately before the sink and register the reason in
+- CodeQL: suppress in source with BOTH forms together — a standalone
+  `// codeql[<rule-id>]` directive immediately before the sink AND a
+  trailing `// lgtm[<rule-id>]` comment on the sink line itself — and
+  register the reason in
   `.github/codeql-exclusions.yml`. The gate skips SARIF results carrying
   `suppressions[]`, and the dismiss-alerts step closes the alert on the
   default branch. Dismissing only in the GitHub UI is not enough: the
   gate cannot see UI dismissals and will fail until the suppression
-  lives in source.
+  lives in source. Either form alone has left alerts open before;
+  do not drop one as redundant.
 - Semgrep: suppress in source with `// nosemgrep: <rule-id>` and a
   reason next to it. Suppressed findings stay out of the SARIF results.
 - Scorecard: there is no per-finding dismissal for the gated checks; a

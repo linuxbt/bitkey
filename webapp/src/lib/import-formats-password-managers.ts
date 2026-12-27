@@ -12,6 +12,7 @@ import {
   parseCsv,
   parseCsvRows,
   preserveAdditionalGroupings,
+  preserveUnknownJsonKeys,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -112,7 +113,12 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
               continue;
             }
           }
-          if (low === 'type') continue;
+          // deep120240 batchC L6: the card type value was
+          // discarded; preserve it as a custom field.
+          if (low === 'type') {
+            processKvp(cipher, fieldName, rawFieldValue, false);
+            continue;
+          }
         }
         processKvp(cipher, fieldName, rawFieldValue, false);
       }
@@ -151,7 +157,7 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
   }
 
   for (const item of Array.isArray(parsed.items) ? parsed.items : []) {
-    if (!isPlainImportRecord(item)) { skipImportItem(result); continue; }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) { skipImportItem(result); continue; }
     if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(item?.title, '--');
@@ -177,7 +183,13 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       for (const field of fields) {
         const t = txt(field?.type);
         const v = txt(field?.value);
-        if (!v || t === 'section' || t === 'ccType') continue;
+        if (!v || t === 'section') continue;
+        // deep120240 batchC L6: ccType (card brand/type) was
+        // discarded; preserve it as a custom field.
+        if (t === 'ccType') {
+          processKvp(cipher, txt(field?.label) || 'type', typeof field?.value === 'string' ? field.value : v, false);
+          continue;
+        }
         if (t === 'ccName' && !txt(card.cardholderName)) card.cardholderName = v;
         else if (t === 'ccNumber' && !txt(card.number)) {
           card.number = v;
@@ -230,6 +242,14 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       cipher.type = 2;
       cipher.login = null;
       cipher.secureNote = { type: 0 };
+      // deep120240 batchC L6: an unmapped template_type was lost
+      // when the item flattened to a note; preserve + count it.
+      if (templateType && !templateType.startsWith('note.')
+        && !templateType.startsWith('misc.')) {
+        processKvp(cipher, 'template_type', templateType, false);
+        noteUnsupportedSection(result,
+          `Enpass template type "${templateType}" (fields preserved as custom fields)`);
+      }
       for (const field of fields) {
         const v = txt(field?.value);
         if ((typeof field?.value !== 'string' || field.value.length === 0) && !v) continue;
@@ -406,7 +426,7 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
       return raw === null || raw === undefined || raw === '' ? [] : [raw];
     };
     for (const field of typedFields) {
-      if (!isPlainImportRecord(field)) {
+      if (!field || typeof field !== 'object' || Array.isArray(field)) {
         noteUnsupported(result, 'Keeper typed fields (not an object; not imported)');
         continue;
       }
@@ -575,16 +595,38 @@ export function parseMeldiumCsv(textRaw: string): CiphersImportPayload {
 // carry data.content.extraSections[].sectionFields. Only the login
 // branch used to read extraFields, so a note/card/identity item's
 // extra fields were silently lost. Read them for every type.
-function processProtonExtraFields(cipher: Record<string, unknown>, item: any): void {
+function processProtonExtraFields(
+  result: CiphersImportPayload, cipher: Record<string, unknown>, item: any
+): void {
   const extras: any[] = [];
+  // deep120240 batchC L1: malformed extra-field sections are
+  // counted and named (Passky pattern), not silently ignored.
+  if (item?.data?.extraFields != null && !Array.isArray(item.data.extraFields)) {
+    noteUnsupportedSection(result, 'Proton Pass extraFields (not a list; fields not imported)');
+  }
   if (Array.isArray(item?.data?.extraFields)) extras.push(...item.data.extraFields);
   const sections = item?.data?.content?.extraSections;
+  if (sections != null && !Array.isArray(sections)) {
+    noteUnsupportedSection(result, 'Proton Pass extraSections (not a list; fields not imported)');
+  }
   if (Array.isArray(sections)) {
     for (const section of sections) {
-      if (Array.isArray(section?.sectionFields)) extras.push(...section.sectionFields);
+      if (!section || typeof section !== 'object' || Array.isArray(section)) {
+        noteUnsupportedSection(result, 'Proton Pass extraSections (not an object; fields not imported)');
+        continue;
+      }
+      if (section.sectionFields != null && !Array.isArray(section.sectionFields)) {
+        noteUnsupportedSection(result, 'Proton Pass sectionFields (not a list; fields not imported)');
+        continue;
+      }
+      if (Array.isArray(section.sectionFields)) extras.push(...section.sectionFields);
     }
   }
   for (const extra of extras) {
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) {
+      noteUnsupportedSection(result, 'Proton Pass extra fields (not an object; not imported)');
+      continue;
+    }
     const t = txt(extra?.type);
     const rawContent = extra?.data?.content;
     const fieldValue = t === 'totp'
@@ -597,17 +639,64 @@ function processProtonExtraFields(cipher: Record<string, unknown>, item: any): v
 }
 
 export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { encrypted?: boolean; vaults?: Record<string, any> };
-  if (parsed?.encrypted) throw new Error('Unable to import an encrypted Proton Pass export.');
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  const vaults = parsed?.vaults && typeof parsed.vaults === 'object' ? parsed.vaults : {};
+  // deep120240 batchC L1: malformed document/vaults/vault/items/
+  // item sections are skipped, counted and named (Passky
+  // pattern) instead of a clean empty import or a crash.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, 'Proton Pass document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { encrypted?: boolean; vaults?: unknown };
+  if (parsed.encrypted) throw new Error('Unable to import an encrypted Proton Pass export.');
+  // L2: unknown top-level sections counted and named.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['encrypted', 'vaults', 'version'].includes(section)) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => entry != null
+          && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length
+      : value && typeof value === 'object'
+        ? (Object.keys(value).length > 0 ? 1 : 0)
+        : txt(value) !== '' ? 1 : 0;
+    if (count > 0) noteUnsupportedSection(result, `Proton Pass ${section} (not imported)`, count);
+  }
+  if (parsed.vaults != null && !isPlainImportRecord(parsed.vaults)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, 'Proton Pass vaults (not an object; nothing imported)');
+    return result;
+  }
+  const vaults = isPlainImportRecord(parsed.vaults) ? parsed.vaults : {};
   for (const vault of Object.values(vaults)) {
-    const vaultName = txt((vault as Record<string, unknown> | null)?.name);
+    if (!isPlainImportRecord(vault)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, 'Proton Pass vault (not an object; entries not imported)');
+      continue;
+    }
+    // L2: vault keys past name/items have no item to land on.
+    for (const [key, value] of Object.entries(vault)) {
+      if (['name', 'items', 'id'].includes(key)) continue;
+      if (value == null || (typeof value !== 'object' && txt(value) === '')) continue;
+      if (Array.isArray(value) && !value.length) continue;
+      if (isPlainImportRecord(value) && !Object.keys(value).length) continue;
+      noteUnsupportedSection(result, `Proton Pass vault field "${key}" (not imported)`);
+    }
+    const vaultName = txt(vault.name);
     // deep55440 E3: an explicitly declared vault with no items
     // (or only skipped ones) is recreated as an empty folder.
     if (vaultName) ensureImportFolder(result, vaultName);
-    const items = Array.isArray((vault as Record<string, unknown> | null)?.items) ? ((vault as Record<string, unknown>).items as any[]) : [];
+    if (vault.items != null && !Array.isArray(vault.items)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, 'Proton Pass vault items (not a list; entries not imported)');
+    }
+    const items = Array.isArray(vault.items) ? vault.items : [];
     for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        skipImportItem(result);
+        noteUnsupportedSection(result, 'Proton Pass items (not an object; not imported)');
+        continue;
+      }
       if (Number(item?.state) === 2 || isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
       const itemType = txt(item?.data?.type);
       const cipher = makeLoginCipher();
@@ -616,10 +705,23 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
       cipher.favorite = !!item?.pinned;
 
       if (itemType === 'login') {
-        const content = item?.data?.content || {};
+        const content = isPlainImportRecord(item?.data?.content) ? item.data.content : {};
+        if (item?.data?.content != null && !isPlainImportRecord(item.data.content)) {
+          noteUnsupportedSection(result, 'Proton Pass login content (not an object; fields not imported)');
+        }
         const login = cipher.login as Record<string, unknown>;
         const urls: string[] = [];
-        for (const u of content?.urls || []) {
+        // A bare-string urls value used to iterate per character.
+        const rawUrls = Array.isArray(content?.urls)
+          ? content.urls
+          : typeof content?.urls === 'string' && txt(content.urls)
+            ? [content.urls]
+            : [];
+        if (content?.urls != null && !Array.isArray(content.urls)
+          && typeof content.urls !== 'string') {
+          noteUnsupportedSection(result, 'Proton Pass login urls (not a list; urls not imported)');
+        }
+        for (const u of rawUrls) {
           const uri = normalizeUri(u || '');
           if (uri) urls.push(uri);
         }
@@ -630,12 +732,23 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
         if (username && email) processKvp(cipher, 'email', email, false);
         login.password = secretVal(content?.password);
         login.totp = val(content?.totpUri);
+        preserveUnknownJsonKeys(cipher, content, new Set([
+          'urls', 'itemUsername', 'itemEmail', 'password', 'totpUri',
+        ]));
       } else if (itemType === 'note') {
         cipher.type = 2;
         cipher.login = null;
         cipher.secureNote = { type: 0 };
+        if (isPlainImportRecord(item?.data?.content)) {
+          preserveUnknownJsonKeys(cipher, item.data.content, new Set(['extraSections']));
+        } else if (item?.data?.content != null) {
+          noteUnsupportedSection(result, 'Proton Pass note content (not an object; fields not imported)');
+        }
       } else if (itemType === 'creditCard') {
-        const content = item?.data?.content || {};
+        const content = isPlainImportRecord(item?.data?.content) ? item.data.content : {};
+        if (item?.data?.content != null && !isPlainImportRecord(item.data.content)) {
+          noteUnsupportedSection(result, 'Proton Pass card content (not an object; fields not imported)');
+        }
         const { month, year } = parseCardExpiry(txt(content?.expirationDate));
         cipher.type = 3;
         cipher.login = null;
@@ -653,8 +766,15 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
         if (txt(content?.expirationDate) && !month) {
           processKvp(cipher, 'expirationDate', String(content.expirationDate), false);
         }
+        preserveUnknownJsonKeys(cipher, content, new Set([
+          'cardholderName', 'number', 'verificationNumber',
+          'expirationDate', 'pin', 'extraSections',
+        ]));
       } else if (itemType === 'identity') {
-        const content = item?.data?.content || {};
+        const content = isPlainImportRecord(item?.data?.content) ? item.data.content : {};
+        if (item?.data?.content != null && !isPlainImportRecord(item.data.content)) {
+          noteUnsupportedSection(result, 'Proton Pass identity content (not an object; fields not imported)');
+        }
         const name = splitFullName(val(content?.fullName));
         cipher.type = 4;
         cipher.login = null;
@@ -708,14 +828,37 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
             }
             continue;
           }
-          processKvp(cipher, key, typeof content[key] === 'string' ? content[key] : txt(content[key]), false);
+          processKvp(cipher, key,
+            typeof content[key] === 'string' ? content[key]
+              : content[key] == null ? ''
+                : typeof content[key] === 'object' ? JSON.stringify(content[key])
+                  : String(content[key]),
+            false);
         }
       } else {
         skipImportItem(result);
+        noteUnsupportedSection(result,
+          `Proton Pass item type "${itemType || '(blank)'}" (not imported)`);
         continue;
       }
 
-      processProtonExtraFields(cipher, item);
+      // L2: unmapped item/data/metadata keys preserved as fields.
+      preserveUnknownJsonKeys(cipher, item, new Set([
+        'data', 'pinned', 'itemId', 'shareId', 'vaultId',
+        'createTime', 'modifyTime',
+      ]));
+      if (isPlainImportRecord(item?.data)) {
+        preserveUnknownJsonKeys(cipher, item.data,
+          new Set(['type', 'metadata', 'content', 'extraFields']));
+      } else if (item?.data != null) {
+        noteUnsupportedSection(result, 'Proton Pass item data (not an object; fields not imported)');
+      }
+      if (isPlainImportRecord(item?.data?.metadata)) {
+        preserveUnknownJsonKeys(cipher, item.data.metadata, new Set(['name', 'note']));
+      } else if (item?.data?.metadata != null) {
+        noteUnsupportedSection(result, 'Proton Pass item metadata (not an object; fields not imported)');
+      }
+      processProtonExtraFields(result, cipher, item);
       const idx = result.ciphers.push(cipher) - 1;
       if (vaultName) addFolder(result, vaultName, idx);
     }

@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, noteUnsupportedSection, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, noteUnsupportedSection, preserveUnmappedColumns, preserveUnknownJsonKeys, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -170,6 +170,13 @@ interface NodeWardenCsvData {
   // (absent in older exports).
   secureNoteType: number | null;
   creationDate: string | null;
+  // deep120240 batchC L7: exact name/notes from the extension
+  // JSON (undefined in older exports, which fall back to the
+  // name/notes columns). The columns are formula-escaped and
+  // trimmed on read, so a name/notes starting with '=' or
+  // carrying edge whitespace did not round-trip.
+  exactName: string | null | undefined;
+  exactNotes: string | null | undefined;
   // deep115440 batch5: incomplete Passkeys dropped from the
   // extension JSON, plus named issues (unknown credential keys,
   // malformed dates, non-list sections) for the summary.
@@ -286,7 +293,11 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
       ? rawSecureNote.type : null;
     const creationDate = typeof parsed.creationDate === 'string' && parsed.creationDate.trim()
       ? parsed.creationDate.trim() : null;
-    return { fields, object, login, fido2Credentials, passwordHistory, secureNoteType, creationDate, droppedPasskeyCount, issues };
+    const exactName = 'name' in parsed
+      ? (typeof parsed.name === 'string' ? parsed.name : null) : undefined;
+    const exactNotes = 'notes' in parsed
+      ? (typeof parsed.notes === 'string' ? parsed.notes : null) : undefined;
+    return { fields, object, login, fido2Credentials, passwordHistory, secureNoteType, creationDate, exactName, exactNotes, droppedPasskeyCount, issues };
   } catch {
     return 'invalid';
   }
@@ -377,6 +388,8 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.password);
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note);
+    // deep120240 batchC L2: unmapped columns ride as custom fields.
+    preserveUnmappedColumns(cipher, row, new Set(['name', 'url', 'username', 'password', 'note']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -406,6 +419,7 @@ export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.password);
     const uri = normalizeUri(raw);
     login.uris = uri ? [{ uri, match: null }] : null;
+    preserveUnmappedColumns(cipher, row, new Set(['url', 'hostname', 'username', 'password']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -429,6 +443,8 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
     login.uris = uri ? [{ uri, match: null }] : null;
     login.totp = val(row.OTPAuth);
     cipher.notes = val(row.Notes);
+    preserveUnmappedColumns(cipher, row,
+      new Set(['Title', 'Url', 'URL', 'Username', 'Password', 'Notes', 'OTPAuth']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -445,6 +461,16 @@ function applyCsvPasswordHistory(
       + data.passwordHistory.length - 100;
   }
   cipher.passwordHistory = data.passwordHistory.slice(0, 100);
+}
+
+// deep120240 batchC L7: extension-JSON name/notes win over the
+// (formula-escaped, trimmed) columns when present; older files
+// without them keep the column values.
+function applyExactCsvNameNotes(
+  cipher: Record<string, unknown>, data: NodeWardenCsvData
+): void {
+  if (data.exactName !== undefined) cipher.name = data.exactName ? data.exactName : '--';
+  if (data.exactNotes !== undefined) cipher.notes = data.exactNotes;
 }
 
 export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
@@ -508,6 +534,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         const cipher = attachState(typedCsvCipher(
           row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
         ));
+        applyExactCsvNameNotes(cipher, nodeWardenData);
         applyCsvPasswordHistory(result, cipher, nodeWardenData);
         if (nodeWardenData.fido2Credentials.length) {
           result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
@@ -537,6 +564,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           driversLicense: null,
           passport: null,
         });
+        applyExactCsvNameNotes(cipher, nodeWardenData);
         applyCsvPasswordHistory(result, cipher, nodeWardenData);
         if (nodeWardenData.fido2Credentials.length) {
           result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
@@ -550,6 +578,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       const cipher = makeLoginCipher();
       cipher.name = val(row.name, '--');
       cipher.notes = val(row.notes);
+      applyExactCsvNameNotes(cipher, nodeWardenData);
       cipher.favorite = txt(row.favorite) === '1';
       cipher.reprompt = Number(row.reprompt ?? 0) || 0;
       cipher.fields = exactFields;
@@ -668,6 +697,8 @@ export function parseAviraCsv(textRaw: string): CiphersImportPayload {
       login.username = val(row.username);
       cipher.notes = val(row.secondary_username);
     }
+    preserveUnmappedColumns(cipher, row,
+      new Set(['name', 'website', 'username', 'secondary_username', 'password']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -684,6 +715,7 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
     login.uris = normalizeUri(row.web || '') ? [{ uri: normalizeUri(row.web || ''), match: null }] : null;
     login.password = secretVal(row.password);
     login.username = val(row.login);
+    preserveUnmappedColumns(cipher, row, new Set(['name', 'web', 'login', 'password']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -735,13 +767,15 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     login.uris = uri ? [{ uri, match: null }] : null;
     login.password = secretVal(entry?.pwd);
     login.username = val(entry?.loginName);
+    preserveUnknownJsonKeys(cipher, entry,
+      new Set(['custName', 'note', 'url', 'pwd', 'loginName']));
     result.ciphers.push(cipher);
   }
   for (const value of sectionList('notes')) {
     if (!isPlainImportRecord(value)) { skipImportItem(result); continue; }
     const entry = value as Record<string, any>;
     if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
-    result.ciphers.push({
+    const noteCipher: Record<string, unknown> = {
       type: 2,
       name: val(entry?.label, '--'),
       notes: val(entry?.text),
@@ -755,13 +789,15 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
       fields: null,
       passwordHistory: null,
       sshKey: null,
-    });
+    };
+    preserveUnknownJsonKeys(noteCipher, entry, new Set(['label', 'text']));
+    result.ciphers.push(noteCipher);
   }
   for (const value of sectionList('cards')) {
     if (!isPlainImportRecord(value)) { skipImportItem(result); continue; }
     const entry = value as Record<string, any>;
     if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
-    result.ciphers.push({
+    const cardCipher: Record<string, unknown> = {
       type: 3,
       name: val(entry?.custName, '--'),
       notes: val(entry?.note),
@@ -782,7 +818,10 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
       fields: null,
       passwordHistory: null,
       sshKey: null,
-    });
+    };
+    preserveUnknownJsonKeys(cardCipher, entry,
+      new Set(['custName', 'note', 'holderName', 'cardNumber', 'cvv', 'expirationDate']));
+    result.ciphers.push(cardCipher);
   }
   return result;
 }

@@ -260,6 +260,63 @@ async function processAttachmentUpload(
   return new Response(null, { status: 201 });
 }
 
+// deep120240 batchB: PascalCase FileName/Key/FileSize beside
+// the camelCase spellings were silently ignored on attachment
+// create/metadata, so a differing second spelling lost without
+// a word. Both spellings must agree (trimmed); a PascalCase
+// value alone is the same field and is honored, like the
+// embedded cipher attachment metadata. Separator variants
+// (file_name, file-size, ...) are unsupported unless they echo
+// the canonical value exactly. Canonical fileName/key carry
+// no separator and are never matched as variants.
+function attachmentMetadataAliasError(
+  body: Record<string, unknown>
+): string | null {
+  const fields: Array<[string, string]> = [
+    ['fileName', 'FileName'], ['key', 'Key'], ['fileSize', 'FileSize'],
+  ];
+  const agree = (a: unknown, b: unknown) => a === b
+    || (typeof a === 'string' && typeof b === 'string'
+      && a.trim() === b.trim());
+  for (const [camel, pascal] of fields) {
+    if (Object.prototype.hasOwnProperty.call(body, camel)
+      && Object.prototype.hasOwnProperty.call(body, pascal)
+      && !agree(body[camel], body[pascal])) {
+      return `Conflicting values for ${camel}`;
+    }
+    const canonical = Object.prototype.hasOwnProperty.call(body, camel)
+      ? body[camel] : body[pascal];
+    for (const key of Object.keys(body)) {
+      if ((!key.includes('-') && !key.includes('_'))
+        || key.replace(/[-_]/g, '').toLowerCase()
+          !== camel.replace(/[-_]/g, '').toLowerCase()) continue;
+      if (!agree(body[key], canonical)) {
+        return `Unsupported field: ${key}`;
+      }
+    }
+  }
+  return null;
+}
+
+function attachmentAliasedValue(
+  body: Record<string, unknown>, camel: string, pascal: string
+): unknown {
+  return Object.prototype.hasOwnProperty.call(body, camel)
+    ? body[camel] : body[pascal];
+}
+
+// deep120240 batchB: Ids beside ids must name the same set
+// (see ciphers bulkIdsAliasConflict).
+function bulkIdsAliasConflict(
+  body: Record<string, unknown>, ids: string[], maxIds: number
+): boolean {
+  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
+  const alias = parseBulkIds(body.Ids, maxIds);
+  if (!alias || alias.length !== ids.length) return true;
+  const idSet = new Set(ids);
+  return alias.some((id) => !idSet.has(id));
+}
+
 // POST /api/ciphers/{cipherId}/attachment/v2
 // Creates attachment metadata and returns upload URL
 export async function handleCreateAttachment(
@@ -285,7 +342,7 @@ export async function handleCreateAttachment(
     fileName?: string;
     key?: string;
     fileSize?: number;
-  };
+  } & Record<string, unknown>;
 
   try {
     body = await request.json();
@@ -296,25 +353,30 @@ export async function handleCreateAttachment(
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
-  if (!body.fileName || !body.key) {
+  const createAliasError = attachmentMetadataAliasError(body);
+  if (createAliasError) return errorResponse(createAliasError, 400);
+  const createFileName = attachmentAliasedValue(body, 'fileName', 'FileName');
+  const createKey = attachmentAliasedValue(body, 'key', 'Key');
+  if (typeof createFileName !== 'string' || !createFileName
+    || typeof createKey !== 'string' || !createKey) {
     return errorResponse('fileName and key are required', 400);
   }
   // Attachment metadata is client-encrypted; a plaintext fileName or key
   // must never reach storage (it was previously stored and only masked
   // out of cipher responses).
-  if (!isValidEncString(body.fileName) || !isCanonicalEncString(body.fileName.trim())
-    || body.fileName.trim().length > LIMITS.request.attachmentFileNameMaxLength) {
+  if (!isValidEncString(createFileName) || !isCanonicalEncString(createFileName.trim())
+    || createFileName.trim().length > LIMITS.request.attachmentFileNameMaxLength) {
     return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
   }
-  if (!isValidEncString(body.key) || !isCanonicalEncString(body.key.trim())
-    || body.key.trim().length > LIMITS.request.attachmentKeyMaxLength) {
+  if (!isValidEncString(createKey) || !isCanonicalEncString(createKey.trim())
+    || createKey.trim().length > LIMITS.request.attachmentKeyMaxLength) {
     return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
   }
 
   // deep13440: fileSize must be explicit — a missing/0/string
   // value used to default to a 0-byte metadata row the upload
   // could never honestly complete.
-  const fileSize = body.fileSize;
+  const fileSize = attachmentAliasedValue(body, 'fileSize', 'FileSize');
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.attachment.maxFileSizeBytes);
   if (typeof fileSize !== 'number' || !Number.isSafeInteger(fileSize)
     || fileSize <= 0 || fileSize > maxFileSize) {
@@ -346,10 +408,10 @@ export async function handleCreateAttachment(
   const attachment: Attachment = {
     id: attachmentId,
     cipherId: cipherId,
-    fileName: body.fileName.trim(),
+    fileName: createFileName.trim(),
     size: fileSize,
     sizeName: formatSize(fileSize),
-    key: body.key.trim(),
+    key: createKey.trim(),
   };
 
   // deep31440: pre-sign the upload token BEFORE creating the row,
@@ -659,14 +721,21 @@ export async function handleUpdateAttachmentMetadata(
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!Object.prototype.hasOwnProperty.call(body, 'fileName') && !Object.prototype.hasOwnProperty.call(body, 'key')) {
+  const metadataAliasError = attachmentMetadataAliasError(body);
+  if (metadataAliasError) return errorResponse(metadataAliasError, 400);
+  const hasFileName = Object.prototype.hasOwnProperty.call(body, 'fileName')
+    || Object.prototype.hasOwnProperty.call(body, 'FileName');
+  const hasKey = Object.prototype.hasOwnProperty.call(body, 'key')
+    || Object.prototype.hasOwnProperty.call(body, 'Key');
+  if (!hasFileName && !hasKey) {
     return errorResponse('No metadata fields supplied', 400);
   }
 
   // Validate everything before the proof check so an invalid request
   // never burns a one-time step-up code.
-  if (Object.prototype.hasOwnProperty.call(body, 'fileName')) {
-    const fileName = String(body.fileName || '').trim();
+  if (hasFileName) {
+    const fileName = String(
+      attachmentAliasedValue(body, 'fileName', 'FileName') || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
     if (!isValidEncString(fileName)
       || (!isCanonicalEncString(fileName) && fileName !== String(expected.fileName || '').trim())
@@ -675,8 +744,9 @@ export async function handleUpdateAttachmentMetadata(
     }
     attachment.fileName = fileName;
   }
-  if (Object.prototype.hasOwnProperty.call(body, 'key')) {
-    const key = body.key == null ? null : String(body.key || '').trim();
+  if (hasKey) {
+    const rawKey = attachmentAliasedValue(body, 'key', 'Key');
+    const key = rawKey == null ? null : String(rawKey || '').trim();
     if (key && (!isValidEncString(key)
       || (!isCanonicalEncString(key) && key !== String(expected.key || '').trim())
       || key.length > LIMITS.request.attachmentKeyMaxLength)) {
@@ -881,11 +951,12 @@ async function finishAttachmentDelete(
   cipher: Cipher,
   cipherId: string,
   deleted: Attachment[],
-  stepUpResult: TwoFactorStepUpResult
+  stepUpResult: TwoFactorStepUpResult,
+  pendingIds?: ReadonlySet<string>
 ): Promise<Response> {
   // deep31440: rows/blobs are already deleted; bump/audit/read-back
   // failures are housekeeping and must not mask the completed
-  // delete as a failure. Audit is still attempted per attachment.
+  // delete as a failure. Audit is still attempted (see below).
   const revisionInfo = await storage.updateCipherRevisionDate(cipherId)
     .catch((error) => {
       console.warn('Attachment deleted but revision bump failed', {
@@ -898,7 +969,13 @@ async function finishAttachmentDelete(
     notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
   }
+  // deep120240: completed attachments keep one audit row each;
+  // still-pending rollbacks (nothing was stored) merge into a
+  // single count row, so one bulk request cannot mint an audit row
+  // per churned pending row. Proof and delete budgets are unchanged.
+  const pendingDeleted = deleted.filter((attachment) => pendingIds?.has(attachment.id));
   for (const attachment of deleted) {
+    if (pendingIds?.has(attachment.id)) continue;
     await writeAttachmentAudit(
       storage, request, revisionInfo?.userId ?? cipher.userId, 'attachment.delete', {
         id: attachment.id,
@@ -907,6 +984,21 @@ async function finishAttachmentDelete(
       }).catch((error) => {
         console.warn('Attachment deleted but audit write failed', {
           attachmentId: attachment.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+  if (pendingDeleted.length) {
+    await writeAttachmentAudit(
+      storage, request, revisionInfo?.userId ?? cipher.userId, 'attachment.delete', {
+        cipherId,
+        count: pendingDeleted.length,
+        // 'pending' is not an audit-metadata whitelist key;
+        // status carries the same marker through sanitizeMetadata.
+        status: 'pending',
+      }).catch((error) => {
+        console.warn('Pending attachments deleted but audit write failed', {
+          count: pendingDeleted.length,
           error: error instanceof Error ? error.message : String(error),
         });
       });
@@ -953,7 +1045,8 @@ export async function handleDeleteAttachment(
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await storage.deletePendingAttachmentForUser(attachmentId, userId)) {
+  const pendingDeleted = await storage.deletePendingAttachmentForUser(attachmentId, userId);
+  if (!pendingDeleted) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, await readOptionalJsonBody(request), ATTACHMENT_DELETE_WORDING, stepUpResult
     );
@@ -963,7 +1056,10 @@ export async function handleDeleteAttachment(
     // Pending rollback: row already gone; clear any stray blob.
     await tryDeleteAttachmentBlob(env, cipherId, attachmentId);
   }
-  return finishAttachmentDelete(request, env, storage, cipher, cipherId, [attachment], stepUpResult);
+  return finishAttachmentDelete(
+    request, env, storage, cipher, cipherId, [attachment], stepUpResult,
+    pendingDeleted ? new Set([attachmentId]) : undefined
+  );
 }
 
 // POST /api/ciphers/{cipherId}/attachments/delete
@@ -989,6 +1085,9 @@ export async function handleBulkDeleteAttachments(
   if (!ids || !ids.length) {
     return errorResponse(`ids must contain 1 to ${LIMITS.request.cipherMaxAttachments} nonempty string IDs of up to 128 characters`, 400);
   }
+  if (bulkIdsAliasConflict(body, ids, LIMITS.request.cipherMaxAttachments)) {
+    return errorResponse('Conflicting values for ids', 400);
+  }
   const current = await storage.getAttachmentsByCipher(cipherId);
   const byId = new Map(current.map((attachment) => [attachment.id, attachment]));
   const targets = ids.map((id) => byId.get(id));
@@ -1001,11 +1100,11 @@ export async function handleBulkDeleteAttachments(
   // take proof. Pending rows removed here stay removed even if the
   // proof for the rest is refused — nothing was stored for them.
   const remaining: string[] = [];
-  let deletedPending = 0;
+  const pendingIds = new Set<string>();
   for (const id of ids) {
     if (!await storage.deletePendingAttachmentForUser(id, userId)) remaining.push(id);
     else {
-      deletedPending += 1;
+      pendingIds.add(id);
       await tryDeleteAttachmentBlob(env, cipherId, id);
     }
   }
@@ -1017,7 +1116,7 @@ export async function handleBulkDeleteAttachments(
       // deep2160: pending rows already deleted above are a real
       // change even when proof for the rest is refused — bump the
       // revision so clients do not keep syncing the removed rows.
-      if (deletedPending > 0) {
+      if (pendingIds.size > 0) {
         const revisionInfo = await storage.updateCipherRevisionDate(cipherId).catch(() => null);
         if (revisionInfo) {
           notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
@@ -1029,7 +1128,7 @@ export async function handleBulkDeleteAttachments(
     await deleteAttachmentRowsThenBlobs(env, storage, cipherId, remaining);
   }
   return finishAttachmentDelete(
-    request, env, storage, cipher, cipherId, targets as Attachment[], stepUpResult
+    request, env, storage, cipher, cipherId, targets as Attachment[], stepUpResult, pendingIds
   );
 }
 

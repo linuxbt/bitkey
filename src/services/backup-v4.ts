@@ -41,7 +41,10 @@ import {
 import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.js';
 import { writeAuditEvent } from './audit-events';
 import { assertManifestAttachmentBlobsShape } from '../../shared/backup-schema.js';
-import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
+import {
+  isLowEntropyServerKey,
+  serverSecretsShareBytes,
+} from '../config/known-dummy-secrets';
 
 const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
 
@@ -68,8 +71,70 @@ const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
  *   public key proves the pair belongs to this instance. Only then is
  *   a MAC written. A swapped public key cannot pass that proof.
  */
+/**
+ * deep120240 L1: the root secret behind the trust-anchor MACs and
+ * the destination binding goes through the same low-entropy gate
+ * as every encrypt path. A configured ACCOUNT_ENCRYPTION_KEY must
+ * be (after trim) a canonical 32-byte standard-Base64 key, clear
+ * the low-entropy floor, and share no bytes with the other four
+ * server secrets — a hand-typed, constant-byte or reused value
+ * made every anchor MAC forgeable by guessing/reuse, yet was
+ * accepted here while sealing refused it. An invalid account key
+ * fails closed (null) instead of silently falling back to
+ * JWT_SECRET; the JWT fallback applies only when no account key
+ * is configured at all, and then needs >= 32 trimmed characters
+ * clearing the same floor. A normal configuration (independent
+ * random keys, no stray whitespace) derives byte-identical MACs
+ * and bindings to before.
+ */
+function trimmedSecret(value: string | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isCanonicalAccountKey(accountKey: string): boolean {
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(accountKey)) return false;
+  try {
+    const bytes = Uint8Array.from(atob(accountKey), (char) => char.charCodeAt(0));
+    const canonical = bytes.length === 32
+      && btoa(String.fromCharCode(...bytes)) === accountKey;
+    bytes.fill(0);
+    return canonical;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the account key shares no bytes with the other four secrets. */
+function accountKeyIndependent(env: Env, accountKey: string): boolean {
+  return ![
+    env.JWT_SECRET,
+    env.BACKUP_SETTINGS_ENCRYPTION_KEY,
+    env.BACKUP_ENCRYPTION_KEY,
+    env.ADMIN_SETUP_KEY,
+  ].some((other) => {
+    const trimmed = trimmedSecret(other);
+    return trimmed.length > 0
+      && (trimmed === accountKey || serverSecretsShareBytes(other, accountKey));
+  });
+}
+
+function trustAnchorRootSecret(env: Env): string | null {
+  const accountKey = trimmedSecret(env.ACCOUNT_ENCRYPTION_KEY);
+  if (accountKey) {
+    return isCanonicalAccountKey(accountKey)
+      && !isLowEntropyServerKey(accountKey)
+      && accountKeyIndependent(env, accountKey)
+      ? accountKey
+      : null;
+  }
+  const jwtSecret = trimmedSecret(env.JWT_SECRET);
+  return jwtSecret.length >= 32 && !isLowEntropyServerKey(jwtSecret)
+    ? jwtSecret
+    : null;
+}
+
 async function trustAnchorMac(env: Env, domain: string, fields: string[]): Promise<string | null> {
-  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
+  const secret = trustAnchorRootSecret(env);
   if (!secret) return null;
   const keyMaterial = await crypto.subtle.digest(
     'SHA-256', new TextEncoder().encode(`${domain}\0${secret}`));
@@ -732,31 +797,25 @@ async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<s
   // canonical, non-low-entropy ACCOUNT_ENCRYPTION_KEY every other
   // encrypt path demands — HKDF over a hand-typed or constant-byte
   // value made the signer envelope guessable. Unsealing stays
-  // tolerant (openSignerPrivateKey derives from the raw value as
-  // before), so an envelope sealed before this gate still opens;
-  // only writing a new one is refused. The derivation itself is
-  // unchanged, so existing envelopes stay readable.
-  const accountKey = typeof env.ACCOUNT_ENCRYPTION_KEY === 'string'
-    ? env.ACCOUNT_ENCRYPTION_KEY.trim() : '';
-  let canonical = /^[A-Za-z0-9+/]{43}=$/.test(accountKey);
-  if (canonical) {
-    try {
-      const bytes = Uint8Array.from(atob(accountKey), (char) => char.charCodeAt(0));
-      canonical = bytes.length === 32
-        && btoa(String.fromCharCode(...bytes)) === accountKey;
-      bytes.fill(0);
-    } catch {
-      canonical = false;
-    }
-  }
-  if (!canonical || isLowEntropyServerKey(accountKey)) {
+  // tolerant (openSignerPrivateKey tries the trimmed value, then
+  // the raw one), so an envelope sealed before this gate still
+  // opens; only writing a new one is refused.
+  // deep120240 L1: independence from the other four server
+  // secrets too (the error always promised it), and derive from
+  // the trimmed key that was just validated — deriving from the
+  // raw value sealed under a whitespace spelling no other path
+  // recognizes. Normal configurations derive identically.
+  const accountKey = trimmedSecret(env.ACCOUNT_ENCRYPTION_KEY);
+  if (!isCanonicalAccountKey(accountKey)
+    || isLowEntropyServerKey(accountKey)
+    || !accountKeyIndependent(env, accountKey)) {
     throw new Error(
       'ACCOUNT_ENCRYPTION_KEY must be an independent random 32-byte key encoded as standard Base64 ' +
       'with sufficient entropy before the backup signer key can be sealed. ' +
       'Existing sealed signer keys stay readable; replace the key and reset the signer ' +
       'via POST /api/admin/backup/signer-key/reset.');
   }
-  const key = await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
+  const key = await deriveSignerKeyEncryptionKey(accountKey, 'bitkey.backup-signer.private-key.v2');
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },
@@ -800,17 +859,40 @@ async function openSignerPrivateKey(
     || ciphertextBytes.length !== BACKUP_DSA_PARAMS['ML-DSA-87'].privateKeyBytes + 16) {
     throw new Error('Backup signer key envelope is malformed');
   }
-  const key = legacy
-    ? await deriveSignerKeyEncryptionKey(env.JWT_SECRET, 'bitkey.backup-signer.private-key.v1')
-    : await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
-  let plaintext: ArrayBuffer;
-  try {
-    plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: ivBytes },
-      key,
-      ciphertextBytes
-    );
-  } catch {
+  // deep120240 L1: sealing now derives from the trimmed secret,
+  // so unsealing tries the trimmed value first and falls back to
+  // the raw configured value for envelopes sealed under a
+  // whitespace spelling before this change. No entropy or
+  // independence gate here: existing envelopes stay readable.
+  const rawSecret = legacy ? env.JWT_SECRET : env.ACCOUNT_ENCRYPTION_KEY;
+  const salt = legacy
+    ? 'bitkey.backup-signer.private-key.v1'
+    : 'bitkey.backup-signer.private-key.v2';
+  const candidates: string[] = [];
+  if (typeof rawSecret === 'string') {
+    const trimmed = rawSecret.trim();
+    if (trimmed) candidates.push(trimmed);
+    if (rawSecret && rawSecret !== trimmed) candidates.push(rawSecret);
+  }
+  if (candidates.length === 0) {
+    // Preserve the original missing-secret error.
+    await deriveSignerKeyEncryptionKey(rawSecret, salt);
+  }
+  let plaintext: ArrayBuffer | null = null;
+  for (const candidate of candidates) {
+    try {
+      const key = await deriveSignerKeyEncryptionKey(candidate, salt);
+      plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: ivBytes },
+        key,
+        ciphertextBytes
+      );
+      break;
+    } catch {
+      // Try the next spelling; total failure is reported below.
+    }
+  }
+  if (!plaintext) {
     // Deterministic authentication failure: the sealing secret changed
     // (ACCOUNT_ENCRYPTION_KEY rotated for v2 envelopes, JWT_SECRET for
     // legacy v1). Name the recovery path instead of surfacing a raw
@@ -1990,7 +2072,17 @@ export async function remoteAttachmentIndexDestinationBinding(
   env: Env,
   destinationIdentity: string
 ): Promise<string> {
-  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
+  // deep120240 L1: same gated root secret as the trust-anchor
+  // MACs — a weak/reused account key (or a short/low-entropy JWT
+  // fallback, or no secret at all, which used to HMAC under the
+  // empty string) made the binding forgeable. Fail closed.
+  const secret = trustAnchorRootSecret(env);
+  if (!secret) {
+    throw new Error(
+      'A root secret (an independent random 32-byte ACCOUNT_ENCRYPTION_KEY, ' +
+      'or a JWT_SECRET of at least 32 characters with sufficient entropy) ' +
+      'is required to bind the remote attachment index to its destination');
+  }
   // deep1080: HMAC instead of secret-prefix hash (length-extension /
   // concatenation ambiguity); old bindings simply fail and rebuild.
   const key = await crypto.subtle.importKey(

@@ -791,6 +791,235 @@ export function nestedCipherAliasConflict(cipherData: any): string | null {
   return null;
 }
 
+// deep120240 batchB: snake_case / separator-variant spellings of
+// known cipher fields on the live create/full-update paths.
+// Normalization deletes them outright (never folds), so a
+// folder_id/secure_note/login.fido2_credentials/... sent as the
+// only source — or disagreeing with the camel/Pascal value —
+// was silently dropped while the write reported success: the
+// item landed unfiled, unarchived, or without its passkey.
+// Such an alias is now a 400 on the raw payload, before
+// normalization. Two readings stay accepted and are stripped:
+// the alias value identical to the camel/Pascal value sent
+// beside it, and an echo of the stored value on update (legacy
+// rows stay editable). organization_id/collection_ids with a
+// non-empty value keep the existing 501 (see
+// hasUnsupportedOrganizationScope, which now reads the variant
+// spellings too). Matching is separator-based: a key containing
+// '-' or '_' whose separator-stripped lowercase form equals a
+// known field's (folder-id, FOLDER_ID, folder_id). Canonical
+// camel/Pascal spellings carry no separator, so username,
+// privateKey, fileName and friends are never touched.
+function normalizedCipherFieldKey(key: string): string {
+  return key.replace(/[-_]/g, '').toLowerCase();
+}
+
+const CIPHER_KNOWN_FIELD_NAMES = [
+  'id', 'userId', 'type', 'name', 'notes', 'folderId', 'favorite',
+  'reprompt', 'key', 'data', 'organizationId', 'collectionIds',
+  'edit', 'viewPassword', 'organizationUseTotp', 'encryptedFor',
+  'permissions', 'creationDate', 'revisionDate', 'createdAt',
+  'updatedAt', 'archivedAt', 'archivedDate', 'deletedAt',
+  'deletedDate', 'login', 'card', 'identity', 'secureNote',
+  'sshKey', 'bankAccount', 'driversLicense', 'passport', 'fields',
+  'passwordHistory', 'attachments', 'attachments2',
+  'lastKnownRevisionDate', 'preserveRevisionDate',
+  'masterPasswordHash', 'currentTotpToken', 'totpToken',
+  'recoveryCode',
+  'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials',
+  'autofillOnPageLoad', 'httpAuthenticationEnabled',
+  'passwordRevisionDate', 'uriChecksum', 'match', 'credentialId',
+  'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId',
+  'rpName', 'userHandle', 'userDisplayName', 'creationDate',
+  ...CARD_ENCRYPTED_KEYS, ...IDENTITY_ENCRYPTED_KEYS,
+  ...BANK_ACCOUNT_ENCRYPTED_KEYS, ...DRIVERS_LICENSE_ENCRYPTED_KEYS,
+  ...PASSPORT_ENCRYPTED_KEYS,
+  'privateKey', 'publicKey', 'keyFingerprint', 'fingerprint',
+  'value', 'linkedId', 'lastUsedDate', 'fileName', 'fileSize',
+  'size', 'sizeName',
+] as const;
+const CIPHER_KNOWN_FIELD_NORMALIZED = new Set(
+  CIPHER_KNOWN_FIELD_NAMES.map(normalizedCipherFieldKey));
+
+function isCipherVariantFieldKey(key: string): boolean {
+  return (key.includes('-') || key.includes('_'))
+    && CIPHER_KNOWN_FIELD_NORMALIZED.has(normalizedCipherFieldKey(key));
+}
+
+function cipherDeepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const aKeys = Object.keys(a as Record<string, unknown>);
+  const bKeys = Object.keys(b as Record<string, unknown>);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key)
+    && cipherDeepEqual(
+      (a as Record<string, unknown>)[key],
+      (b as Record<string, unknown>)[key]));
+}
+
+// Canonical field groups: archivedAt/archivedDate (and the
+// deleted pair) are one field under two canonical names, so an
+// archived_at alias may agree with either.
+type CipherFieldGroup = readonly string[];
+const cipherFieldGroups = (
+  names: readonly string[]
+): CipherFieldGroup[] => names.map((name) => [name]);
+
+function cipherVariantFieldIn(
+  record: any,
+  groups: readonly CipherFieldGroup[],
+  storedRecords: readonly any[],
+  path: string
+): string | null {
+  if (!isPlainRecord(record)) return null;
+  const groupByNormalized = new Map<string, CipherFieldGroup>();
+  for (const group of groups) {
+    for (const name of group) {
+      groupByNormalized.set(normalizedCipherFieldKey(name), group);
+    }
+  }
+  for (const key of Object.keys(record)) {
+    if (!key.includes('-') && !key.includes('_')) continue;
+    const group = groupByNormalized.get(normalizedCipherFieldKey(key));
+    if (!group) continue;
+    // Proof fields ride a flat full-update body legitimately and
+    // are stripped, never persisted; their variant spellings keep
+    // that strip-only treatment (a variant proof simply does not
+    // verify, which fails loudly when proof is required).
+    if (group.some((name) => isSensitiveProofFieldKey(name))) continue;
+    const value = record[key];
+    const canonicalSpellings = group.flatMap((name) => [
+      name, name.charAt(0).toUpperCase() + name.slice(1)]);
+    const agreesWithSent = canonicalSpellings.some((spelling) =>
+      Object.prototype.hasOwnProperty.call(record, spelling)
+      && cipherDeepEqual(record[spelling], value));
+    if (agreesWithSent) continue;
+    const agreesWithStored = storedRecords.some((stored) =>
+      isPlainRecord(stored) && (
+        (Object.prototype.hasOwnProperty.call(stored, key)
+          && cipherDeepEqual(stored[key], value))
+        || canonicalSpellings.some((spelling) =>
+          Object.prototype.hasOwnProperty.call(stored, spelling)
+          && cipherDeepEqual(stored[spelling], value))));
+    if (agreesWithStored) continue;
+    return `${path}${key}`;
+  }
+  return null;
+}
+
+const CIPHER_TOP_FIELD_GROUPS: CipherFieldGroup[] = [
+  ...cipherFieldGroups([
+    'id', 'userId', 'type', 'name', 'notes', 'folderId', 'favorite',
+    'reprompt', 'key', 'data', 'organizationId', 'collectionIds',
+    'edit', 'viewPassword', 'organizationUseTotp', 'encryptedFor',
+    'permissions', 'creationDate', 'revisionDate', 'createdAt',
+    'updatedAt', 'login', 'card', 'identity', 'secureNote',
+    'sshKey', 'bankAccount', 'driversLicense', 'passport', 'fields',
+    'passwordHistory', 'attachments', 'attachments2',
+    'lastKnownRevisionDate', 'preserveRevisionDate',
+  ]),
+  ['archivedAt', 'archivedDate'],
+  ['deletedAt', 'deletedDate'],
+];
+
+export function cipherSnakeVariantField(
+  cipherData: any,
+  storedCipher?: any
+): string | null {
+  if (!isPlainRecord(cipherData)) return null;
+  const top = cipherVariantFieldIn(
+    cipherData, CIPHER_TOP_FIELD_GROUPS,
+    storedCipher ? [storedCipher] : [], '');
+  if (top) return top;
+  const containers: Array<[string, CipherFieldGroup[]]> = [
+    ['login', cipherFieldGroups([
+      'username', 'password', 'totp', 'uri', 'uris',
+      'fido2Credentials', 'autofillOnPageLoad',
+      'httpAuthenticationEnabled', 'passwordRevisionDate',
+    ])],
+    ['card', cipherFieldGroups(CARD_ENCRYPTED_KEYS)],
+    ['identity', cipherFieldGroups(IDENTITY_ENCRYPTED_KEYS)],
+    ['bankAccount', cipherFieldGroups(BANK_ACCOUNT_ENCRYPTED_KEYS)],
+    ['driversLicense', cipherFieldGroups(DRIVERS_LICENSE_ENCRYPTED_KEYS)],
+    ['passport', cipherFieldGroups(PASSPORT_ENCRYPTED_KEYS)],
+    ['secureNote', cipherFieldGroups(['type'])],
+    ['sshKey', cipherFieldGroups([
+      'privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'])],
+  ];
+  for (const [container, groups] of containers) {
+    const storedContainer = storedCipher?.[container]
+      ?? storedCipher?.[container.charAt(0).toUpperCase() + container.slice(1)];
+    for (const spelling of [
+      container, container.charAt(0).toUpperCase() + container.slice(1),
+    ]) {
+      const inner = cipherData[spelling];
+      const conflict = cipherVariantFieldIn(
+        inner, groups, storedContainer ? [storedContainer] : [],
+        `${container}.`);
+      if (conflict) return conflict;
+      if (container === 'login' && isPlainRecord(inner)) {
+        const lists: Array<[string, CipherFieldGroup[]]> = [
+          ['uris', cipherFieldGroups(['uri', 'uriChecksum', 'match'])],
+          ['fido2Credentials', cipherFieldGroups([
+            'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve',
+            'keyValue', 'rpId', 'counter', 'discoverable',
+            'userHandle', 'userName', 'rpName', 'userDisplayName',
+            'creationDate',
+          ])],
+        ];
+        for (const [listKey, entryGroups] of lists) {
+          const storedEntries = Array.isArray(storedContainer?.[listKey])
+            ? storedContainer[listKey] : [];
+          for (const listSpelling of [
+            listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1),
+          ]) {
+            const list = inner[listSpelling];
+            if (!Array.isArray(list)) continue;
+            for (const entry of list) {
+              const entryConflict = cipherVariantFieldIn(
+                entry, entryGroups, storedEntries,
+                `login.${listKey}.`);
+              if (entryConflict) return entryConflict;
+            }
+          }
+        }
+      }
+    }
+  }
+  const entryLists: Array<[string, CipherFieldGroup[]]> = [
+    ['fields', cipherFieldGroups(['name', 'value', 'type', 'linkedId'])],
+    ['passwordHistory', cipherFieldGroups(['password', 'lastUsedDate'])],
+    ['attachments', cipherFieldGroups([
+      'id', 'fileName', 'key', 'fileSize', 'size', 'sizeName'])],
+    ['attachments2', cipherFieldGroups([
+      'id', 'fileName', 'key', 'fileSize', 'size', 'sizeName'])],
+  ];
+  for (const [listKey, entryGroups] of entryLists) {
+    const storedRaw = storedCipher?.[listKey];
+    const storedEntries = Array.isArray(storedRaw)
+      ? storedRaw
+      : isPlainRecord(storedRaw) ? Object.values(storedRaw) : [];
+    for (const spelling of [
+      listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1),
+    ]) {
+      const list = cipherData[spelling];
+      const entries = Array.isArray(list)
+        ? list
+        : isPlainRecord(list) ? Object.values(list) : [];
+      for (const entry of entries) {
+        const conflict = cipherVariantFieldIn(
+          entry, entryGroups, storedEntries, `${listKey}.`);
+        if (conflict) return conflict;
+      }
+    }
+  }
+  return null;
+}
+
 // PascalCase aliases of known cipher fields. The opaque passthrough
 // preserves unknown fields, but a known field under its PascalCase
 // spelling must not ride beside the camelCase value: plaintext could
@@ -2033,7 +2262,12 @@ export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
   for (const key of Object.keys(record)) {
     if (isDecFieldKey(key)
       || isSensitiveProofFieldKey(key)
-      || CIPHER_NESTED_SNAKE_ALIASES.has(key)) {
+      || CIPHER_NESTED_SNAKE_ALIASES.has(key)
+      // deep120240 batchB: separator variants of known fields
+      // (folder-id, FOLDER_ID, exp-month, ...) strip like their
+      // snake spellings; canonical camel/Pascal keys carry no
+      // separator and are never matched.
+      || isCipherVariantFieldKey(key)) {
       delete record[key];
     } else {
       stripDecAndProofFieldsDeep(record[key], depth + 1);
@@ -2522,12 +2756,21 @@ const CIPHER_WRAPPER_SIBLINGS = new Set([
 // echo) pass unchanged.
 export function hasUnsupportedOrganizationScope(data: any): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
-  for (const key of ['organizationId', 'OrganizationId']) {
+  // deep120240 batchB: snake/separator-variant spellings
+  // (organization_id, collection-ids, ...) take the same 501
+  // when non-empty instead of being stripped into a personal
+  // item the client believed was shared.
+  const variantKeys = (canonical: string) => Object.keys(data).filter(
+    (key) => (key.includes('-') || key.includes('_'))
+      && normalizedCipherFieldKey(key) === normalizedCipherFieldKey(canonical));
+  for (const key of ['organizationId', 'OrganizationId',
+    ...variantKeys('organizationId')]) {
     const value = data[key];
     if (value !== undefined && value !== null
       && !(typeof value === 'string' && value.trim() === '')) return true;
   }
-  for (const key of ['collectionIds', 'CollectionIds']) {
+  for (const key of ['collectionIds', 'CollectionIds',
+    ...variantKeys('collectionIds')]) {
     const value = data[key];
     if (value === undefined || value === null) continue;
     if (Array.isArray(value)) {
@@ -2613,6 +2856,13 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   }
   const createShapeError = cipherPayloadShapeError(cipherData);
   if (createShapeError) return errorResponse(createShapeError, 400);
+  // deep120240 batchB: snake/variant known-field spellings that
+  // are the only source or disagree with camel/Pascal are a 400,
+  // never silently stripped (see cipherSnakeVariantField).
+  const createVariantField = cipherSnakeVariantField(cipherData);
+  if (createVariantField) {
+    return errorResponse(`Unsupported field: ${createVariantField}`, 400);
+  }
   const createTypedError = invalidTypedCipherField(cipherData);
   if (createTypedError) return errorResponse(createTypedError, 400);
   const createFolderId = readCipherProp<string | null>(cipherData, ['folderId', 'FolderId']);
@@ -2777,6 +3027,12 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   const updateShapeError = cipherPayloadShapeError(cipherData);
   if (updateShapeError) return errorResponse(updateShapeError, 400);
+  // deep120240 batchB: as create, with the stored row as the
+  // echo exemption (an alias repeating the stored value strips).
+  const updateVariantField = cipherSnakeVariantField(cipherData, existingCipher);
+  if (updateVariantField) {
+    return errorResponse(`Unsupported field: ${updateVariantField}`, 400);
+  }
   const updateTypedError = invalidTypedCipherField(cipherData);
   if (updateTypedError) return errorResponse(updateTypedError, 400);
   const incomingKey = readCipherProp<string | null>(cipherData, ['key', 'Key']);
@@ -3865,6 +4121,23 @@ async function bulkCipherBudgetGate(
   return null;
 }
 
+// deep120240 batchB: a PascalCase Ids beside ids was silently
+// ignored, so the batch acted on whichever list the client did
+// not mean. Ids present must name the same set as ids (order
+// and duplicates carry no meaning; parseBulkIds trims/dedups
+// both), otherwise the request is a 400 before any budget or
+// proof is spent. Ids alone still fails the ids check above it.
+function bulkIdsAliasConflict(
+  body: unknown, ids: string[], maxIds: number
+): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
+  const alias = parseBulkIds((body as Record<string, unknown>).Ids, maxIds);
+  if (!alias || alias.length !== ids.length) return true;
+  const idSet = new Set(ids);
+  return alias.some((id) => !idSet.has(id));
+}
+
 // POST/PUT /api/ciphers/move - Bulk move to folder
 export async function handleBulkMoveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   // deep43440 B1: primary-anchored entry (see above).
@@ -3881,14 +4154,23 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
   // deep117840: snake_case folder_id was silently ignored, so the
   // batch was unfiled (or left put) while the client believed it
   // moved to the named folder (fail-open). Reject, never fold.
-  if (body && typeof body === 'object'
-    && Object.prototype.hasOwnProperty.call(body, 'folder_id')) {
-    return errorResponse('Unsupported field: folder_id', 400);
+  // deep120240 batchB: separator variants (folder-id, FOLDER_ID)
+  // take the same rejection.
+  if (body && typeof body === 'object') {
+    const folderVariant = Object.keys(body).find((key) =>
+      (key.includes('-') || key.includes('_'))
+      && normalizedCipherFieldKey(key) === 'folderid');
+    if (folderVariant) {
+      return errorResponse(`Unsupported field: ${folderVariant}`, 400);
+    }
   }
 
   const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
+  }
+  if (bulkIdsAliasConflict(body, ids, CIPHER_BULK_MAX_IDS)) {
+    return errorResponse('Conflicting values for ids', 400);
   }
 
   // deep2760: FolderId is the same bulk-move target, not a silent
@@ -4125,6 +4407,9 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
+  if (bulkIdsAliasConflict(body, ids, CIPHER_BULK_MAX_IDS)) {
+    return errorResponse('Conflicting values for ids', 400);
+  }
 
   const owned = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   const affectedIds = owned
@@ -4183,6 +4468,9 @@ export async function handleBulkUnarchiveCiphers(request: Request, env: Env, use
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
+  if (bulkIdsAliasConflict(body, ids, CIPHER_BULK_MAX_IDS)) {
+    return errorResponse('Conflicting values for ids', 400);
+  }
 
   const revisionDate = await storage.bulkUnarchiveCiphers(ids, userId);
   if (revisionDate) {
@@ -4209,6 +4497,9 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
   const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
+  }
+  if (bulkIdsAliasConflict(body, ids, CIPHER_BULK_MAX_IDS)) {
+    return errorResponse('Conflicting values for ids', 400);
   }
 
   const owned = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
@@ -4275,6 +4566,9 @@ export async function handleBulkRestoreCiphers(request: Request, env: Env, userI
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
+  if (bulkIdsAliasConflict(body, ids, CIPHER_BULK_MAX_IDS)) {
+    return errorResponse('Conflicting values for ids', 400);
+  }
 
   const revisionDate = await storage.bulkRestoreCiphers(ids, userId);
   if (revisionDate) {
@@ -4303,6 +4597,9 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   const ids = parseBulkIds(body?.ids, 20000);
   if (!ids) {
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
+  }
+  if (bulkIdsAliasConflict(body, ids, 20000)) {
+    return errorResponse('Conflicting values for ids', 400);
   }
 
   if (!ids.length) {
