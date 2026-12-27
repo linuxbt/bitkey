@@ -740,8 +740,16 @@ const PUBLIC_CODE_ASSET_EXTENSIONS = new Set(['.html', '.js', '.md']);
 // deep125040 F2: totp/qrcode/qr-code/encryption/jwt/bearer stems —
 // a TOTP QR image or JWT/bearer dump in public/ publishes verbatim.
 // No current public/ segment (incl. webauthn-*-connector) matches.
+// deep127440 C4: emergency/passphrase/otp/2fa/two-factor/
+// verification/setup-key/sshkey/screenshot stems plus a bounded
+// qr segment (qr.png, totp-qr.svg, qr_code.png) — an emergency-kit
+// or 2FA screenshot in public/ publishes verbatim. qr is bounded
+// so ordinary names merely containing the letters stay publishable,
+// and there is deliberately no bare auth stem (it would refuse the
+// shipped webauthn-*-connector assets). Every current public/
+// segment was checked against the widened pattern.
 const PUBLIC_SECRET_SHAPE_RE =
-  /(secret|credential|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault|apikey|authtoken|session|cookie|master(?!card)|wallet|keypair|totp|qrcode|qr-code|encryption|jwt|bearer)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
+  /(secret|credential|export|backup|recovery|restore|token|password|passwd|passphrase|private|keystore|seed|mnemonic|vault|apikey|authtoken|session|cookie|master(?!card)|wallet|keypair|totp|qrcode|qr-code|encryption|jwt|bearer|emergency|otp|2fa|two-factor|verification|setup-key|sshkey|screenshot)|(^|[-_.])qr([-_.]|$)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
 function assertNoSymlinkedBuildPaths(): void {
   const publicDir = path.resolve(rootDir, 'public');
   const walk = (dir: string, relPrefix = ''): void => {
@@ -781,6 +789,15 @@ function assertNoSymlinkedBuildPaths(): void {
         throw new Error(
           `Refusing to build: public asset ${full} is not a publishable static asset ` +
           '(html/js/md publish by exact filename whitelist only; public/ is copied verbatim into dist)');
+      }
+      // deep127440 C4: a hard link publishes the linked inode's
+      // content verbatim, exactly like a symlink — a public asset
+      // hard-linked to a credential/export file outside public/
+      // would ship it unauthenticated under an innocent name.
+      if (lstatSync(full).nlink > 1) {
+        throw new Error(
+          `Refusing to build: hard-linked public asset ${full} ` +
+          '(public/ is copied verbatim into dist; a hard link can publish a file outside public/)');
       }
     }
   };
@@ -1403,6 +1420,31 @@ export default defineConfig(({ mode }) => {
           '**/2fa*.txt',
           '**/emergency-kit.txt',
           '**/emergency-kit.pdf',
+          // deep127440 C5: mirror the .gitignore emergency-kit /
+          // two-factor / 2fa / apikey / passphrase / otp-codes /
+          // verification-codes / serviceAccountKey / totp-qr
+          // stem x data-extension matrix.
+          '**/*emergency-kit*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*emergency_kit*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*emergencyKit*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*two-factor*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*two_factor*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*twoFactor*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*2fa*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*apikey*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*passphrase*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*otp-codes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*otp_codes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*otpCodes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*verification-codes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*verification_codes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*verificationCodes*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*serviceAccountKey*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*service-account-key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*service_account_key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*totp-qr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*totp_qr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*totpQr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
         ],
       },
       proxy: {

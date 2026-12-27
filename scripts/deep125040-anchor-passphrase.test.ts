@@ -179,7 +179,9 @@ test('deep125040: periodic passwords fail all three creation gates', () => {
   assert.equal(validateMasterPasswordStrength('Tr7!vQ9#zLmP2xKd'), null);
   assert.equal(validateExportPasswordStrength('Abcd123!Abcd124!'), null);
   assert.equal(validateExportPasswordStrength('Abcd123!Abcd12'), null);
-  assert.equal(validateRecoveryPassphrase('Abcd123!Abcd124!'), null);
+  // deep127440 A4: one deviation from the period no longer passes.
+  assert.match(validateRecoveryPassphrase('Abcd123!Abcd124!') || '',
+    /repeated pattern/);
   assert.equal(validateRecoveryPassphrase('Correct-Horse-Battery-42'), null);
 });
 

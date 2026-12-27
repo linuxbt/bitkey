@@ -113,8 +113,11 @@ test('D2: dropped attachments/passkeys/history counted past depth 12', () => {
 
 test('D3: summary folder count is by source index, not id/name', () => {
   const page = read('webapp/src/components/ImportPage.tsx');
+  // deep120240 batchC L4 shape: plaintext route counts distinct
+  // folder names, encrypted-raw keeps per-entry count; skipped
+  // stays index-based either way.
   assert.match(page,
-    /result\.folderCount = options\.folderMode === 'original'\s*\n\s*\? Math\.max\(0, \(working\.folders \|\| \[\]\)\.length - skippedSourceFolders\.size\)/);
+    /result\.folderCount = options\.folderMode === 'original'\s*\n\s*\? Math\.max\(0, \(plaintextDraftConversion\s*\n\s*\? distinctFolderNames\.size\s*\n\s*: \(working\.folders \|\| \[\]\)\.length\) - skippedSourceFolders\.size\)/);
   assert.doesNotMatch(page, /new Set\(\(working\.folders \|\| \[\]\)\.map\(\(folder: any\) => String\(folder\?\./);
 });
 
@@ -202,7 +205,7 @@ test('E2: generator storage strips customWords, keeps the rest, reads legacy/mis
   assert.equal(stored.username.customWords, '');
   assert.equal(stored.passphrase.words, 8, 'other passphrase settings persist');
   assert.equal(stored.passphrase.wordList, 'custom');
-  assert.equal(stored.username.customWord, 'foxtrot', 'single custom word is not the word list');
+  assert.equal(stored.username.customWord, '', 'deep127440: single custom word also cleared on storage');
   assert.equal(settings.passphrase.customWords, 'alpha bravo charlie',
     'in-session settings are not mutated');
 

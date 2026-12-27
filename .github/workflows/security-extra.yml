@@ -300,7 +300,28 @@ jobs:
           with open("semgrep.sarif", encoding="utf-8") as fh:
               sarif = json.load(fh)
           failures = []
-          for run in sarif.get("runs", []):
+          # deep127440 C8: an empty/malformed SARIF must fail
+          # closed, not read as zero findings — at least one
+          # run, the expected tool driver, a results array,
+          # and no failed invocation.
+          runs = sarif.get("runs") if isinstance(sarif, dict) else None
+          if not isinstance(runs, list) or not runs:
+              print("::error::Semgrep SARIF has no runs; failing closed.")
+              sys.exit(1)
+          for run in runs:
+              driver = ((run.get("tool") or {}).get("driver") or {}) if isinstance(run, dict) else {}
+              if not str(driver.get("name", "")).lower().startswith("semgrep"):
+                  print("::error::Semgrep SARIF driver %r is not semgrep; failing closed." % driver.get("name"))
+                  sys.exit(1)
+              if not isinstance(run.get("results"), list):
+                  print("::error::Semgrep SARIF run has no results array; failing closed.")
+                  sys.exit(1)
+              invocations = run.get("invocations")
+              if invocations is not None and (not isinstance(invocations, list) or any(
+                      not isinstance(inv, dict) or inv.get("executionSuccessful") is False
+                      for inv in invocations)):
+                  print("::error::Semgrep SARIF invocation failed; failing closed.")
+                  sys.exit(1)
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               by_id = {r.get("id"): r for r in rules}
               for result in run.get("results", []):
@@ -436,7 +457,28 @@ jobs:
           with open("scorecard.sarif", encoding="utf-8") as fh:
               sarif = json.load(fh)
           failures = []
-          for run in sarif.get("runs", []):
+          # deep127440 C8: an empty/malformed SARIF must fail
+          # closed, not read as zero findings — at least one
+          # run, the expected tool driver, a results array,
+          # and no failed invocation.
+          runs = sarif.get("runs") if isinstance(sarif, dict) else None
+          if not isinstance(runs, list) or not runs:
+              print("::error::Scorecard SARIF has no runs; failing closed.")
+              sys.exit(1)
+          for run in runs:
+              driver = ((run.get("tool") or {}).get("driver") or {}) if isinstance(run, dict) else {}
+              if not str(driver.get("name", "")).lower().startswith("scorecard"):
+                  print("::error::Scorecard SARIF driver %r is not scorecard; failing closed." % driver.get("name"))
+                  sys.exit(1)
+              if not isinstance(run.get("results"), list):
+                  print("::error::Scorecard SARIF run has no results array; failing closed.")
+                  sys.exit(1)
+              invocations = run.get("invocations")
+              if invocations is not None and (not isinstance(invocations, list) or any(
+                      not isinstance(inv, dict) or inv.get("executionSuccessful") is False
+                      for inv in invocations)):
+                  print("::error::Scorecard SARIF invocation failed; failing closed.")
+                  sys.exit(1)
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               for result in run.get("results", []):
                   # deep122640 F6: only a standing suppression skips

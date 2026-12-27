@@ -315,21 +315,35 @@ function normalizedDomainKey(key: string): string {
   return key.replace(/[-_]/g, '').toLowerCase();
 }
 
-const DOMAIN_LIVE_KNOWN_KEYS = [
-  'equivalentDomains', 'customEquivalentDomains',
-  'excludedGlobalEquivalentDomains', 'globalEquivalentDomains',
-  'masterPasswordHash', 'currentTotpToken', 'totpToken',
-  'recoveryCode', 'domains', 'excluded', 'id', 'type',
-] as const;
+// Canonical spellings are exactly the camelCase and PascalCase
+// forms the handler/step-up readers accept (proof fields
+// included: MasterPasswordHash / CurrentTotpToken / TotpToken /
+// RecoveryCode are canonical, not variants).
+const DOMAIN_LIVE_CANONICAL_KEYS = new Set([
+  'equivalentDomains', 'EquivalentDomains',
+  'customEquivalentDomains', 'CustomEquivalentDomains',
+  'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+  'globalEquivalentDomains', 'GlobalEquivalentDomains',
+  'masterPasswordHash', 'MasterPasswordHash',
+  'currentTotpToken', 'CurrentTotpToken',
+  'totpToken', 'TotpToken',
+  'recoveryCode', 'RecoveryCode',
+  'domains', 'Domains', 'excluded', 'Excluded',
+  'id', 'Id', 'type', 'Type',
+]);
 const DOMAIN_LIVE_KNOWN_NORMALIZED = new Set(
-  DOMAIN_LIVE_KNOWN_KEYS.map(normalizedDomainKey));
+  [...DOMAIN_LIVE_CANONICAL_KEYS].map(normalizedDomainKey));
 
-// A separator variant (equivalent_domains, EQUIVALENT-DOMAINS,
-// ex-cluded, ...) of a known field: canonical camel/Pascal
-// spellings carry no separator and never match.
+// deep127440 A2: any non-canonical spelling whose normalized name
+// hits a known field — separator variants (equivalent_domains,
+// ex-cluded) and pure case variants (EQUIVALENTDOMAINS,
+// equivalentdomains, DOMAINS, ID) alike — was silently ignored
+// while the client believed it set the rule/proof. Canonical
+// camel/Pascal spellings pass; truly unknown keys stay ignored
+// for compatibility.
 function domainVariantKey(record: Record<string, unknown>): string | null {
   for (const key of Object.keys(record)) {
-    if (!key.includes('-') && !key.includes('_')) continue;
+    if (DOMAIN_LIVE_CANONICAL_KEYS.has(key)) continue;
     if (DOMAIN_LIVE_KNOWN_NORMALIZED.has(normalizedDomainKey(key))) {
       return key;
     }

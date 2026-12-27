@@ -219,7 +219,20 @@ export async function saveOfflineUnlockRecord(args: UnlockConfig & { email: stri
     const record: OfflineRecord = { version: 2, account, ...config, encryptedProfile, expiresAt, expiryBinding: 1 };
     localStorage.setItem(OFFLINE_UNLOCK_KEY, JSON.stringify(record));
     try { localStorage.removeItem(OFFLINE_UNLOCK_EXPIRED_KEY); } catch { /* ignore */ }
-    if (account !== consent) localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, account);
+    // deep127440 batchB: upgrade a legacy plaintext-email consent
+    // to the account tag only if it is still the consent we read —
+    // another tab opting out (or opting in as a different account)
+    // in between must not be overwritten back to enabled.
+    if (account !== consent && localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) === consent) {
+      localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, account);
+    }
+    // Write-then-reread: if consent no longer matches the account
+    // this record was saved for (opt-out / account switch raced
+    // the write), the record must not survive on its own — drop
+    // it and leave the newer consent value untouched.
+    if (localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) !== account) {
+      try { localStorage.removeItem(OFFLINE_UNLOCK_KEY); } catch { /* ignore */ }
+    }
   } catch {
     // Offline caching is optional. Never fall back to a plaintext profile.
     if (generation === writeGeneration) clearOfflineUnlockRecord();

@@ -404,8 +404,15 @@ interface CoseEncrypt0 {
   contentType: ContentType;
 }
 
-function parseCoseEncrypt0(encoded: Uint8Array): CoseEncrypt0 {
-  const cose = decodeCborChecked(encoded);
+// deep127440 batchB: field ciphertexts stay capped at the 1 MiB
+// decodeCborChecked default, but attachment/Send file data is a
+// whole file (export collection already bounds it at 128 MiB), so
+// the file path passes an explicit larger cap. Without it every
+// file over ~1 MiB encrypted fine and then failed to decrypt.
+const MAX_COSE_FILE_BYTES = 128 * 1024 * 1024;
+
+function parseCoseEncrypt0(encoded: Uint8Array, maxBytes?: number): CoseEncrypt0 {
+  const cose = decodeCborChecked(encoded, maxBytes);
   if (!Array.isArray(cose) || cose.length !== 3 || !(cose[0] instanceof Uint8Array) ||
       !(cose[1] instanceof Map) || !(cose[2] instanceof Uint8Array)) {
     throw new Error('Invalid COSE_Encrypt0 structure');
@@ -436,9 +443,9 @@ async function encryptCose(data: Uint8Array, encKey: Uint8Array, kid: Uint8Array
   return new Uint8Array(coseEncoder.encode([protectedHeaders, new Map([[5, nonce]]), ciphertext]));
 }
 
-async function decryptCose(encoded: Uint8Array, encKey: Uint8Array, kid: Uint8Array, expectedContentType: ContentType): Promise<Uint8Array> {
+async function decryptCose(encoded: Uint8Array, encKey: Uint8Array, kid: Uint8Array, expectedContentType: ContentType, maxBytes?: number): Promise<Uint8Array> {
   if (encKey.length !== 32 || kid.length !== 16) throw new Error('Invalid XAES key material');
-  const parsed = parseCoseEncrypt0(encoded);
+  const parsed = parseCoseEncrypt0(encoded, maxBytes);
   if (!constantTimeEqual(parsed.kid, kid)) throw new Error('Wrong XAES key ID');
   if (parsed.contentType !== expectedContentType) throw new Error('Unexpected COSE content type');
   return xaes256GcmDecrypt(encKey, parsed.nonce, parsed.ciphertext, coseAad(parsed.protectedHeaders));
@@ -480,7 +487,7 @@ export async function encryptBwFileData(data: Uint8Array, encKey: Uint8Array, ki
 
 export async function decryptBwFileData(encrypted: Uint8Array, encKey: Uint8Array, kid: Uint8Array): Promise<Uint8Array> {
   if (!encrypted || encrypted.length < 2 || encrypted[0] !== 7) throw new Error('Invalid XAES-GCM file data');
-  return decryptCose(encrypted.slice(1), encKey, kid, 42);
+  return decryptCose(encrypted.slice(1), encKey, kid, 42, MAX_COSE_FILE_BYTES);
 }
 
 export async function unwrapXaesKey(value: string, enc: Uint8Array, kid: Uint8Array): Promise<XaesKeyParts> {

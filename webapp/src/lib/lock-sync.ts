@@ -130,6 +130,20 @@ export function broadcastLockSync(action: LockSyncAction): void {
   }
 }
 
+// deep127440 batchB: once a tab has unlocked into the app, the
+// persisted lock/logout message has done its job for every tab
+// that was awake to receive it, and keeping it forever leaves a
+// stale lock timestamp in localStorage that a later resume
+// recheck must keep deduping against. Entering the unlocked app
+// clears it; the next lock/logout broadcasts a fresh one.
+export function clearStoredLockSyncMessage(): void {
+  try {
+    localStorage.removeItem(LOCK_SYNC_STORAGE_KEY);
+  } catch {
+    // Storage unavailable; the stale message stays deduped by nonce.
+  }
+}
+
 export function subscribeLockSync(handler: (action: LockSyncAction) => void): () => void {
   const receive = createLockSyncReceiver(handler);
   const subscribedAt = Date.now();

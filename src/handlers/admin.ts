@@ -601,7 +601,11 @@ export async function handleAdminSetUserStatus(
   }
   // deep1080: target existence before proof (admin-only surface).
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  let target = await storage.getUserById(targetUserId);
+  // deep127440 A5: target reads anchor to the primary like the
+  // delete path — a lagging replica could miss a just-promoted
+  // admin (ban guard) or a just-flipped status (no-op check).
+  let target = await storage.getUserById(
+    targetUserId, { primaryConsistent: true });
   if (!target) return errorResponse('User not found', 404);
   // deep1320: an admin cannot ban another admin.
   if (nextStatus === 'banned' && target.role === 'admin' && target.id !== actorUser.id) {
@@ -626,7 +630,8 @@ export async function handleAdminSetUserStatus(
   // fresh row (self-status included) — the pre-proof snapshot may
   // be stale by the time proof verification finishes, and saving
   // it would CAS-fail or resurrect superseded fields.
-  const freshTarget = await storage.getUserById(targetUserId);
+  const freshTarget = await storage.getUserById(
+    targetUserId, { primaryConsistent: true });
   if (!freshTarget) {
     return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
   }
@@ -733,6 +738,23 @@ export async function handleAdminDeleteUser(
   if (!isSelfDelete && target.role === 'admin') {
     return errorResponse('Administrators cannot delete another administrator', 409);
   }
+  // deep127440 A5: self-delete continuity precheck BEFORE proof —
+  // the sole-admin-with-others refusal is knowable up front and
+  // must not burn the one-time step-up code. Advisory only: the
+  // DELETE itself re-checks atomically (requireAdminContinuity),
+  // so a concurrent change during proof still cannot orphan the
+  // instance.
+  if (isSelfDelete) {
+    const users = await storage.listAdminUserSummaries();
+    const others = users.filter((user) => user.id !== actorUser.id);
+    const otherActiveAdmin = others.some((user) => user.role === 'admin' && user.status === 'active');
+    if (others.length > 0 && !otherActiveAdmin) {
+      return errorResponse(
+        'You are the only administrator: delete the other users first before deleting yourself',
+        409
+      );
+    }
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
@@ -750,21 +772,6 @@ export async function handleAdminDeleteUser(
       errorResponse('Administrators cannot delete another administrator', 409), stepUpResult);
   }
   target = freshTarget;
-
-  if (isSelfDelete) {
-    // Fast-fail the lockout case before touching anything; the DELETE
-    // itself re-checks the same condition atomically
-    // (requireAdminContinuity), so this read is advisory only.
-    const users = await storage.listAdminUserSummaries();
-    const others = users.filter((user) => user.id !== actorUser.id);
-    const otherActiveAdmin = others.some((user) => user.role === 'admin' && user.status === 'active');
-    if (others.length > 0 && !otherActiveAdmin) {
-      return attachRotatedRecoveryCode(errorResponse(
-        'You are the only administrator: delete the other users first before deleting yourself',
-        409
-      ), stepUpResult);
-    }
-  }
 
   // Capture blob keys first, delete the user row, then remove blobs:
   // if the row delete is refused (continuity guard) or fails, the

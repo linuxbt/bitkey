@@ -1,6 +1,7 @@
 // Complete Japanese locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const ja: Record<string, string> = {
   "txt_csv_formula_warning": "CSV はパスワードと TOTP シークレットを正確に保持し、再インポートで変わらないようにします。その他の数式に見えるセルにはタブが前置されます。表計算ソフトは =、+、-、@ で始まるパスワード/TOTP の値を数式として実行する場合があります。パスキーとパスワード履歴は Bitkey 拡張列にのみ含まれ、他のパスワード管理ソフトではインポートされません。添付ファイルと空のフォルダーはエクスポートされません。パスワード管理ソフトにインポートするか暗号化 JSON を選び、表計算ソフトで開かないでください。",
+  "txt_export_json_attachments_warning": "この形式では添付ファイルはエクスポートされません。添付ファイルを含めるには ZIP または NodeWarden 形式を選んでください。",
   "txt_kdf_settings": "鍵導出（KDF）",
   "txt_offline_unlock_opt_in": "この端末でオフライン解除を有効にする",
   "txt_offline_unlock_opt_in_help": "初期設定は無効です。パスワードで暗号化した保管庫キーを端末に保存します。ブラウザのデータが盗まれるとオフラインでパスワードを推測される可能性があります。信頼できる端末のみで有効にし、再ログインしてください。オフライン解除は、最後のオンラインサインインから30日で期限切れになります。",

@@ -303,7 +303,10 @@ export function redactAuditMetadataValue(value: string): string {
   return out;
 }
 
-function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+function sanitizeMetadata(
+  metadata: Record<string, unknown>,
+  truncation?: { truncated: boolean }
+): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(metadata)) {
     if (!ALLOWED_METADATA_KEYS.has(key)) continue;
@@ -353,10 +356,20 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
     // deep3240: truncate before redacting (bounded regex work on
     // attacker-sized strings; the kept prefix is half the cap, so a
     // secret split at the truncation boundary is never stored).
-    clean[key] = typeof value === 'string'
-      ? redactAuditMetadataValue(value.slice(0, MAX_METADATA_VALUE_LENGTH * 2))
-        .slice(0, MAX_METADATA_VALUE_LENGTH)
-      : value;
+    // deep127440 A5: a value cut by the cap is flagged via
+    // truncated:true on the row (buildAuditLog) instead of
+    // reading back as the complete value.
+    if (typeof value === 'string') {
+      const redacted = redactAuditMetadataValue(
+        value.slice(0, MAX_METADATA_VALUE_LENGTH * 2));
+      if (value.length > MAX_METADATA_VALUE_LENGTH
+        || redacted.length > MAX_METADATA_VALUE_LENGTH) {
+        if (truncation) truncation.truncated = true;
+      }
+      clean[key] = redacted.slice(0, MAX_METADATA_VALUE_LENGTH);
+    } else {
+      clean[key] = value;
+    }
   }
   return clean;
 }
@@ -466,7 +479,21 @@ async function maybePruneAuditLogs(storage: StorageService): Promise<void> {
 // batch the insert with the cipher write + revision bump instead
 // of paying a separate sequential round trip after them.
 export function buildAuditLog(event: AuditEventInput): AuditLog {
-  const metadata = sanitizeMetadata(event.metadata || {});
+  // deep127440 A5: any cap cut — a metadata string, targetId or
+  // targetType — surfaces as truncated:true in the stored
+  // metadata; previously only the whole-metadata byte cap did,
+  // so a cut value read back as complete.
+  const truncation = { truncated: false };
+  const metadata = sanitizeMetadata(event.metadata || {}, truncation);
+  const targetType = truncateAuditString(event.targetType, MAX_TARGET_TYPE_LENGTH);
+  const targetId = truncateAuditString(event.targetId, MAX_TARGET_ID_LENGTH);
+  if ((event.targetType != null
+      && String(event.targetType).length > MAX_TARGET_TYPE_LENGTH)
+    || (event.targetId != null
+      && String(event.targetId).length > MAX_TARGET_ID_LENGTH)) {
+    truncation.truncated = true;
+  }
+  if (truncation.truncated) metadata.truncated = true;
   let metadataJson = JSON.stringify(metadata);
   if (new TextEncoder().encode(metadataJson).byteLength > MAX_METADATA_BYTES) {
     // deep3240: drop keys (largest first) until it fits instead of
@@ -491,8 +518,8 @@ export function buildAuditLog(event: AuditEventInput): AuditLog {
     action: event.action,
     category: event.category,
     level: event.level || 'info',
-    targetType: truncateAuditString(event.targetType, MAX_TARGET_TYPE_LENGTH),
-    targetId: truncateAuditString(event.targetId, MAX_TARGET_ID_LENGTH),
+    targetType,
+    targetId,
     metadata: metadataJson,
     createdAt: new Date().toISOString(),
   };

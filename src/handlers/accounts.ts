@@ -513,6 +513,27 @@ function keysResponse(user: User): Record<string, unknown> {
   };
 }
 
+// deep127440 A5: a registration rollback that fails to hand the
+// invite back (revert matched no row, or threw) left the invite
+// consumed with no signal. Warn — never the code itself — and
+// let the caller return its original response either way.
+async function revertInviteUsedBestEffort(
+  storage: StorageService,
+  inviteCode: string,
+  userId: string
+): Promise<void> {
+  try {
+    if (!await storage.revertInviteUsed(inviteCode, userId)) {
+      console.warn('Invite rollback did not reactivate the invite after failed registration', { userId });
+    }
+  } catch (error) {
+    console.warn('Invite rollback failed after failed registration', {
+      userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 // POST /api/accounts/register
 // - Creating the first administrator requires the deployment's temporary setup key.
 // - Any subsequent user must provide a valid inviteCode.
@@ -779,7 +800,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   try {
     const denied = await enforceInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation);
     if (denied) {
-      await storage.revertInviteUsed(inviteCode, user.id);
+      await revertInviteUsedBestEffort(storage, inviteCode, user.id);
       return denied;
     }
     registrationQuotaConsumed = true;
@@ -791,7 +812,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     if (!await storage.createInvitedUser(user, inviteCode)) {
       await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
       registrationQuotaConsumed = false;
-      await storage.revertInviteUsed(inviteCode, user.id);
+      await revertInviteUsedBestEffort(storage, inviteCode, user.id);
       return errorResponse('Registration is temporarily unavailable, retry once', 409);
     }
   } catch (error) {
@@ -812,7 +833,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
       // deep1200: the account was not created; refund the daily
       // registration unit alongside the invite revert.
       if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
-      await storage.revertInviteUsed(inviteCode, user.id);
+      await revertInviteUsedBestEffort(storage, inviteCode, user.id);
       if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
       const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
       if (msg.includes('unique') || msg.includes('constraint')) {

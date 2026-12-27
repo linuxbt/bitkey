@@ -506,8 +506,18 @@ export async function flushLoginBackground(): Promise<void> {
   while (pendingBackground.size) await Promise.allSettled([...pendingBackground]);
 }
 function deferBackground(task: () => Promise<void>): void {
+  // deep127440 batchB: the task closure captures the vault keys and
+  // session token; if the vault locks/logs out before the idle slot
+  // fires, running it would resurrect key material (and an authed
+  // enrollment POST) behind the lock screen. Capture the lock
+  // generation now and skip the task if it moved.
+  const generation = getLockGeneration();
   let started: Promise<void> | null = null;
-  const run = () => { started = task(); trackBackground(started); };
+  const run = () => {
+    if (!isLockGenerationCurrent(generation)) return;
+    started = task();
+    trackBackground(started);
+  };
   trackBackground(new Promise<void>((resolve) => {
     const requestIdle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
     if (requestIdle) requestIdle(() => { run(); resolve(); }, { timeout: 10_000 });

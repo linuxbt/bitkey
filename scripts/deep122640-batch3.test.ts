@@ -363,7 +363,7 @@ function runSarifGate(
     if (suppressions !== undefined) result.suppressions = suppressions;
     const sarif = {
       runs: [{
-        tool: { driver: { rules: [{ id: gate.name === 'scorecard' ? 'Dangerous-Workflow' : 'r1',
+        tool: { driver: { name: gate.name, rules: /* deep127440 C8: gates fail closed without the expected driver name */ [{ id: gate.name === 'scorecard' ? 'Dangerous-Workflow' : 'r1',
           properties: { 'security-severity': '9.0' } }] } },
         results: [result],
       }],

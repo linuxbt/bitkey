@@ -1,6 +1,7 @@
 // Complete French locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fr: Record<string, string> = {
   "txt_csv_formula_warning": "Le CSV conserve les mots de passe et secrets TOTP exacts pour que la réimportation ne les modifie pas ; les autres cellules ressemblant à des formules sont préfixées d'une tabulation. Un tableur peut encore exécuter comme formules les valeurs de mot de passe/TOTP commençant par =, +, - ou @. Les passkeys et l'historique des mots de passe ne figurent que dans la colonne d'extension Bitkey et ne seront pas importés par les autres gestionnaires ; les pièces jointes et les dossiers vides ne sont pas exportés. Importez dans un gestionnaire de mots de passe ou choisissez JSON chiffré ; n'ouvrez pas ce fichier dans un tableur.",
+  "txt_export_json_attachments_warning": "Les pièces jointes ne sont pas exportées dans ce format. Choisissez un format ZIP ou NodeWarden pour inclure les fichiers joints.",
   "txt_kdf_settings": "Dérivation de clé (KDF)",
   "txt_offline_unlock_opt_in": "Activer le déverrouillage hors ligne sur cet appareil",
   "txt_offline_unlock_opt_in_help": "Désactivé par défaut. Stocke localement une clé chiffrée par votre mot de passe ; des données du navigateur volées permettent des essais hors ligne. Activez uniquement sur un appareil fiable, puis reconnectez-vous. Le déverrouillage hors ligne expire 30 jours après la dernière connexion en ligne.",

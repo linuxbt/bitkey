@@ -1028,6 +1028,148 @@ export function nestedManifestProblems(relativePaths) {
   }
   return problems;
 }
+
+// deep127440 C1/C6: scanner-suppression configs and git surface
+// files are refused at any depth. A .gitleaks.toml/.gitleaksignore,
+// .semgrepignore, osv-scanner.toml, zizmor config or actionlint
+// config committed to the tree silently narrows the CI scanners
+// (allowlist paths, ignored rules) without touching the workflows
+// themselves; the reviewed suppression registry is
+// .github/codeql-exclusions.yml plus the in-source registry below,
+// and no other scanner config may exist. A nested .gitignore can
+// un-ignore a secret shape the root patterns cover (only the
+// .codegraph tool's own ignore file is allowlisted), a root
+// .gitattributes can rewrite diff/merge/export behavior for every
+// clone, and .gitmodules pulls in submodule code this gate never
+// validated. Pure problem list over relative paths, exported for
+// tests; the walk below supplies the paths.
+const SCANNER_SUPPRESSION_CONFIG_NAMES = new Set([
+  '.gitleaks.toml', '.gitleaksignore', '.semgrepignore',
+  'osv-scanner.toml', 'zizmor.yml', 'zizmor.yaml',
+  'actionlint.yaml', 'actionlint.yml',
+]);
+const NESTED_GITIGNORE_ALLOWLIST = new Set(['.codegraph/.gitignore']);
+export function forbiddenSurfaceProblems(relativePaths) {
+  const problems = [];
+  for (const rel of relativePaths || []) {
+    const normalized = String(rel).split(path.sep).join('/');
+    const base = normalized.split('/').pop();
+    if (SCANNER_SUPPRESSION_CONFIG_NAMES.has(base)) {
+      problems.push(
+        `${normalized}: scanner suppression config is not allowed ` +
+        '(it would silently narrow a CI scanner; reviewed suppressions live in ' +
+        '.github/codeql-exclusions.yml and the in-source registry — remove it)');
+    } else if (base === '.gitignore'
+      && normalized !== '.gitignore'
+      && !NESTED_GITIGNORE_ALLOWLIST.has(normalized)) {
+      problems.push(
+        `${normalized}: nested .gitignore is not allowed ` +
+        '(it can un-ignore secret/export shapes the root .gitignore covers; remove it)');
+    } else if (normalized === '.gitattributes') {
+      problems.push(
+        '.gitattributes: root .gitattributes is not allowed ' +
+        '(it rewrites diff/merge/export behavior for every clone; remove it)');
+    } else if (base === '.gitmodules') {
+      problems.push(
+        `${normalized}: .gitmodules is not allowed ` +
+        '(submodule code bypasses this gate; remove it)');
+    }
+  }
+  return problems;
+}
+
+// deep127440 C2: in-source scanner suppression directives are bound
+// to a registry of file + directive kind + rule id + exact count.
+// A suppression comment added anywhere else (or an extra one in a
+// registered file) silently dismisses a scanner finding with no
+// review record; the only reviewed suppressions today are the
+// js/http-to-file-access directives in scripts/sync-global-domains.mjs
+// (see .github/codeql-exclusions.yml). Adding one is a deliberate
+// edit here plus the exclusions file. The directive spellings are
+// assembled from fragments so this file does not match its own scan.
+const SUPPRESSION_DIRECTIVE_REGISTRY = [
+  { file: 'scripts/sync-global-domains.mjs', kind: 'codeql', rule: 'js/http-to-file-access', count: 4 },
+  { file: 'scripts/sync-global-domains.mjs', kind: 'lgtm', rule: 'js/http-to-file-access', count: 3 },
+];
+const SUPPRESSION_DIRECTIVE_RE = new RegExp(
+  `\\b(codeql|lgtm)\\[([A-Za-z0-9/_.-]+)\\]|\\b(nose${'mgrep'})(?::\\s*([A-Za-z0-9/_.-]+))?`,
+  'g');
+export function suppressionDirectiveProblems(entries) {
+  const found = new Map(); // file|kind|rule -> count
+  for (const { file, content } of entries || []) {
+    for (const match of String(content).matchAll(SUPPRESSION_DIRECTIVE_RE)) {
+      const kind = match[1] || 'semgrep';
+      const rule = match[2] || match[4] || '(none)';
+      if (/^\.+$/.test(rule)) continue; // prose placeholder, not a directive
+      const key = `${file}|${kind}|${rule}`;
+      found.set(key, (found.get(key) || 0) + 1);
+    }
+  }
+  const problems = [];
+  const registered = new Map(SUPPRESSION_DIRECTIVE_REGISTRY.map(
+    (r) => [`${r.file}|${r.kind}|${r.rule}`, r.count]));
+  for (const [key, count] of found) {
+    const [file, kind, rule] = key.split('|');
+    const allowed = registered.get(key);
+    if (allowed === undefined) {
+      problems.push(
+        `${file}: unregistered ${kind} suppression directive for ${rule} x${count} ` +
+        '(register it in validate-supply-chain.mjs and .github/codeql-exclusions.yml, or remove it)');
+    } else if (count !== allowed) {
+      problems.push(
+        `${file}: ${kind} suppression directive for ${rule} appears ${count} time(s), ` +
+        `registry allows exactly ${allowed} (update the registry deliberately, or remove the extra)`);
+    }
+  }
+  for (const [key, allowed] of registered) {
+    if (!found.has(key)) {
+      const [file, kind, rule] = key.split('|');
+      problems.push(
+        `${file}: registered ${kind} suppression directive for ${rule} x${allowed} is missing ` +
+        '(the registry and the source must agree; update both deliberately)');
+    }
+  }
+  return problems;
+}
+function rejectUnregisteredSuppressions() {
+  // Scan the code roots (non-test files) for suppression directives.
+  // Test files are excluded: they legitimately quote directive
+  // spellings as fixtures and are never shipped or scanned as sinks.
+  const ROOTS = ['src', 'webapp', 'scripts', 'shared'];
+  const entries = [];
+  let unreadable = false;
+  const walk = (dir, rel) => {
+    let dirents;
+    try {
+      dirents = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return;
+      unreadable = true;
+      fail(`suppression scan: could not read ${rel} (${error?.code || error?.message || error}); failing closed`);
+      return;
+    }
+    for (const dirent of dirents) {
+      const childRel = `${rel}/${dirent.name}`;
+      if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
+        if (dirent.name !== 'node_modules' && dirent.name !== 'dist') {
+          walk(path.join(dir, dirent.name), childRel);
+        }
+      } else if (dirent.isFile() && !/\.test\.[^.]+$/.test(dirent.name)) {
+        try {
+          entries.push({ file: childRel, content: readFileSync(path.join(dir, dirent.name), 'utf8') });
+        } catch (error) {
+          unreadable = true;
+          fail(`suppression scan: could not read ${childRel} (${error?.code || error?.message || error}); failing closed`);
+        }
+      }
+    }
+  };
+  for (const root of ROOTS) walk(path.join(ROOT, root), root);
+  if (unreadable) return true;
+  const problems = suppressionDirectiveProblems(entries);
+  for (const problem of problems) fail(problem);
+  return problems.length > 0;
+}
 function rejectNestedManifests() {
   // Build output and local state are not source install surfaces;
   // everything else (including .github) is scanned. Symlinked
@@ -1061,12 +1203,14 @@ function rejectNestedManifests() {
       entries += 1;
       if (entries > 20000) return;
       const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
+      // deep127440 C1/C6: every entry is collected, not only
+      // manifest names — the same walk feeds the scanner-config /
+      // nested-.gitignore / .gitattributes / .gitmodules refusal.
+      found.push(childRel);
       if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
         if (rel !== '' || !SKIP_DIRS.has(dirent.name)) {
           walk(path.join(dir, dirent.name), childRel);
         }
-      } else if (NESTED_MANIFEST_NAMES.has(dirent.name)) {
-        found.push(childRel);
       }
     }
   };
@@ -1076,7 +1220,10 @@ function rejectNestedManifests() {
     fail('nested manifest scan: tree too large to scan exhaustively (failing closed)');
     return true;
   }
-  const problems = nestedManifestProblems(found);
+  const problems = [
+    ...nestedManifestProblems(found),
+    ...forbiddenSurfaceProblems(found),
+  ];
   for (const problem of problems) fail(problem);
   return problems.length > 0;
 }
@@ -1102,7 +1249,8 @@ function rejectPackageManagerSurface() {
   const shrinkwrap = rejectShrinkwrap();
   const foreign = rejectForeignPackageManagerFiles();
   const nested = rejectNestedManifests();
-  return shrinkwrap || foreign || nested;
+  const suppressions = rejectUnregisteredSuppressions();
+  return shrinkwrap || foreign || nested || suppressions;
 }
 
 async function checkLockfileRegistry() {
@@ -2036,6 +2184,33 @@ const MUST_IGNORE = [
   'emergency-kit.txt',
   'emergency-kit.pdf',
   'nested/emergency-kit.pdf',
+  // deep127440 C5: stem x data-extension matrix (root, nested and
+  // under a source tree). Mirrored in .gitignore and vite fs.deny.
+  'my-emergency-kit.json',
+  'nested/emergency_kit.yaml',
+  'emergencyKit.pdf',
+  'two-factor.json',
+  'nested/two_factor.csv',
+  'twoFactor.txt',
+  '2fa.json',
+  'nested/my-2fa.yaml',
+  'apikey.json',
+  'nested/apikey.csv',
+  'passphrase.txt',
+  'nested/my-passphrase.json',
+  'src/passphrase.json',
+  'otp-codes.txt',
+  'nested/otp_codes.json',
+  'otpCodes.yaml',
+  'verification-codes.txt',
+  'nested/verification_codes.json',
+  'verificationCodes.csv',
+  'serviceAccountKey.json',
+  'nested/service-account-key.yaml',
+  'service_account_key.txt',
+  'totp-qr.png.json',
+  'nested/totp_qr.txt',
+  'totpQr.pdf',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -2110,6 +2285,12 @@ const MUST_NOT_IGNORE = [
   'scripts/2fa-check.ts',
   'webapp/src/lib/emergency-kit.ts',
   'src/api-key.ts',
+  // deep127440 C5: the stem matrix must not swallow source or docs.
+  'src/passphrase.ts',
+  'webapp/src/lib/two-factor.ts',
+  'src/serviceAccountKey.ts',
+  'scripts/totp-qr-check.ts',
+  'docs/emergency-kit.md',
 ];
 
 function isIgnored(relPath) {
@@ -2480,6 +2661,10 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   compareKeys('triggers', ['crons']);
   // deep3240: [vars] is plaintext config — secret-shaped keys there
   // mean a credential was pasted into vars instead of Secrets.
+  // deep127440 C7: the secret-shape pattern also covers
+  // passphrase/access_key/dsn/webhook/bearer/session/cookie/seed/
+  // mnemonic/signing stems (a SENTRY_DSN or SESSION_SIGNING var in
+  // plaintext [vars] is a committed credential).
   // deep3600: the runtime variables the guides require as Secrets are
   // denied by explicit name too — none of them matches the pattern
   // above, so WEBAUTHN_*/BACKUP_ALLOWED_HOSTS/etc. could sit in
@@ -2497,7 +2682,7 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
           problems.push(
             `${label}: [vars] key ${key} must be a Cloudflare Secret, not a plaintext var ` +
             '(runtime variables are Secrets)');
-        } else if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|_key$)/i.test(key)) {
+        } else if (/(secret|password|passwd|passphrase|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|signing|dsn|webhook|bearer|session|cookie|seed|mnemonic|_key$)/i.test(key)) {
           problems.push(
             `${label}: [vars] key ${key} looks like a secret — use a Cloudflare Secret, not a plaintext var`);
         }
@@ -2652,6 +2837,12 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       // value (vars wiped on deploy, nodejs_compat dropped, cron
       // schedule changed) land in both templates at once.
       ['', 'keep_vars', 'true'],
+      // deep127440 C3: workers_dev/preview_urls are pinned false in
+      // BOTH templates — drift comparison alone let the same true
+      // land in both, publicly exposing every fresh deploy on
+      // workers.dev / preview URLs.
+      ['', 'workers_dev', 'false'],
+      ['', 'preview_urls', 'false'],
       ['', 'compatibility_flags', '["nodejs_compat"]'],
       ['triggers', 'crons', '[ "*/5 * * * *" ]'],
       ['build', 'command', '"npm run build"'],
@@ -2712,6 +2903,14 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       for (const block of cfg.get('r2_buckets') || []) {
         if (block.preview_bucket_name !== undefined) {
           problems.push(`${label}: tracked template must not pin preview_bucket_name — pin IDs only in the local wrangler.my.toml`);
+        }
+      }
+      // deep127440 C3: a pinned zone_id in a tracked template
+      // routes every fresh deploy into that instance's zone, like
+      // a pinned database/KV id.
+      for (const block of cfg.get('routes') || []) {
+        if (block.zone_id !== undefined) {
+          problems.push(`${label}: tracked template must not pin routes zone_id — pin IDs only in the local wrangler.my.toml`);
         }
       }
     }

@@ -57,7 +57,15 @@ export function looksLikeCipherString(value: unknown): boolean {
 
 function asText(value: unknown): string {
   if (value === null || value === undefined) return '';
-  return String(value);
+  if (typeof value === 'string') return value;
+  // deep127440 batchB: a structured value in a text slot must not
+  // become "[object Object]" in the draft (and then in the vault).
+  // It reads as empty here; preserveUnmappedImportDraftData keeps
+  // the structured value itself as a custom field.
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  return '';
 }
 
 function isImportTotpFieldName(value: unknown): boolean {
@@ -314,12 +322,24 @@ const IMPORT_DRAFT_KNOWN_TOP_KEYS = new Set([
   'passwordHistory', 'id', 'folderId', 'organizationId', 'collectionIds',
   'attachments', 'attachments2', 'deletedDate', 'archivedDate',
   'creationDate', 'revisionDate', 'object',
+  // deep127440 batchB: the sealed-blob `data` is account-encrypted
+  // material a plaintext import cannot use; it must not ride along
+  // as a custom field. It is dropped and counted instead.
+  'data',
   ...Object.keys(IMPORT_DRAFT_SECTION_KEYS),
 ]);
 
 function preserveUnmappedImportDraftData(
   cipher: Record<string, unknown>, draft: VaultDraft
-): void {
+): { droppedSealedDataCount: number; droppedUnencodableCount: number } {
+  let droppedSealedDataCount = 0;
+  let droppedUnencodableCount = 0;
+  const sealedData = cipher.data;
+  if (sealedData !== null && sealedData !== undefined && sealedData !== ''
+    && !(typeof sealedData === 'object' && !Array.isArray(sealedData)
+      && !Object.keys(sealedData as Record<string, unknown>).length)) {
+    droppedSealedDataCount = 1;
+  }
   const sensitiveKey = (label: string): boolean => {
     const key = label.split('.').pop() || label;
     return isSecretFieldName(label) || isSecretFieldName(key)
@@ -330,10 +350,23 @@ function preserveUnmappedImportDraftData(
     if (value === null || value === undefined || value === '') return;
     if (Array.isArray(value) && value.length === 0) return;
     if (value && typeof value === 'object' && Object.keys(value).length === 0) return;
-    const text = typeof value === 'string' ? value
-      : typeof value === 'number' || typeof value === 'boolean' ? String(value)
-        : JSON.stringify(value);
-    if (!text) return;
+    // deep127440 batchB: safe stringify — a cyclic or
+    // adversarially deep value made JSON.stringify throw and
+    // failed the whole import; count it as dropped instead.
+    let text: string | null;
+    if (typeof value === 'string') text = value;
+    else if (typeof value === 'number' || typeof value === 'boolean') text = String(value);
+    else {
+      try {
+        text = JSON.stringify(value) ?? null;
+      } catch {
+        text = null;
+      }
+    }
+    if (!text) {
+      droppedUnencodableCount += 1;
+      return;
+    }
     if (draft.customFields.some((field) => field.label === label && field.value === text)) return;
     draft.customFields.push({
       type: sensitiveKey(label) ? 1 : 0,
@@ -344,6 +377,13 @@ function preserveUnmappedImportDraftData(
   for (const [key, value] of Object.entries(cipher)) {
     if (!IMPORT_DRAFT_KNOWN_TOP_KEYS.has(key)) addField(key, value);
   }
+  // deep127440 batchB: a structured value in a known text slot
+  // reads as empty via asText; preserve the value itself here
+  // instead of losing it (or storing "[object Object]").
+  const isStructured = (value: unknown): boolean =>
+    !!value && typeof value === 'object';
+  if (isStructured(cipher.name)) addField('name', cipher.name);
+  if (isStructured(cipher.notes)) addField('notes', cipher.notes);
   for (const [section, spec] of Object.entries(IMPORT_DRAFT_SECTION_KEYS)) {
     const raw = cipher[section];
     if (raw === null || raw === undefined) continue;
@@ -355,7 +395,14 @@ function preserveUnmappedImportDraftData(
     for (const [key, value] of Object.entries(record)) {
       // Matching section: known keys already landed in native
       // slots. Non-matching section: every value is unmapped.
-      if (spec.type === draft.type && spec.keys.includes(key)) continue;
+      // Structured known keys (uris, fido2Credentials) are handled
+      // natively; a structured value in a text slot is preserved.
+      if (spec.type === draft.type && spec.keys.includes(key)) {
+        if (isStructured(value) && key !== 'uris' && key !== 'fido2Credentials') {
+          addField(`${section}.${key}`, value);
+        }
+        continue;
+      }
       addField(`${section}.${key}`, value);
     }
   }
@@ -364,12 +411,15 @@ function preserveUnmappedImportDraftData(
       if (!rawField || typeof rawField !== 'object' || Array.isArray(rawField)) continue;
       const field = rawField as Record<string, unknown>;
       const label = asText(field.name).trim() || 'field';
+      if (isStructured(field.name)) addField('field.name', field.name);
+      if (isStructured(field.value)) addField(`${label}.value`, field.value);
       for (const [key, value] of Object.entries(field)) {
         if (['name', 'value', 'type', 'linkedId'].includes(key)) continue;
         addField(`${label}.${key}`, value);
       }
     }
   }
+  return { droppedSealedDataCount, droppedUnencodableCount };
 }
 
 export function importCipherToDraft(cipher: Record<string, unknown>, folderId: string | null): VaultDraft {
@@ -569,7 +619,7 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
       : null;
   }
 
-  preserveUnmappedImportDraftData(cipher, draft);
+  const preserveCounts = preserveUnmappedImportDraftData(cipher, draft);
   // deep115440 batch5: preserved unmapped data can push the draft
   // past the vault caps (200 fields / 100 URIs), which made the
   // server skip the whole item. Drop only the excess here; the
@@ -582,6 +632,14 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
     const counts = draft as unknown as Record<string, unknown>;
     counts.droppedFieldCount = droppedFieldCount;
     counts.droppedUriCount = droppedUriCount;
+  }
+  // deep127440 batchB: sealed-data / unencodable drops ride on
+  // the draft like the truncation counts; the import page counts
+  // them into the summary warnings before chunking.
+  if (preserveCounts.droppedSealedDataCount + preserveCounts.droppedUnencodableCount > 0) {
+    const counts = draft as unknown as Record<string, unknown>;
+    counts.droppedSealedDataCount = preserveCounts.droppedSealedDataCount;
+    counts.droppedUnencodableCount = preserveCounts.droppedUnencodableCount;
   }
   return draft;
 }

@@ -918,15 +918,32 @@ export async function withBackupSettingsLock<T>(
   // stolen from, and the settings-row CAS alone does not close every
   // race (retirement that disables nothing leaves the envelope
   // unchanged). Callers re-check ownership right before saving.
+  // deep127440 A6: the re-check also renews — CAS the row (exact
+  // value match, token must still be ours) to a fresh full lease,
+  // so the write that follows has the whole lease as margin
+  // instead of whatever remained when the check ran. An expired
+  // but unstolen row renews the same way: the steal path CASes on
+  // the same exact value, so exactly one side wins and mutual
+  // exclusion is preserved. A lost CAS (stolen/released row) or a
+  // foreign token throws as before.
   const assertLockHeld = async (): Promise<void> => {
     const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
       .bind(BACKUP_SETTINGS_LOCK_KEY).first<{ value: string }>();
     let held = false;
     try {
-      const parsed = row ? JSON.parse(row.value) : null;
-      held = parsed?.token === token && Number(parsed?.expiresAt) > Date.now();
+      held = !!row && JSON.parse(row.value)?.token === token;
     } catch { held = false; }
-    if (!held) {
+    if (!held || !row) {
+      throw new BackupSettingsConflictError('Backup settings lock was lost during the update, retry');
+    }
+    const renewed = JSON.stringify({
+      token,
+      expiresAt: Date.now() + BACKUP_SETTINGS_LOCK_LEASE_MS,
+    });
+    const updated = await env.DB.prepare(
+      'UPDATE config SET value = ? WHERE key = ? AND value = ?'
+    ).bind(renewed, BACKUP_SETTINGS_LOCK_KEY, row.value).run();
+    if (!updated.meta.changes) {
       throw new BackupSettingsConflictError('Backup settings lock was lost during the update, retry');
     }
   };

@@ -1,4 +1,4 @@
-﻿import { useRef, useState } from 'preact/hooks';
+﻿import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { unzipSync, type UnzipFileInfo } from 'fflate';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
@@ -32,6 +32,7 @@ import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, re
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
 import { importCipherToDraft } from '@/lib/app-support';
 import { getLocale, t } from '@/lib/i18n';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
 
@@ -773,6 +774,43 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [isExporting, setIsExporting] = useState(false);
   const [exportAuthDialogOpen, setExportAuthDialogOpen] = useState(false);
   const [exportAuthPassword, setExportAuthPassword] = useState('');
+  // deep127440 batchB: a selected import file or a typed
+  // import/export password is unsaved page state — a shell link,
+  // refresh, or the cross-tab locale reload silently dropped it.
+  // Guard navigation like the vault editor; beforeunload covers
+  // refresh and the locale reload.
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
+  const importDraftDirty = !!file
+    || !!importPassword || !!zipImportPassword
+    || !!exportPassword || !!exportPasswordConfirm
+    || !!zipPassword || !!zipPasswordConfirm
+    || !!exportAuthPassword;
+  const importDraftDirtyRef = useRef(false);
+  importDraftDirtyRef.current = importDraftDirty;
+  const requestDiscardImportDraft = useCallback((action: () => void): void => {
+    if (!importDraftDirtyRef.current) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardDraftConfirmOpen(true);
+  }, []);
+  useEffect(() => {
+    if (!importDraftDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [importDraftDirty]);
+  useEffect(
+    () => installDirtyDraftLinkGuard(
+      () => importDraftDirtyRef.current,
+      requestDiscardImportDraft
+    ),
+    [requestDiscardImportDraft]
+  );
   const [importSummary, setImportSummary] = useState<ImportResultSummary | null>(null);
   // One idempotency key per selected file + source + folder options.
   // Retrying the same import after a failure reuses the key so the
@@ -929,20 +967,30 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           return next;
         }),
       };
+      // deep127440 batchB: sealed `data` blobs and unencodable
+      // preserved values dropped by draft conversion are counted
+      // into the same summary warnings.
+      let droppedSealedData = 0;
+      let droppedUnencodable = 0;
       if (plaintextDraftConversion) {
         for (const cipher of working.ciphers || []) {
           const draft = importCipherToDraft(cipher, null) as unknown as Record<string, unknown>;
           truncatedFields += Number(draft.droppedFieldCount || 0) || 0;
           truncatedUris += Number(draft.droppedUriCount || 0) || 0;
+          droppedSealedData += Number(draft.droppedSealedDataCount || 0) || 0;
+          droppedUnencodable += Number(draft.droppedUnencodableCount || 0) || 0;
         }
       }
-      if (truncatedFields + truncatedUris > 0) {
+      if (truncatedFields + truncatedUris + droppedSealedData + droppedUnencodable > 0) {
         working.unsupportedSectionCount =
-          (working.unsupportedSectionCount || 0) + truncatedFields + truncatedUris;
+          (working.unsupportedSectionCount || 0) + truncatedFields + truncatedUris
+          + droppedSealedData + droppedUnencodable;
         working.unsupportedSections = [...new Set([
           ...(working.unsupportedSections || []),
           ...(truncatedFields > 0 ? ['custom fields over the 200 limit (truncated)'] : []),
           ...(truncatedUris > 0 ? ['login URIs over the 100 limit (truncated)'] : []),
+          ...(droppedSealedData > 0 ? ['sealed item data (not imported)'] : []),
+          ...(droppedUnencodable > 0 ? ['deeply nested values (not imported)'] : []),
         ])];
       }
     }
@@ -1523,6 +1571,11 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     exportFormat === 'bitwarden_csv' ||
     exportFormat === 'nodewarden_json' ||
     (exportFormat === 'bitwarden_json_zip' && !zipPassword);
+  // deep127440 batchB: plain/encrypted Bitwarden JSON carry no
+  // attachment files (only ZIP and NodeWarden formats do); CSV
+  // already warns about this, JSON silently dropped them.
+  const exportExcludesAttachments =
+    exportFormat === 'bitwarden_json' || exportFormat === 'bitwarden_encrypted_json';
 
   return (
     <div className="import-export-page">
@@ -1724,6 +1777,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           {exportIsPlaintext && (
             <p className="backup-inline-note field-span-2" role="alert">{t('txt_export_plaintext_warning')}</p>
           )}
+          {exportExcludesAttachments && (
+            <p className="backup-inline-note field-span-2" role="alert">{t('txt_export_json_attachments_warning')}</p>
+          )}
         </div>
 
         <div className="actions">
@@ -1754,6 +1810,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         <p className="backup-inline-note" role="note">{t('txt_export_sends_trash_warning')}</p>
         {exportFormat === 'bitwarden_csv' && (
           <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>
+        )}
+        {exportExcludesAttachments && (
+          <p className="backup-inline-note" role="alert">{t('txt_export_json_attachments_warning')}</p>
         )}
         {exportIsPlaintext && (
           <p className="backup-inline-note" role="alert">{t('txt_export_plaintext_warning')}</p>
@@ -1828,6 +1887,25 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           />
         </label>
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={discardDraftConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        danger
+        onConfirm={() => {
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+          action?.();
+        }}
+        onCancel={() => {
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+        }}
+      />
 
       {importSummary && typeof document !== 'undefined' ? createPortal((
         <div

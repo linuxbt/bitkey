@@ -41,6 +41,11 @@ export interface ExportDownloadPayload {
 
 export interface ZipAttachmentEntry {
   cipherId: string;
+  // deep127440 batchB: the source cipher object itself. Duplicate
+  // cipher ids in the snapshot made the id->index map point every
+  // attachment at the last duplicate; identity keeps each
+  // attachment on the item it was collected from.
+  cipherRef?: object;
   // Source attachment id: the unique identity of this file within its
   // cipher, carried into NodeWarden records so import can deduplicate
   // by identity instead of by file name.
@@ -702,6 +707,16 @@ export function buildExportableCipherIndexById(ciphers: Cipher[]): Map<string, n
     if (id) indexById.set(id, index);
   });
   return indexById;
+}
+
+// deep127440 batchB: identity twin of the id map above, for
+// attachment records collected from the cipher objects directly.
+export function buildExportableCipherIndexByIdentity(ciphers: Cipher[]): Map<object, number> {
+  const indexByIdentity = new Map<object, number>();
+  filterExportableCiphers(ciphers).forEach((cipher, index) => {
+    indexByIdentity.set(cipher, index);
+  });
+  return indexByIdentity;
 }
 
 export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs): Promise<Record<string, unknown>> {
@@ -1487,7 +1502,8 @@ export function buildExportFileName(format: ExportFormatId, zipEncrypted = false
 
 export async function buildNodeWardenAttachmentRecords(
   attachments: ZipAttachmentEntry[],
-  cipherIndexById?: Map<string, number>
+  cipherIndexById?: Map<string, number>,
+  cipherIndexByIdentity?: Map<object, number>
 ): Promise<NodeWardenAttachmentRecord[]> {
   assertExportAttachmentSizes(attachments);
   const out: NodeWardenAttachmentRecord[] = [];
@@ -1497,7 +1513,11 @@ export async function buildNodeWardenAttachmentRecords(
     const fileName = sanitizeFileName(String(attachment.fileName || '').trim() || 'attachment.bin');
     out.push({
       cipherId,
-      cipherIndex: cipherIndexById?.get(cipherId) ?? null,
+      // Identity wins over id: with duplicate cipher ids the id
+      // map cannot tell the duplicates apart.
+      cipherIndex: (attachment.cipherRef
+        ? cipherIndexByIdentity?.get(attachment.cipherRef)
+        : undefined) ?? cipherIndexById?.get(cipherId) ?? null,
       attachmentId: String(attachment.attachmentId || '').trim() || null,
       fileName,
       size: attachment.bytes.byteLength,

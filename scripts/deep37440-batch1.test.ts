@@ -242,7 +242,7 @@ test('C-L3: rebuild refs dedupe and over-cap archives skip + negative-cache', as
   const now = new Date().toISOString();
   sqlite.prepare(
     `INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`
+     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`
   ).run(now, now);
   const pair = await generateHybridKeyPair();
   const publicKeyJson = (await exportPublicKey({

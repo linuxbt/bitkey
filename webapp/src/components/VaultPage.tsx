@@ -795,8 +795,14 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setListScrollTop(top);
   }, []);
 
-  const draftStateRef = useRef({ draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue });
-  draftStateRef.current = { draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue };
+  // deep127440 batchB: folder create/rename dialog text is unsaved
+  // input too — navigating away with a typed folder name silently
+  // dropped it because the dirty check only knew the item draft.
+  // The create baseline is the prefill the dialog opened with
+  // ('' or 'Parent/'), so an untouched dialog is not dirty.
+  const createFolderBaselineRef = useRef('');
+  const draftStateRef = useRef({ draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue, createFolderOpen, newFolderName, pendingRenameFolder, renameFolderName });
+  draftStateRef.current = { draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue, createFolderOpen, newFolderName, pendingRenameFolder, renameFolderName };
   const draftSnapshot = (value: VaultDraft | null): string | null => {
     if (!value) return null;
     // sshFingerprint is derived from the public key, not user input.
@@ -806,6 +812,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const isDraftDirty = useCallback((): boolean => {
     if (discardApprovedRef.current) return false;
     const current = draftStateRef.current;
+    if (current.createFolderOpen && current.newFolderName !== createFolderBaselineRef.current) return true;
+    if (current.pendingRenameFolder
+      && current.renameFolderName !== (current.pendingRenameFolder.decName || '')) return true;
     if (!current.isEditing || !current.draft) return false;
     // deep125040 E3: text typed into the custom-field modal is not
     // in the draft yet, so navigating away silently dropped it.
@@ -1511,7 +1520,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
   const handleOpenDeleteAllFolders = useCallback(() => setDeleteAllFoldersOpen(true), []);
   const handleOpenCreateFolder = useCallback((parent?: Folder) => {
-    setNewFolderName(parent ? `${parent.decName || parent.id}/` : '');
+    const prefill = parent ? `${parent.decName || parent.id}/` : '';
+    createFolderBaselineRef.current = prefill;
+    setNewFolderName(prefill);
     setCreateFolderOpen(true);
   }, []);
   const handleOpenRenameFolder = useCallback((folder: Folder) => {

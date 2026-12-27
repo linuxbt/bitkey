@@ -7,6 +7,7 @@ import {
   attachNodeWardenEncryptedAttachmentPayload,
   buildAccountEncryptedBitwardenJsonString,
   buildExportableCipherIndexById,
+  buildExportableCipherIndexByIdentity,
   buildBitwardenCsvString,
   buildBitwardenZipBytes,
   buildExportFileName,
@@ -1361,6 +1362,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           idempotencyKey: options.idempotencyKey,
         };
 
+        // deep127440 batchB: same-name source folders merge into
+        // one folder here; count the merges so the summary warns
+        // instead of reporting a clean import.
+        let mergedFolderCount = 0;
         if (mode === 'original') {
           const folderIndexByLegacyId = new Map<string, number>();
           const folderIndexByName = new Map<string, number>();
@@ -1373,6 +1378,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               folderIndex = nextPayload.folders.length;
               nextPayload.folders.push({ name: await encryptFolderImportName(session, name) });
               folderIndexByName.set(name, folderIndex);
+            } else {
+              mergedFolderCount += 1;
             }
             const legacyId = String(folderRaw.id || '').trim();
             if (legacyId) folderIndexByLegacyId.set(legacyId, folderIndex);
@@ -1433,7 +1440,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0), importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, (payload.unsupportedSectionCount || 0) + mergedFolderCount, mergedFolderCount > 0 ? [...new Set([...(payload.unsupportedSections || []), 'duplicate folder names (merged into one folder)'])] : payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0), importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
       },
 
       async importEncryptedRaw(
@@ -1756,7 +1763,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 if (!fileName.trim()) throw new Error(t('txt_export_attachment_name_decrypt_failed'));
               }
 
-              out.push({ cipherId, attachmentId, fileName, bytes: plainBytes });
+              out.push({ cipherId, cipherRef: cipher, attachmentId, fileName, bytes: plainBytes });
             }
           }
           return out;
@@ -1772,7 +1779,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           // on) the plaintext document in their own branch.
           const attachments = await zipAttachments();
           nodeWardenAttachmentsCache = await buildNodeWardenAttachmentRecords(
-            attachments, buildExportableCipherIndexById(rawCiphers));
+            attachments, buildExportableCipherIndexById(rawCiphers),
+            buildExportableCipherIndexByIdentity(rawCiphers));
           return nodeWardenAttachmentsCache;
         };
 

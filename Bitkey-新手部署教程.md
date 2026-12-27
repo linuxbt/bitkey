@@ -255,7 +255,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 保存后如提示请重新部署，再在 Web Vault 注册一个 Passkey 验证生效。
 
-**变量口径**：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删除）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`，加第 3 节的构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 3 个（均**仅远程备份需要**）：`BACKUP_SETTINGS_ENCRYPTION_KEY`（保存 WebDAV/S3 备份设置前必需）、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`（内层加密，产生内层备份后为长期 Secret）。长期 Secret 都要在实例存续期间保留并离线备份；`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
+**变量口径**：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删除）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，或两者都设——都设时共 6 个、注册后剩 5 个；RP ID 取 `WEBAUTHN_RP_ID`，允许来源为两者并集），加第 3 节的构建变量 `SKIP_DEPENDENCY_INSTALL=1`，只设其中一个 WebAuthn 变量时注册后剩 4 个；用远程备份再加 3 个（均**仅远程备份需要**）：`BACKUP_SETTINGS_ENCRYPTION_KEY`（保存 WebDAV/S3 备份设置前必需）、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`（内层加密，产生内层备份后为长期 Secret）。长期 Secret 都要在实例存续期间保留并离线备份；`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
 
 **占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。已设置的钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`/`BACKUP_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
 
@@ -385,7 +385,7 @@ preview_urls = false
 
 **固定签名公钥（推荐），在网页 UI 完成**：打开**管理设置 → 备份中心 → 备份签名密钥**。可以直接在该面板导出签名公钥后点**固定刚导出的公钥**，也可以把离线保存的 `backup-signer-public.json` 内容粘贴到固定框，点**固定签名公钥**。输入主密码（开启 2FA 时再加 step-up 验证码）确认。已固定的公钥列在同一面板，**移除固定**经同样验证后删除。请固定首次配置备份时离线保存的那一份，不要用还原当天从可能已失陷的服务器现下载的。等效管理 API 是 `POST /api/admin/backup/trusted-signer-keys`（`{ keyId, publicKey, masterPasswordHash }`）；UI 是受支持的路径，无需自己处理访问令牌或主密码哈希。
 
-`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-87 公钥（base64url，2592 字节）；其他 ML-DSA 参数集（44/65）一律拒绝，无兼容模式。
+`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码（开启 2FA 时再加 step-up 验证码）或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-87 公钥（base64url，2592 字节）；其他 ML-DSA 参数集（44/65）一律拒绝，无兼容模式。
 
 #### 行为说明（近期加固）
 

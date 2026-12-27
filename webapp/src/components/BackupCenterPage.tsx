@@ -334,8 +334,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const destinationDraftsDirty = !!savedSettings
     && JSON.stringify(settings.destinations.map((d) => [d.id, destinationConfigKey(d)]).sort())
       !== JSON.stringify(savedSettings.destinations.map((d) => [d.id, destinationConfigKey(d)]).sort());
+  // deep127440 batchB: a selected restore file is unsaved page
+  // state too — leaving silently dropped the selection (and any
+  // integrity check already run on it).
+  const pageDraftDirty = destinationDraftsDirty || !!selectedFile;
   const destinationDraftsDirtyRef = useRef(false);
-  destinationDraftsDirtyRef.current = destinationDraftsDirty;
+  destinationDraftsDirtyRef.current = pageDraftDirty;
   const requestDiscardDestinationDrafts = useCallback((action: () => void): void => {
     if (!destinationDraftsDirtyRef.current) {
       action();
@@ -345,13 +349,13 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     setDiscardDraftConfirmOpen(true);
   }, []);
   useEffect(() => {
-    if (!destinationDraftsDirty || typeof window === 'undefined') return;
+    if (!pageDraftDirty || typeof window === 'undefined') return;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [destinationDraftsDirty]);
+  }, [pageDraftDirty]);
   useEffect(
     () => installDirtyDraftLinkGuard(
       () => destinationDraftsDirtyRef.current,

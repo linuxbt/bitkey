@@ -1,6 +1,7 @@
 // Complete German locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const de: Record<string, string> = {
   "txt_csv_formula_warning": "CSV bewahrt Passwörter und TOTP-Geheimnisse exakt, damit ein erneuter Import sie nicht verändert; andere formelähnliche Zellen erhalten ein Tabulator-Präfix. Tabellenprogramme können Passwort-/TOTP-Werte, die mit =, +, - oder @ beginnen, dennoch als Formeln ausführen. Passkeys und Passworthistorie stehen nur in der Bitkey-Erweiterungsspalte und werden von anderen Passwortmanagern nicht importiert; Anhänge und leere Ordner werden nicht exportiert. Importieren Sie die Datei in einen Passwortmanager oder wählen Sie verschlüsseltes JSON; öffnen Sie sie nicht als Tabelle.",
+  "txt_export_json_attachments_warning": "Anhänge werden in diesem Format nicht exportiert. Wählen Sie ein ZIP- oder NodeWarden-Format, um Anhangdateien einzuschließen.",
   "txt_kdf_settings": "Schlüsselableitung (KDF)",
   "txt_offline_unlock_opt_in": "Offline-Entsperrung auf diesem Gerät aktivieren",
   "txt_offline_unlock_opt_in_help": "Standardmäßig aus. Speichert einen mit Ihrem Passwort verschlüsselten Tresorschlüssel lokal. Gestohlene Browserdaten erlauben Offline-Passwortversuche. Nur auf vertrauenswürdigen Geräten aktivieren und erneut anmelden. Die Offline-Entsperrung läuft 30 Tage nach der letzten Online-Anmeldung ab.",

@@ -119,6 +119,61 @@ export function isArithmeticProgression(
   return true;
 }
 
+// deep127440 A4: one deviating point ("abcdefghijklmnox", a
+// base64/hex/byte progression with one index nudged) broke the
+// exact check above while adding almost no guessing cost. Server
+// keys only (hasArithmeticProgressionPattern below; the TOTP
+// enrollment check keeps the exact form): at most one index may
+// differ from some non-constant progression. Bounded to 128
+// values; longer values keep the exact check. Candidate
+// (start, step) pairs come from index pairs among the first
+// four values — with at most one deviant, at least one such pair
+// is clean — solving the step congruence by brute force over the
+// modulus when wrapping applies. Write/enroll paths only, via
+// isLowEntropyServerKey; verification/opening never calls it.
+export function isNearArithmeticProgression(
+  values: ArrayLike<number>,
+  modulus?: number
+): boolean {
+  if (values.length < 8) return false;
+  if (values.length > 128) return isArithmeticProgression(values, modulus);
+  const normalize = (value: number): number => modulus
+    ? ((value % modulus) + modulus) % modulus
+    : value;
+  const candidates = new Map<string, { start: number; step: number }>();
+  const head = Math.min(4, values.length);
+  for (let i = 0; i < head; i += 1) {
+    for (let j = i + 1; j < head; j += 1) {
+      const span = j - i;
+      const diff = normalize(values[j] - values[i]);
+      const steps: number[] = [];
+      if (modulus) {
+        for (let step = 0; step < modulus; step += 1) {
+          if ((span * step) % modulus === diff) steps.push(step);
+        }
+      } else if (diff % span === 0) {
+        steps.push(diff / span);
+      }
+      for (const step of steps) {
+        if (step === 0) continue;
+        const start = normalize(values[i] - i * step);
+        candidates.set(`${start}:${step}`, { start, step });
+      }
+    }
+  }
+  for (const { start, step } of candidates.values()) {
+    let mismatches = 0;
+    for (let index = 0; index < values.length; index += 1) {
+      if (normalize(values[index]) !== normalize(start + index * step)) {
+        mismatches += 1;
+        if (mismatches > 1) break;
+      }
+    }
+    if (mismatches <= 1) return true;
+  }
+  return false;
+}
+
 // deep115440 H-L3: the alphabet-index spelling of a progression.
 // Stepping through the base64 alphabet crosses Z->a, z->0 and
 // 9->+/ (or 9->-_ url), where char codes jump; stepping through
@@ -149,12 +204,12 @@ function hasAlphabetIndexProgression(value: string): boolean {
   for (const alphabet of [BASE64_STANDARD_ALPHABET, BASE64_URL_ALPHABET]) {
     const indices = Array.from(unpadded, (char) => alphabet.indexOf(char));
     if (indices.every((index) => index >= 0)
-      && isArithmeticProgression(indices, alphabet.length)) return true;
+      && isNearArithmeticProgression(indices, alphabet.length)) return true;
   }
   const hexIndices = Array.from(
     unpadded, (char) => HEX_ALPHABET.indexOf(char.toLowerCase()));
   return hexIndices.every((index) => index >= 0)
-    && isArithmeticProgression(hexIndices, HEX_ALPHABET.length);
+    && isNearArithmeticProgression(hexIndices, HEX_ALPHABET.length);
 }
 
 export function hasArithmeticProgressionPattern(
@@ -163,13 +218,13 @@ export function hasArithmeticProgressionPattern(
   const trimmed = typeof value === 'string' ? value.trim() : '';
   if (!trimmed) return false;
   const charCodes = Array.from(trimmed, (char) => char.codePointAt(0) ?? 0);
-  if (isArithmeticProgression(charCodes)) return true;
+  if (isNearArithmeticProgression(charCodes)) return true;
   if (hasAlphabetIndexProgression(trimmed)) return true;
   // The encoded spelling can hide a byte-level progression (stepped
   // bytes do not step in base64 text), so judge the decoded bytes
   // of a canonical base64/base64url/hex value too.
   for (const bytes of decodedSecretRepresentations(trimmed)) {
-    const progression = isArithmeticProgression(bytes, 256);
+    const progression = isNearArithmeticProgression(bytes, 256);
     bytes.fill(0);
     if (progression) return true;
   }

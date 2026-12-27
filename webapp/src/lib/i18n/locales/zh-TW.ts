@@ -1,6 +1,7 @@
 // Complete Taiwan Traditional Chinese (zh-TW) locale. Keep keys and placeholders unchanged.
 const zhTW: Record<string, string> = {
   "txt_csv_formula_warning": "CSV 會原樣保留密碼和 TOTP 金鑰以便重新匯入不變，其他疑似公式的儲存格會加定位字元前綴。試算表軟體仍可能將以 =、+、- 或 @ 開頭的密碼/TOTP 當作公式執行。Passkey 和密碼歷史只保存在 Bitkey 擴充欄中，其他密碼管理器匯入時不會讀取；附件和空資料夾不會匯出。請匯入密碼管理器，或改用加密 JSON，不要用試算表開啟此檔案。",
+  "txt_export_json_attachments_warning": "此格式不會匯出附件。如需包含附件檔案，請選擇 ZIP 或 NodeWarden 格式。",
   "txt_kdf_settings": "金鑰衍生（KDF）",
   "txt_offline_unlock_opt_in": "在此裝置啟用離線解鎖",
   "txt_offline_unlock_opt_in_help": "預設關閉。啟用後會在本機儲存以主密碼加密的保管庫金鑰，瀏覽器資料外洩後可能被離線猜測密碼。請僅在可信任裝置啟用，並重新登入以生效。離線解鎖在上次線上登入 30 天後過期。",

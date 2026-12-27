@@ -1,6 +1,7 @@
 // Complete Italian locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const it: Record<string, string> = {
   "txt_csv_formula_warning": "CSV conserva password e segreti TOTP esatti, in modo che la reimportazione non li modifichi; le altre celle simili a formule hanno un prefisso di tabulazione. I fogli di calcolo possono comunque eseguire come formule i valori password/TOTP che iniziano con =, +, - o @. Passkey e cronologia delle password sono presenti solo nella colonna di estensione Bitkey e non verranno importate da altri gestori; allegati e cartelle vuote non vengono esportati. Importa in un gestore di password o scegli JSON cifrato; non aprire il file in un foglio di calcolo.",
+  "txt_export_json_attachments_warning": "Gli allegati non vengono esportati in questo formato. Scegli un formato ZIP o NodeWarden per includere i file allegati.",
   "txt_kdf_settings": "Derivazione della chiave (KDF)",
   "txt_offline_unlock_opt_in": "Abilita lo sblocco offline su questo dispositivo",
   "txt_offline_unlock_opt_in_help": "Disattivato per impostazione predefinita. Salva localmente una chiave cifrata con la password; il furto dei dati del browser consente tentativi offline. Abilita solo su dispositivi attendibili e accedi di nuovo. Lo sblocco offline scade 30 giorni dopo l'ultimo accesso online.",

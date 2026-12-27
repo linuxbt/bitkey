@@ -281,7 +281,8 @@ test('H-L3: alphabet-index progressions are low entropy', () => {
   assert.equal(
     hasArithmeticProgressionPattern(progression(standard, 60, 3, 20)), true);
 
-  // One deviation breaks it; a spelling mixing the standard and
+  // deep127440 A4: one deviation is a near-progression and still
+  // counts; a spelling mixing the standard and
   // url alphabets is inside no single alphabet and is not judged
   // as one; short progressions stay under the length floor.
   const base64Miss = base64Key.slice(0, 10)
@@ -290,9 +291,9 @@ test('H-L3: alphabet-index progressions are low entropy', () => {
   const hexMiss = hexKey.slice(0, 10)
     + hex[(hex.indexOf(hexKey[10]) + 1) % hex.length]
     + hexKey.slice(11);
-  assert.equal(hasArithmeticProgressionPattern(base64Miss), false);
-  assert.equal(isLowEntropyServerKey(base64Miss), false);
-  assert.equal(hasArithmeticProgressionPattern(hexMiss), false);
+  assert.equal(hasArithmeticProgressionPattern(base64Miss), true);
+  assert.equal(isLowEntropyServerKey(base64Miss), true);
+  assert.equal(hasArithmeticProgressionPattern(hexMiss), true);
   assert.equal(
     hasArithmeticProgressionPattern(urlKey.replace(/_/g, '+')), false);
   assert.equal(

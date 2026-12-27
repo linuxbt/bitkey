@@ -46,8 +46,9 @@ test('H2: arithmetic progressions are low entropy (string, decoded bytes, wrap)'
   assert.equal(hasArithmeticProgressionPattern('abcdefghijklmnop'), true);
   assert.equal(hasArithmeticProgressionPattern('ACEGIKMOQSUWY'), true);
   assert.equal(isLowEntropyServerKey('abcdefghijklmnop'), true);
-  // One deviation breaks the progression.
-  assert.equal(hasArithmeticProgressionPattern('abcdefghijklmnox'), false);
+  // deep127440 A4: one deviation is a near-progression, still
+  // low entropy for server keys.
+  assert.equal(hasArithmeticProgressionPattern('abcdefghijklmnox'), true);
   // Constant sequence is the distinct-floor case, not a progression.
   assert.equal(isArithmeticProgression(new Array(16).fill(7), 256), false);
   // Decoded bytes 0,8,16,...248: diverse base64 text, stepped bytes.

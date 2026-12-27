@@ -4649,6 +4649,12 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
       await assertLockHeld();
       const disabled = await disableAllRemoteBackupSchedules(env);
       try {
+        // deep127440 A6: re-assert (and renew) after the disable —
+        // it is the long step, and retiring on a lease that lapsed
+        // during it would race a settings save that stole the lock.
+        // A lost lock lands in the rollback below, restoring the
+        // schedules instead of retiring under a foreign holder.
+        await assertLockHeld();
         await retireBackupPublicKey(env, keyId, actorUser.id);
       } catch (error) {
         if (disabled.previous && disabled.disabledCount && disabled.disabledRaw) {
@@ -4685,19 +4691,42 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
   }
 }
 
-export async function handleGetBackupPublicKeyExport(_request: Request, env: Env, actorUser: User): Promise<Response> {
+// deep127440 A5: the three session-only backup public-key reads
+// below disclosed key material shape with no trace, unlike the
+// other admin sensitive reads. Sampled audit per actor + action;
+// metadata is request metadata only — never a keyId or public key.
+async function auditBackupPublicKeyRead(
+  request: Request,
+  env: Env,
+  actorUser: User,
+  action: string
+): Promise<void> {
+  await safeWriteAuditEventSampled(env, {
+    actorUserId: actorUser.id,
+    action,
+    category: 'security',
+    level: 'info',
+    targetType: 'backup_public_key',
+    targetId: null,
+    metadata: auditRequestMetadata(request),
+  }, `${action}:${actorUser.id}`);
+}
+
+export async function handleGetBackupPublicKeyExport(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
     const { getBackupPublicKeyExport } = await import('../services/backup-v4');
     const result = await getBackupPublicKeyExport(env);
+    await auditBackupPublicKeyRead(
+      request, env, actorUser, 'admin.backup.public_key.read');
     return jsonResponse({ object: 'backup-public-key', ...result });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup public key export failed', 409);
   }
 }
 
-export async function handleGetBackupSignerPublicKey(_request: Request, env: Env, actorUser: User): Promise<Response> {
+export async function handleGetBackupSignerPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
@@ -4708,17 +4737,21 @@ export async function handleGetBackupSignerPublicKey(_request: Request, env: Env
     if (!result) {
       return errorResponse('Backup signer key has not been created yet; run a backup first', 404);
     }
+    await auditBackupPublicKeyRead(
+      request, env, actorUser, 'admin.backup.signer_public_key.read');
     return jsonResponse({ object: 'backup-signer-key', ...result });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup signer key export failed', 409);
   }
 }
 
-export async function handleListTrustedBackupSignerKeys(_request: Request, env: Env, actorUser: User): Promise<Response> {
+export async function handleListTrustedBackupSignerKeys(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
   try {
     const { listTrustedBackupSignerKeys } = await import('../services/backup-v4');
     const keys = await listTrustedBackupSignerKeys(env);
+    await auditBackupPublicKeyRead(
+      request, env, actorUser, 'admin.backup.trusted_signer_keys.read');
     return jsonResponse({ object: 'backup-trusted-signer-keys', keys });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Trusted signer key list failed', 409);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Clipboard, KeyRound, QrCode, RefreshCw, ShieldCheck, ShieldOff, Trash2 } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import qrcode from 'qrcode-generator';
@@ -9,6 +9,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import SecretInput from '@/components/SecretInput';
 import { isOfflineUnlockEnabled, OFFLINE_UNLOCK_OPT_IN_KEY, setOfflineUnlockEnabled } from '@/lib/offline-auth';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 
 interface SettingsPageProps {
   profile: Profile;
@@ -177,6 +178,55 @@ export default function SettingsPage(props: SettingsPageProps) {
   const masterPasswordPromptGenerationRef = useRef<number | null>(null);
   const [selectedLocale, setSelectedLocale] = useState<Locale>(() => getLocale());
   const [activeSection, setActiveSection] = useState<SettingsSection>('appearance');
+  // deep127440 batchB: typed passwords/keys and an expanded TOTP
+  // QR are unsaved page state — a shell link, refresh, or the
+  // locale-switch reload silently dropped them (a half-enrolled
+  // TOTP secret the user already scanned is the worst case).
+  // Guard navigation like the vault editor; beforeunload also
+  // covers the cross-tab locale reload. Loaded Yubico credentials
+  // are baselined in applyYubiKeySettings so merely viewing them
+  // is not dirty.
+  const yubicoBaselineRef = useRef({ clientId: '', secretKey: '' });
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
+  const settingsDraftDirty = showTotpQr
+    || !!currentPassword || !!newPassword || !!newPassword2
+    || passwordHint !== (props.profile.masterPasswordHint || '')
+    || !!token || !!recoveryCode || !!apiKey
+    || !!createPasskeyMasterPassword || !!yubiKeyMasterPassword
+    || yubiKeyKeys.some((key, index) => key !== yubiKeyStoredKeys[index])
+    || yubiKeyYubicoClientId !== yubicoBaselineRef.current.clientId
+    || yubiKeyYubicoSecretKey !== yubicoBaselineRef.current.secretKey
+    || !!yubiKeyBootstrapOtp || !!twoFactorPasskeyMasterPassword
+    || !!totpManagePassword || !!masterPasswordPromptValue || !!stepUpCode;
+  const settingsDraftDirtyRef = useRef(false);
+  // Set once the user confirms discarding (or starts the locale
+  // reload) so beforeunload does not ask a second time.
+  const discardApprovedRef = useRef(false);
+  settingsDraftDirtyRef.current = settingsDraftDirty && !discardApprovedRef.current;
+  const requestDiscardSettingsDraft = useCallback((action: () => void): void => {
+    if (!settingsDraftDirtyRef.current) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardDraftConfirmOpen(true);
+  }, []);
+  useEffect(() => {
+    if (!settingsDraftDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (settingsDraftDirtyRef.current) event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [settingsDraftDirty]);
+  useEffect(
+    () => installDirtyDraftLinkGuard(
+      () => settingsDraftDirtyRef.current,
+      requestDiscardSettingsDraft
+    ),
+    [requestDiscardSettingsDraft]
+  );
 
   useEffect(() => {
     if (!props.totpEnabled) {
@@ -470,6 +520,17 @@ export default function SettingsPage(props: SettingsPageProps) {
 
   async function changeLocale(next: Locale): Promise<void> {
     if (next === getLocale()) return;
+    // deep127440 batchB: the locale switch reloads the page, so
+    // it goes through the same discard confirmation as leaving.
+    if (settingsDraftDirtyRef.current) {
+      requestDiscardSettingsDraft(() => { void applyLocaleChange(next); });
+      return;
+    }
+    await applyLocaleChange(next);
+  }
+
+  async function applyLocaleChange(next: Locale): Promise<void> {
+    discardApprovedRef.current = true;
     setSelectedLocale(next);
     await setLocale(next);
     // deep17040: a superseded or failed (English-fallback) switch
@@ -477,7 +538,11 @@ export default function SettingsPage(props: SettingsPageProps) {
     // reloading after a fallback would discard it. Reflect the
     // locale actually in effect instead.
     if (getLocale() === next) window.location.reload();
-    else setSelectedLocale((current) => (current === next ? getLocale() : current));
+    else {
+      // No reload happened: the draft is still here and still guarded.
+      discardApprovedRef.current = false;
+      setSelectedLocale((current) => (current === next ? getLocale() : current));
+    }
   }
 
   function closeTotpManageDialog(): void {
@@ -497,6 +562,10 @@ export default function SettingsPage(props: SettingsPageProps) {
     setYubiKeyYubicoCanManage(settings.yubicoCanManage);
     setYubiKeyYubicoClientId(settings.yubicoClientId);
     setYubiKeyYubicoSecretKey(settings.yubicoSecretKey);
+    yubicoBaselineRef.current = {
+      clientId: settings.yubicoClientId,
+      secretKey: settings.yubicoSecretKey,
+    };
   }
 
   function closeYubiKeyDialog(): void {
@@ -1549,6 +1618,25 @@ export default function SettingsPage(props: SettingsPageProps) {
           openMasterPasswordPrompt('rotateApiKey');
         }}
         onCancel={() => setRotateApiKeyConfirmOpen(false)}
+      />
+      <ConfirmDialog
+        open={discardDraftConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        danger
+        onConfirm={() => {
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+          discardApprovedRef.current = true;
+          action?.();
+        }}
+        onCancel={() => {
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+        }}
       />
     </div>
   );

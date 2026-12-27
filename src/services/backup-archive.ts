@@ -1508,7 +1508,7 @@ export async function buildBackupArchive(
   // Export must never produce an archive the restore path would reject:
   // enforce the same db.json / extracted-total limits here, and warn at
   // 80% so the operator learns about it before backups start failing.
-  const dbJsonText = JSON.stringify({
+  const dbPayload: BackupPayload['db'] = {
     config: exportedConfigRows,
     users: userRows,
     domain_settings: domainSettingsRows,
@@ -1517,7 +1517,8 @@ export async function buildBackupArchive(
     ciphers: cipherRows,
     attachments: exportedAttachmentRows,
     webauthn_credentials: accountPasskeyRows,
-  }, null, BACKUP_JSON_INDENT);
+  };
+  const dbJsonText = JSON.stringify(dbPayload, null, BACKUP_JSON_INDENT);
   const dbJsonByteLength = encoder.encode(dbJsonText).byteLength;
   if (dbJsonByteLength > MAX_BACKUP_DB_JSON_BYTES) {
     throw new Error(
@@ -1739,6 +1740,23 @@ export async function buildBackupArchive(
     ...(innerEncryption ? { innerEncryption: BACKUP_INNER_ENCRYPTION_ID } : {}),
     ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;
+
+  // deep127440 A1: run the restore-side content validation on the
+  // exact payload about to be encrypted/signed. Rows the restore
+  // path would refuse (orphan attachment/cipher/folder references,
+  // duplicate ids/emails, no active admin, non-XAES private key,
+  // manifest count/blob disagreement, size mismatch) previously
+  // shipped as a "successful" backup and pruned older restorable
+  // archives. Failing here fails the whole run before encryption,
+  // signing, upload or prune. External blobs are not in
+  // attachmentFiles (streamed for hashing only), so they validate
+  // under the same allowExternalAttachmentBlobs allowance the
+  // remote-restore path uses; inline bytes validate by size.
+  validateBackupPayloadContents(
+    { manifest: manifestBase, db: dbPayload },
+    attachmentFiles,
+    { allowExternalAttachmentBlobs: externalAttachments }
+  );
 
   const manifestBytes = encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT));
   if (manifestBytes.byteLength > MAX_BACKUP_MANIFEST_BYTES) {

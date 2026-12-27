@@ -524,6 +524,30 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       });
       continue;
     }
+    // deep127440 A3: a name variant key (NAME, nAme, name_,
+    // na-me — normalized to "name") carrying a value that disagrees
+    // with the canonical name/Name was silently dropped while the
+    // folder imported under the canonical name. Report it like
+    // the name/Name conflict above; an identical echo (or an
+    // empty marker) carries nothing to lose and passes.
+    if (importedFolder && Object.keys(importedFolder).some((key) => {
+      if (key === 'name' || key === 'Name') return false;
+      if (key.replace(/[-_]/g, '').toLowerCase() !== 'name') return false;
+      const variantValue = (importedFolder as any)[key];
+      if (variantValue == null
+        || (typeof variantValue === 'string' && variantValue.trim() === '')) {
+        return false;
+      }
+      return !(typeof variantValue === 'string'
+        && typeof importedFolderName === 'string'
+        && variantValue.trim() === importedFolderName.trim());
+    })) {
+      skippedFolders.push({
+        index: i,
+        reason: 'Conflicting values for folder name; folder skipped, its items import unfiled.',
+      });
+      continue;
+    }
     if (typeof importedFolderName === 'string'
       && importedFolderName.length > LIMITS.request.folderNameMaxLength) {
       skippedFolders.push({

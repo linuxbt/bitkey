@@ -1,6 +1,7 @@
 // Complete Finnish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fi: Record<string, string> = {
   "txt_csv_formula_warning": "CSV säilyttää salasanat ja TOTP-salaisuudet täsmälleen, jotta uudelleentuonti ei muuta niitä; muut kaavan näköiset solut saavat sarkainetuliitteen. Taulukkolaskenta voi silti suorittaa merkeillä =, +, - tai @ alkavat salasana-/TOTP-arvot kaavoina. Passkey-avaimet ja salasanahistoria ovat vain Bitkeyn laajennussarakkeessa, joten muut salasananhallintaohjelmat eivät tuo niitä; liitteitä ja tyhjiä kansioita ei viedä. Tuo tiedosto salasananhallintaan tai valitse salattu JSON; älä avaa sitä laskentataulukkona.",
+  "txt_export_json_attachments_warning": "Liitteitä ei viedä tässä muodossa. Valitse ZIP- tai NodeWarden-muoto, jos haluat liitetiedostot mukaan.",
   "txt_kdf_settings": "Avaimen johtaminen (KDF)",
   "txt_offline_unlock_opt_in": "Ota offline-avaus käyttöön tällä laitteella",
   "txt_offline_unlock_opt_in_help": "Oletuksena pois käytöstä. Tallentaa salasanalla salatun holviavaimen paikallisesti. Varastetut selaintiedot mahdollistavat salasanan offline-arvailun. Käytä vain luotetulla laitteella ja kirjaudu uudelleen. Offline-avaus vanhentuu 30 päivää viimeisen verkkokirjautumisen jälkeen.",
