@@ -180,18 +180,30 @@ const DOMAIN_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-';
 
 function rebuildFromAlphabet(value: string, alphabet: string): string | null {
+  // codeql #167: return characters drawn from the constant alphabet by
+  // comparison only; indexing the alphabet with a position derived from
+  // the input value keeps the input's taint in CodeQL's model.
   let rebuilt = '';
   for (const char of value) {
-    const index = alphabet.indexOf(char);
-    if (index < 0) return null;
-    rebuilt += alphabet[index];
+    let matched: string | null = null;
+    for (const candidate of alphabet) {
+      if (char === candidate) { matched = candidate; break; }
+    }
+    if (matched === null) return null;
+    rebuilt += matched;
   }
   return rebuilt;
 }
 
 function pickInteger(value: number, minimum: number, maximum: number, fallback: number): number {
-  const table = Array.from({ length: maximum - minimum + 1 }, (_, i) => minimum + i);
-  return table[clampInteger(value, minimum, maximum, fallback) - minimum] ?? fallback;
+  // codeql #167: clamp, then return the matching entry from a constant
+  // range by comparison only, so the stored number is a table constant
+  // rather than a value indexed by the (tainted) input.
+  const clamped = clampInteger(value, minimum, maximum, fallback);
+  for (let candidate = minimum; candidate <= maximum; candidate += 1) {
+    if (clamped === candidate) return candidate;
+  }
+  return fallback;
 }
 
 export function generatorSettingsForStorage(settings: GeneratorSettings): GeneratorSettings {

@@ -70,7 +70,15 @@ test('#168/#169: malformed attachment metadata and URI entries still counted', (
   } as any) as any;
   const text = JSON.stringify(result);
   assert.ok(text.includes('uris'), text.slice(0, 600));
-  assert.ok(text.includes('example.com'), text.slice(0, 600));
+  // codeql #171: exact-value match, not a URL substring check.
+  const values: unknown[] = [];
+  const collect = (node: unknown): void => {
+    if (Array.isArray(node)) { node.forEach(collect); return; }
+    if (node && typeof node === 'object') { Object.values(node).forEach(collect); return; }
+    values.push(node);
+  };
+  collect(result);
+  assert.ok(values.some((value) => value === 'https://example.com'), text.slice(0, 600));
 });
 
 test('#170: non-string Psono environment entries are kept, not dropped', () => {
