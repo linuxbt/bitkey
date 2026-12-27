@@ -305,7 +305,7 @@ export function redactAuditMetadataValue(value: string): string {
 
 function sanitizeMetadata(
   metadata: Record<string, unknown>,
-  truncation?: { truncated: boolean }
+  truncation: { truncated: boolean }
 ): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(metadata)) {
@@ -364,7 +364,7 @@ function sanitizeMetadata(
         value.slice(0, MAX_METADATA_VALUE_LENGTH * 2));
       if (value.length > MAX_METADATA_VALUE_LENGTH
         || redacted.length > MAX_METADATA_VALUE_LENGTH) {
-        if (truncation) truncation.truncated = true;
+        truncation.truncated = true;
       }
       clean[key] = redacted.slice(0, MAX_METADATA_VALUE_LENGTH);
     } else {
