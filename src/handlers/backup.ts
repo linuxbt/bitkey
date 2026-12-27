@@ -96,8 +96,8 @@ import {
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
 import { freshActorAfterProof } from '../services/sensitive-operation';
-import { unzipSync } from 'fflate';
 import { UnzipFileInfo } from 'fflate';
+import { unzipSyncCapped } from '../../shared/zip-capped';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
@@ -2232,7 +2232,7 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
   // db.json row.size, into a single ZIP. Decompress with the same kind of
   // bounds as backup archives so a tampered or buggy batch cannot expand
   // without limit and exhaust Worker memory.
-  const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
+  const files = unzipSyncCapped(new Uint8Array(await response.arrayBuffer()), {
     filter: createAttachmentBatchUnzipFilter(),
   });
   const manifestBytes = files['manifest.json'];

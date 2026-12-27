@@ -19,7 +19,7 @@ import {
 import { readResponseBytesWithProgress } from '../download';
 import type { TwoFactorStepUpProof } from './auth';
 import { toBufferSource } from '../crypto';
-import { unzipSync } from 'fflate';
+import { unzipSyncCapped } from '@shared/zip-capped';
 import { answerBackupKeyChallenge } from '../backup-recovery';
 
 export type {
@@ -608,7 +608,7 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     let entryCount = 0;
     let totalOriginalSize = 0;
     let totalCompressedSize = 0;
-    const files = unzipSync(bytes, {
+    const files = unzipSyncCapped(bytes, {
       filter: (file) => {
         entryCount += 1;
         totalOriginalSize += Number(file.originalSize) || 0;

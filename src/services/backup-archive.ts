@@ -1,4 +1,5 @@
-import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
+import { zipSync, type UnzipFileInfo } from 'fflate';
+import { unzipSyncCapped } from '../../shared/zip-capped';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
@@ -416,14 +417,17 @@ export function validateZipEntrySizes(
 }
 
 /**
- * Guarded selective unzip (deep600 #15). The fflate filter runs per
+ * Guarded selective unzip (deep600 #15). The filter runs per
  * central-directory entry BEFORE that entry is inflated, so rejecting
  * here bounds CPU: duplicate entry names are refused outright (a ZIP
  * repeating manifest.json thousands of times used to inflate every
  * copy — each individually under the per-entry cap — taking ~20s from
  * a ~2MB file), the entry count and the total declared uncompressed
  * size are capped, and only `wanted` entries within their per-entry
- * cap are inflated at all. Throws on any violation (fail closed);
+ * cap are inflated at all. unzipSyncCapped additionally aborts an
+ * accepted entry whose actual expansion exceeds its declared size,
+ * so a forged central directory cannot burn inflate CPU past the
+ * caps computed here. Throws on any violation (fail closed);
  * callers that treat unreadable archives as untrusted catch it.
  */
 export function unzipBackupArchiveEntries(
@@ -437,7 +441,7 @@ export function unzipBackupArchiveEntries(
   let totalCompressedBytes = 0;
   let totalInflatedBytes = 0;
   const inflatedCap = Object.values(wanted).reduce((sum, cap) => sum + cap, 0);
-  return unzipSync(bytes, {
+  return unzipSyncCapped(bytes, {
     filter: (file) => {
       entryCount += 1;
       if (entryCount > MAX_BACKUP_ARCHIVE_ENTRY_COUNT) {
@@ -819,8 +823,8 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     if (entryCount > MAX_BACKUP_ARCHIVE_ENTRY_COUNT) {
       throw new Error('Backup archive contains too many files');
     }
-    // Duplicate names (deep600 #15): fflate inflates every copy and
-    // the last silently wins, so a repeated-entry ZIP could burn CPU
+    // Duplicate names (deep600 #15): unzip would inflate every copy
+    // and the last silently wins, so a repeated-entry ZIP could burn CPU
     // far beyond the extracted-size cap's intent and smuggle a second
     // manifest/db past checks that read the first. Refuse outright,
     // before the duplicate is inflated.
@@ -915,7 +919,7 @@ export async function parseBackupArchive(
   validateArchiveSize(bytes);
   let zipped: Record<string, Uint8Array>;
   try {
-    zipped = unzipSync(bytes, { filter: createBackupUnzipFilter() });
+    zipped = unzipSyncCapped(bytes, { filter: createBackupUnzipFilter() });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Backup archive ')) {
       throw error;

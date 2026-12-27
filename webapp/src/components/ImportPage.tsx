@@ -1,6 +1,7 @@
 ﻿import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { unzipSync, type UnzipFileInfo } from 'fflate';
+import type { UnzipFileInfo } from 'fflate';
+import { unzipSyncCapped } from '@shared/zip-capped';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
 import { Download, FileUp } from 'lucide-preact';
 import ConfirmDialog, { useDialogFocusTrap, useDialogLifecycle } from '@/components/ConfirmDialog';
@@ -425,7 +426,7 @@ export function readZipText(
   assertImportZipSize(bytes.byteLength);
   let droppedAttachmentCount = 0;
   let ignoredEntryCount = 0;
-  const unzippedRaw = unzipSync(bytes, {
+  const unzippedRaw = unzipSyncCapped(bytes, {
     filter: createImportTextZipFilter(
       source,
       () => { droppedAttachmentCount += 1; },
