@@ -1,7 +1,11 @@
 import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential } from '../types';
 import { LIMITS } from '../config/limits';
 import { migratePushInstallationCredentials } from './push-relay';
-import { ensureStorageSchema } from './storage-schema';
+import {
+  ensureStorageSchema,
+  STORAGE_SCHEMA_ALTER_COLUMNS,
+  STORAGE_SCHEMA_TABLES,
+} from './storage-schema';
 import { migrateAccountCredentials } from './account-secret-crypto';
 import {
   getConfigValue as getStoredConfigValue,
@@ -223,13 +227,22 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-27-deep55440'; // deep55440: instance_users_insert existing-id exemption + insane rate-limit counter repair; existing DBs must rerun schema so the DROP+CREATE trigger pair replaces the old trigger body
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
-const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
-  'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
-  'mlkem_public_key', 'mlkem_encrypted_private_key', 'mlkem_encrypted_user_key',
-  'supports_prf',
-] as const;
+const STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'; // deep115440 batch10: custom_equivalent_domains/favorite ALTERs are nullable with no default so legacy rows keep their equivalent_domains / data-JSON fallback; existing DBs rerun the idempotent schema ensure once (columns already added keep their shape, missing ones now land nullable)
+// deep115440 batch10: probe every table the schema ensure creates
+// and every ALTER-added column, not a hand-picked subset — a reused
+// D1 missing e.g. folders or ciphers.notes kept a current version
+// and died later with "no such table/column" instead of self-healing.
+const REQUIRED_SCHEMA_TABLES = STORAGE_SCHEMA_TABLES;
+// credential_id is a CREATE column, not an ALTER one; it stays
+// probed explicitly as before (the login path selects it).
+const REQUIRED_ALTER_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...STORAGE_SCHEMA_ALTER_COLUMNS,
+  webauthn_credentials: [
+    ...(STORAGE_SCHEMA_ALTER_COLUMNS.webauthn_credentials ?? []),
+    'credential_id',
+  ],
+};
+const ALTER_PROBE_TABLES = Object.keys(REQUIRED_ALTER_COLUMNS);
 
 // D1-backed storage.
 // Contract:
@@ -302,16 +315,13 @@ export class StorageService {
       // All shape probes ride the same batch (one round trip):
       // version, required tables, and the columns the login /
       // rate-limit paths select unconditionally.
-      const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult,
-        triggerResult, singletonResult, counterResult, uniqueIndexResult, vaultUsageResult] =
+      const [versionResult, tableResult,
+        triggerResult, singletonResult, counterResult, uniqueIndexResult, vaultUsageResult,
+        ...alterColumnResults] =
         await this.batchStatements([
           db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
           db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
             .bind(...REQUIRED_SCHEMA_TABLES),
-          db.prepare('PRAGMA table_info(users)'),
-          db.prepare('PRAGMA table_info(webauthn_credentials)'),
-          db.prepare('PRAGMA table_info(login_attempts_ip)'),
-          db.prepare('PRAGMA table_info(rate_limit_buckets)'),
           db.prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (${triggerPlaceholders})`)
             .bind(...requiredTriggers),
           // deep49440 G7: the singleton row must also carry sane
@@ -355,6 +365,10 @@ export class StorageService {
             "OR typeof(folder_rows) <> 'integer' OR folder_rows < 0 " +
             "OR typeof(send_rows) <> 'integer' OR send_rows < 0 " +
             "OR typeof(domain_rows) <> 'integer' OR domain_rows < 0"),
+          // deep115440 batch10: one PRAGMA per ALTER-bearing table,
+          // same batch (still one round trip). A missing table
+          // PRAGMAs to zero rows and fails the column check below.
+          ...ALTER_PROBE_TABLES.map((table) => db.prepare(`PRAGMA table_info(${table})`)),
         ], db);
       const versionRow = versionResult.results?.[0] ?? null;
       const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
@@ -362,8 +376,10 @@ export class StorageService {
       if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return [schemaVersion, false];
       const columnNames = (result: any) =>
         new Set((result?.results || []).map((row: any) => row.name));
-      const present = columnNames(columnResult);
-      const webauthnColumns = columnNames(webauthnResult);
+      const alterColumnsPresent = ALTER_PROBE_TABLES.every((table, index) => {
+        const present = columnNames(alterColumnResults[index]);
+        return REQUIRED_ALTER_COLUMNS[table].every((column) => present.has(column));
+      });
       const foundTriggers = new Set((triggerResult.results || []).map((row: any) => row.name));
       const foundCounters = new Set((counterResult.results || []).map((row: any) => row.name));
       // deep55440 J6: both counters present AND integer >= 0. The
@@ -383,11 +399,7 @@ export class StorageService {
         && Number.isFinite(Number(singleton.bytes)) && Number(singleton.bytes) >= 0
         && (singleton.objects_type === 'integer' || singleton.objects_type === 'real')
         && Number.isFinite(Number(singleton.objects)) && Number(singleton.objects) >= 0;
-      const hasRequiredTables = ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
-        .every((column) => present.has(column))
-        && REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS.every((column) => webauthnColumns.has(column))
-        && columnNames(loginAttemptsResult).has('version')
-        && columnNames(bucketsResult).has('version')
+      const hasRequiredTables = alterColumnsPresent
         && requiredTriggers.every((trigger) => foundTriggers.has(trigger))
         && singletonSane
         && ['idx_refresh_tokens_family', 'idx_webauthn_credentials_credential_id']

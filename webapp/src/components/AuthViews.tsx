@@ -70,7 +70,20 @@ function PasswordField(props: {
   // (or the unlock password) typing in plaintext.
   resetKey: string;
 }) {
-  const [show, setShow] = useState(false);
+  // deep115440: bind the reveal to the (value, resetKey) snapshot
+  // taken when it was revealed and judge it during render, like
+  // VaultPage's revealCurrent — an effect-only reset paints the new
+  // context's password as text for one frame on a mode/account
+  // switch. Typing while revealed updates the snapshot, so typing
+  // stays revealed; any other value, or the same value under a
+  // different resetKey, is masked on its first frame.
+  const [revealSnapshot, setRevealSnapshot] = useState<{ value: string; resetKey: string } | null>(null);
+  const show = !!revealSnapshot
+    && revealSnapshot.resetKey === props.resetKey
+    && revealSnapshot.value === props.value;
+  const setShow = (next: boolean) => {
+    setRevealSnapshot(next ? { value: props.value, resetKey: props.resetKey } : null);
+  };
   // deep37440: same rule as SecretInput — an external value change
   // (parent cleared the password after submit/logout, account
   // switch) re-masks; typing while revealed does not.
@@ -100,6 +113,7 @@ function PasswordField(props: {
           onInput={(e) => {
             const next = (e.currentTarget as HTMLInputElement).value;
             lastTypedRef.current = next;
+            if (show) setRevealSnapshot({ value: next, resetKey: props.resetKey });
             props.onInput(next);
           }}
           autoFocus={props.autoFocus}
@@ -111,7 +125,7 @@ function PasswordField(props: {
           className="eye-btn"
           aria-label={show ? t('txt_hide') : t('txt_reveal')}
           aria-pressed={show}
-          onClick={() => setShow((v) => !v)}
+          onClick={() => setShow(!show)}
         >
           {show ? <EyeOff size={16} /> : <Eye size={16} />}
         </button>

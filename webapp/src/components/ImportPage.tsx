@@ -30,6 +30,7 @@ import {
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
 import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget, sha256HexOfBytes } from '@/lib/import-attachments';
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
+import { importCipherToDraft } from '@/lib/app-support';
 import { getLocale, t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
@@ -59,7 +60,7 @@ interface ImportPageProps {
   accountKeys?: { encB64: string; macB64: string } | null;
   onNotify: (type: 'success' | 'error', text: string) => void;
   folders: Folder[];
-  onExport: (request: ExportRequest) => Promise<void>;
+  onExport: (request: ExportRequest) => Promise<{ byteLength?: number } | void>;
 }
 
 export interface ImportResultSummary {
@@ -153,6 +154,27 @@ const MAX_IMPORT_TEXT_ENTRY_BYTES = 32 * 1024 * 1024;
 // with the exporter); other text formats stay at 32 MiB.
 const MAX_IMPORT_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES = 512 * 1024 * 1024;
+
+// deep115440 batch5: an export larger than the corresponding
+// import limit cannot be re-imported as-is; warn after export
+// instead of reporting a clean success. Text formats share the
+// 32 MiB import-text cap, ZIP bundles the 256 MiB bundle cap,
+// and NodeWarden JSON its 256 MiB source cap.
+export function exportImportLimitBytes(format: ExportFormatId): number {
+  if (format === 'nodewarden_json' || format === 'nodewarden_encrypted_json') {
+    return NODEWARDEN_JSON_MAX_IMPORT_BYTES;
+  }
+  if (format === 'bitwarden_json_zip' || format === 'bitwarden_encrypted_json_zip') {
+    return MAX_IMPORT_ZIP_BYTES;
+  }
+  return MAX_IMPORT_TEXT_ENTRY_BYTES;
+}
+
+export function exportExceedsImportLimit(
+  format: ExportFormatId, byteLength: number
+): boolean {
+  return Number.isFinite(byteLength) && byteLength > exportImportLimitBytes(format);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object';
@@ -348,7 +370,8 @@ function isImportTextZipCandidate(source: ImportSourceId, name: string): boolean
 
 function createImportTextZipFilter(
   source: ImportSourceId,
-  onDroppedAttachmentEntry?: () => void
+  onDroppedAttachmentEntry?: () => void,
+  onIgnoredEntry?: () => void
 ): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalTextBytes = 0;
@@ -370,6 +393,10 @@ function createImportTextZipFilter(
       // of silently discarding them.
       if (/(^|\/)(files|attachments)\//i.test(name) && !name.endsWith('/')) {
         onDroppedAttachmentEntry?.();
+      } else if (!name.endsWith('/')) {
+        // deep115440 batch5: any other ignored file in the bundle
+        // is counted for the summary, not silently discarded.
+        onIgnoredEntry?.();
       }
       return false;
     }
@@ -391,11 +418,18 @@ function createImportTextZipFilter(
   };
 }
 
-export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string; droppedAttachmentCount: number } {
+export function readZipText(
+  bytes: Uint8Array, source: ImportSourceId
+): { text: string; droppedAttachmentCount: number; ignoredEntryCount: number } {
   assertImportZipSize(bytes.byteLength);
   let droppedAttachmentCount = 0;
+  let ignoredEntryCount = 0;
   const unzippedRaw = unzipSync(bytes, {
-    filter: createImportTextZipFilter(source, () => { droppedAttachmentCount += 1; }),
+    filter: createImportTextZipFilter(
+      source,
+      () => { droppedAttachmentCount += 1; },
+      () => { ignoredEntryCount += 1; }
+    ),
   });
   const unzipped: Record<string, Uint8Array> = {};
   const seenUnzippedKeys = new Set<string>();
@@ -429,14 +463,18 @@ export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: 
   }
   if (canonicalHits.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
   if (canonicalHits.length === 1) {
-    return { text: decodeImportTextBytes(unzipped[canonicalHits[0]]), droppedAttachmentCount };
+    // Candidate JSON files beside the canonical payload were not
+    // read; count them as ignored instead of dropping silently.
+    ignoredEntryCount += fileNames.length - 1;
+    return { text: decodeImportTextBytes(unzipped[canonicalHits[0]]), droppedAttachmentCount, ignoredEntryCount };
   }
 
   const jsonCandidates = fileNames.filter(
     (n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));
   if (jsonCandidates.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
   if (jsonCandidates.length === 1) {
-    return { text: decodeImportTextBytes(unzipped[jsonCandidates[0]]), droppedAttachmentCount };
+    ignoredEntryCount += fileNames.length - 1;
+    return { text: decodeImportTextBytes(unzipped[jsonCandidates[0]]), droppedAttachmentCount, ignoredEntryCount };
   }
   throw new Error(t('txt_import_no_json_found_in_zip'));
 }
@@ -444,7 +482,7 @@ export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: 
 async function readImportText(
   file: File,
   source: ImportSourceId
-): Promise<{ text: string; droppedAttachmentCount: number }> {
+): Promise<{ text: string; droppedAttachmentCount: number; ignoredEntryCount: number }> {
   if (source !== 'onepassword_1pux' && source !== 'protonpass_json') {
     assertImportTextFileSize(
       file.size,
@@ -453,13 +491,13 @@ async function readImportText(
     // Decode from bytes, not file.text(): UTF-16 CSV/JSON exports
     // must be detected and decoded (or rejected), not turned into
     // NUL-riddled garbage items reported as a successful import.
-    return { text: decodeImportTextBytes(new Uint8Array(await file.arrayBuffer())), droppedAttachmentCount: 0 };
+    return { text: decodeImportTextBytes(new Uint8Array(await file.arrayBuffer())), droppedAttachmentCount: 0, ignoredEntryCount: 0 };
   }
   assertImportZipSize(file.size);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (isZipPayload(bytes)) return readZipText(bytes, source);
   assertImportTextFileSize(bytes.byteLength);
-  return { text: decodeImportTextBytes(bytes), droppedAttachmentCount: 0 };
+  return { text: decodeImportTextBytes(bytes), droppedAttachmentCount: 0, ignoredEntryCount: 0 };
 }
 
 // deep31440: import options are snapshotted when the import starts
@@ -693,7 +731,9 @@ export async function mergeImportAttachmentsByTargetHash(
 // every entry skipped) must fail loudly instead of reporting a successful
 // import of nothing.
 function assertImportPayloadNotEmpty(payload: CiphersImportPayload): void {
-  if (!payload.ciphers.length) {
+  // deep115440 batch5: a folder-only file (declared empty
+  // folders, no items) is a real import, not an empty one.
+  if (!payload.ciphers.length && !(payload.folders || []).length) {
     throw new Error(t('txt_import_no_items_found', {
       count: String((payload.skippedCount || 0) + (payload.unsupportedSectionCount || 0)),
     }));
@@ -775,7 +815,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     run: ImportPageProps['onImport'],
     payload: CiphersImportPayload,
     attachments: ImportAttachmentFile[],
-    options: ImportOptionsSnapshot
+    options: ImportOptionsSnapshot,
+    plaintextDraftConversion = false
   ): Promise<ImportResultSummary> {
     const oversizedRows = findOversizedImportFields(payload)
       // Folder names only reach the server in 'original' folder mode;
@@ -851,6 +892,49 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // send them with the first match's chunk, where the per-chunk
     // resolver sees a unique id and mounts the file on a guess.
     // They are reported as failed attachments below instead.
+    // deep115440 batch5: recheck the 200-field / 100-URI caps
+    // after every preservation step. Payload-level excess is
+    // truncated and counted here; on the plaintext route the
+    // draft conversion preserves unmapped data as extra fields,
+    // so its excess is counted too (the draft builder drops only
+    // that excess instead of the server skipping the whole item).
+    {
+      let truncatedFields = 0;
+      let truncatedUris = 0;
+      working = {
+        ...working,
+        ciphers: (working.ciphers || []).map((cipher) => {
+          let next = cipher;
+          if (Array.isArray(cipher.fields) && cipher.fields.length > 200) {
+            truncatedFields += cipher.fields.length - 200;
+            next = { ...next, fields: cipher.fields.slice(0, 200) };
+          }
+          const login = cipher.login as Record<string, unknown> | null;
+          if (login && Array.isArray(login.uris) && login.uris.length > 100) {
+            truncatedUris += login.uris.length - 100;
+            next = { ...next, login: { ...login, uris: login.uris.slice(0, 100) } };
+          }
+          return next;
+        }),
+      };
+      if (plaintextDraftConversion) {
+        for (const cipher of working.ciphers || []) {
+          const draft = importCipherToDraft(cipher, null) as unknown as Record<string, unknown>;
+          truncatedFields += Number(draft.droppedFieldCount || 0) || 0;
+          truncatedUris += Number(draft.droppedUriCount || 0) || 0;
+        }
+      }
+      if (truncatedFields + truncatedUris > 0) {
+        working.unsupportedSectionCount =
+          (working.unsupportedSectionCount || 0) + truncatedFields + truncatedUris;
+        working.unsupportedSections = [...new Set([
+          ...(working.unsupportedSections || []),
+          ...(truncatedFields > 0 ? ['custom fields over the 200 limit (truncated)'] : []),
+          ...(truncatedUris > 0 ? ['login URIs over the 100 limit (truncated)'] : []),
+        ])];
+      }
+    }
+
     const partitioned = partitionAmbiguousIdOnlyAttachments(workingAttachments, working.ciphers);
     workingAttachments = partitioned.mountable;
     const ambiguousAttachments = partitioned.ambiguous;
@@ -1062,7 +1146,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     );
     noteUnmountedEncrypted(payload);
     assertImportPayloadNotEmpty(payload);
-    return runImportWithChunks(onImport, payload, attachments, options);
+    return runImportWithChunks(onImport, payload, attachments, options, true);
   }
 
   async function extractNodeWardenAttachments(
@@ -1169,7 +1253,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         }
       }
 
-      const { text, droppedAttachmentCount: zipDroppedAttachmentCount } = await readImportText(snapshotFile, options.source);
+      const { text, droppedAttachmentCount: zipDroppedAttachmentCount, ignoredEntryCount: zipIgnoredEntryCount } = await readImportText(snapshotFile, options.source);
       if (options.source === 'bitwarden_json' || options.source === 'nodewarden_json') {
         let parsed: unknown;
         try {
@@ -1203,8 +1287,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           payload.droppedAttachmentCount || 0,
           zipDroppedAttachmentCount
         );
+        if (zipIgnoredEntryCount > 0) {
+          payload.unsupportedSectionCount =
+            (payload.unsupportedSectionCount || 0) + zipIgnoredEntryCount;
+          payload.unsupportedSections = [...new Set([
+            ...(payload.unsupportedSections || []),
+            'ignored files in the ZIP bundle (not imported)',
+          ])];
+        }
         assertImportPayloadNotEmpty(payload);
-        const summary = await runImportWithChunks(onImport, payload, [], options);
+        const summary = await runImportWithChunks(onImport, payload, [], options, true);
         setImportSummary(summary);
       }
       setFile(null);
@@ -1328,14 +1420,23 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
     setIsExporting(true);
     try {
-      await onExport({
+      const exported = await onExport({
         format: exportFormat,
         encryptedJsonMode: exportNeedsMode ? encryptedJsonMode : undefined,
         filePassword: (exportNeedsFilePassword ? exportPassword : undefined),
         zipPassword: exportIsZip ? zipPass : '',
         masterPassword,
       });
-      onNotify('success', t('txt_export_completed'));
+      const exportedBytes = exported && typeof exported === 'object'
+        ? Number(exported.byteLength || 0) : 0;
+      if (exportExceedsImportLimit(exportFormat, exportedBytes)) {
+        onNotify('error',
+          `Export completed, but the file is ${formatMiB(exportedBytes)} MiB and exceeds `
+          + `the ${formatMiB(exportImportLimitBytes(exportFormat))} MiB import limit `
+          + 'for this format; it cannot be re-imported as-is.');
+      } else {
+        onNotify('success', t('txt_export_completed'));
+      }
       setExportPassword('');
       setExportPasswordConfirm('');
       setZipPassword('');

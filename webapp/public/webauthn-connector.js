@@ -106,11 +106,12 @@ export function parseConnectorRequest(search) {
 export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   const source = typeof webauthnJson === 'string' ? JSON.parse(webauthnJson) : webauthnJson;
   if (!source || typeof source !== 'object' || !source.challenge) throw new Error('Cannot parse WebAuthn data.');
-  // deep31440: extensions.prf is stripped in and out (see
-  // buildCredentialData) — this connector is the 2FA assertion
-  // surface, and a parent-supplied PRF evaluation would turn a
-  // security-key touch into key material for whoever framed the
-  // page. Other extensions (appid) ride through; user
+  // deep31440/deep115440 batch11: extensions are allowlisted to
+  // appid only, in and out (see buildCredentialData) — this
+  // connector is the 2FA assertion surface, and a parent-supplied
+  // PRF evaluation would turn a security-key touch into key
+  // material for whoever framed the page; largeBlob/credBlob and
+  // friends likewise never ride through. User
   // verification is forced, and a supplied rpId must be a
   // registrable suffix of the connector hostname — the options arrive
   // from the parent page, so they are not trusted as-is. The server
@@ -118,9 +119,9 @@ export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   // desktop/extension flows are unchanged.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
   if (publicKey.extensions && typeof publicKey.extensions === 'object') {
-    const extensions = { ...publicKey.extensions };
-    delete extensions.prf;
-    publicKey.extensions = extensions;
+    publicKey.extensions = 'appid' in publicKey.extensions
+      ? { appid: publicKey.extensions.appid }
+      : {};
   }
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
@@ -152,12 +153,13 @@ export function buildCredentialData(assertedCredential) {
   const extensionResults = typeof assertedCredential.getClientExtensionResults === 'function'
     ? assertedCredential.getClientExtensionResults()
     : {};
-  // deep31440: never hand PRF output back to the parent (see
-  // normalizePublicKeyOptions); appid and other results pass.
+  // deep31440/deep115440 batch11: never hand PRF output (or any
+  // non-appid extension result) back to the parent (see
+  // normalizePublicKeyOptions); only the appid boolean passes.
   const extensions = extensionResults && typeof extensionResults === 'object'
-    ? { ...extensionResults }
+    && 'appid' in extensionResults
+    ? { appid: extensionResults.appid }
     : {};
-  delete extensions.prf;
   return JSON.stringify({
     id: assertedCredential.id,
     rawId: base64UrlFromBuffer(assertedCredential.rawId),

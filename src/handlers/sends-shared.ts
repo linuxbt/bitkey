@@ -166,13 +166,24 @@ export function findSendAliasConflict(
 ): string | null {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
   const record = source as Record<string, unknown>;
+  // deep115440 batch8: JSON.stringify on a value nested thousands
+  // of levels deep throws RangeError (stack overflow) instead of
+  // returning, turning an over-nested alias pair into a 500.
+  // An unstringifiable pair cannot be proven identical, so it
+  // counts as a conflict and the caller answers its usual 400.
+  const valuesDiffer = (a: unknown, b: unknown): boolean => {
+    try {
+      return (JSON.stringify(a) ?? 'undefined') !== (JSON.stringify(b) ?? 'undefined');
+    } catch {
+      return true;
+    }
+  };
   for (const aliases of pairs) {
     const present = aliases.filter(
       (key) => Object.prototype.hasOwnProperty.call(record, key));
     if (present.length < 2) continue;
-    const first = JSON.stringify(record[present[0]]) ?? 'undefined';
     for (const key of present.slice(1)) {
-      if ((JSON.stringify(record[key]) ?? 'undefined') !== first) {
+      if (valuesDiffer(record[present[0]], record[key])) {
         return present[0];
       }
     }
@@ -195,8 +206,7 @@ export function findSendAliasConflict(
           const alias = key.charAt(0).toUpperCase() + key.slice(1);
           if (Object.prototype.hasOwnProperty.call(innerRecord, key)
             && Object.prototype.hasOwnProperty.call(innerRecord, alias)
-            && (JSON.stringify(innerRecord[key]) ?? 'undefined')
-              !== (JSON.stringify(innerRecord[alias]) ?? 'undefined')) {
+            && valuesDiffer(innerRecord[key], innerRecord[alias])) {
             return `${container}.${key}`;
           }
         }

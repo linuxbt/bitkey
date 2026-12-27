@@ -16,7 +16,7 @@ import {
   putBlobObject,
   deleteBlobObject,
 } from '../services/blob-store';
-import { createSendFileUploadToken, verifySendFileUploadToken } from '../utils/jwt';
+import { createSendFileUploadToken, fileTokenStampMatches, verifySendFileUploadToken } from '../utils/jwt';
 import {
   findSendAliasConflict,
   formatSize,
@@ -36,7 +36,6 @@ import {
   parseStoredSendDateMs,
   invalidSendTextHidden,
   isSendDeletionDue,
-  isSendOwnerActive,
   purgeExpiredSend,
   purgeExpiredSendsForUser,
   sanitizeSendData,
@@ -58,6 +57,19 @@ const SEND_PROTECTION_WORDING = {
   action: 'Changing or removing Send password/auth protection',
   webVaultHint: 'change or remove Send password/auth protection',
 };
+
+// deep115440 batch11: upload tokens bind a digest of the owner's
+// security stamp at mint time (see jwt.ts); minting needs the
+// current stamp, read with one narrow query.
+async function ownerSecurityStamp(env: Env, userId: string): Promise<string | null> {
+  const row = await env.DB
+    .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ security_stamp: string | null }>()
+    .catch(() => null);
+  const stamp = String(row?.security_stamp || '').trim();
+  return stamp || null;
+}
 
 const SEND_DELETE_WORDING = {
   action: 'Deleting a Send',
@@ -901,10 +913,14 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
+  const securityStamp = await ownerSecurityStamp(env, userId);
+  if (!securityStamp) {
+    return errorResponse('Server configuration error', 500);
+  }
   // deep37440 B2: pre-sign the upload token BEFORE saving the
   // row (attachment-creation rule), so a signing failure cannot
   // strand a pending file Send the client was told failed.
-  const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret);
+  const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret, securityStamp);
   await storage.saveSend(send);
   await bumpRevisionAfterSendCreate(request, env, storage, send);
 
@@ -975,7 +991,11 @@ export async function handleGetSendFileUpload(
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
-  const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret);
+  const securityStamp = await ownerSecurityStamp(env, userId);
+  if (!securityStamp) {
+    return errorResponse('Server configuration error', 500);
+  }
+  const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret, securityStamp);
 
   return jsonResponse({
     fileUploadType: 1,
@@ -1049,8 +1069,18 @@ export async function handlePublicUploadSendFile(
     return errorResponse('Send is not a file type send.', 400);
   }
   // deep2280: banned owners / past-deletion Sends must not accept uploads.
-  if (!await isSendOwnerActive(env, send) || isSendDeletionDue(send)) {
+  // deep115440 batch11: the same owner read carries the current
+  // security stamp; a rotation since minting kills the token.
+  const ownerRow = await env.DB
+    .prepare('SELECT status, security_stamp FROM users WHERE id = ? LIMIT 1')
+    .bind(send.userId)
+    .first<{ status: string | null; security_stamp: string | null }>()
+    .catch(() => null);
+  if (ownerRow?.status !== 'active' || isSendDeletionDue(send)) {
     return errorResponse('Send not found. Unable to save the file.', 404);
+  }
+  if (!await fileTokenStampMatches(claims.stampDigest, jwtSecret, ownerRow.security_stamp)) {
+    return errorResponse('Invalid or expired token', 401);
   }
 
   return processSendFileUpload(request, env, send, fileId);

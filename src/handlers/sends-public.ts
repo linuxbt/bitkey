@@ -116,6 +116,30 @@ async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promi
 // case an upload claim was released back to pending mid-request.
 // getSend does not surface file_upload_pending, so read it directly;
 // text Sends are always ready.
+// deep115440: one stored-size verdict for mint and download. A
+// legacy row with no stored size can only be checked for a body;
+// a present-but-unparseable size (non-numeric, negative,
+// fractional, beyond safe integer) fails closed at both points —
+// at mint it must refuse BEFORE accessCount is spent on a
+// download token that deterministically 404s.
+function storedSendFileSizeState(data: Record<string, unknown>): {
+  missing: boolean;
+  size: number | null;
+  malformed: boolean;
+} {
+  const raw = data.size;
+  const missing = raw === undefined || raw === null
+    || (typeof raw === 'string' && raw.trim() === '');
+  if (missing) return { missing: true, size: null, malformed: false };
+  const size = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+      ? Number(raw.trim())
+      : null;
+  const malformed = !Number.isSafeInteger(size) || (size as number) < 0;
+  return { missing: false, size: malformed ? null : size, malformed };
+}
+
 async function isFileSendReady(env: Env, send: { id: string; type: SendType; fileUploadPending?: number }): Promise<boolean> {
   if (send.type !== SendType.File) return true;
   if (send.fileUploadPending === 1 || send.fileUploadPending === 2) return false;
@@ -318,8 +342,11 @@ export async function handleAccessSendFile(
   // count, same 404 as unavailable.
   // deep55440 C4: an illegal stored key segment is the same 404
   // as a missing blob, never a thrown 500 at mint time.
+  // deep115440: a malformed stored size deterministically 404s
+  // at download (same verdict); refuse before counting.
   const fileObjectKey = trySendFileObjectKey(send.id, fileId);
-  if (!fileObjectKey || !await isFileSendReady(env, send)
+  if (!fileObjectKey || storedSendFileSizeState(data).malformed
+    || !await isFileSendReady(env, send)
     || !await blobObjectExists(env, fileObjectKey)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -455,8 +482,10 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
   // legacy file path); existence is checked before counting.
   // deep55440 C4: an illegal stored key segment is the same 404
   // as a missing blob, never a thrown 500 at mint time.
+  // deep115440: malformed stored size likewise (see legacy path).
   const fileObjectKey = trySendFileObjectKey(send.id, fileId);
-  if (!fileObjectKey || !await isFileSendReady(env, send)
+  if (!fileObjectKey || storedSendFileSizeState(data).malformed
+    || !await isFileSendReady(env, send)
     || !await blobObjectExists(env, fileObjectKey)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -562,17 +591,10 @@ export async function handleDownloadSendFile(
   // download. A legacy row with no stored size can only be
   // checked for a body; a present-but-unparseable size fails
   // closed (token unspent) instead of skipping the comparison.
-  const storedSizeRaw = data.size;
-  const storedSize = typeof storedSizeRaw === 'number'
-    ? storedSizeRaw
-    : typeof storedSizeRaw === 'string' && /^\d+$/.test(storedSizeRaw.trim())
-      ? Number(storedSizeRaw.trim())
-      : null;
-  const sizeMissing = storedSizeRaw === undefined || storedSizeRaw === null
-    || (typeof storedSizeRaw === 'string' && storedSizeRaw.trim() === '');
+  const storedSize = storedSendFileSizeState(data);
   if (!object.body
-    || (!sizeMissing && (!Number.isSafeInteger(storedSize) || (storedSize as number) < 0
-      || object.size !== storedSize))) {
+    || storedSize.malformed
+    || (!storedSize.missing && object.size !== storedSize.size)) {
     await object.body?.cancel().catch(() => undefined);
     return errorResponse('Send file not found', 404);
   }

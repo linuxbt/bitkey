@@ -490,7 +490,8 @@ test('D lows: Bitwarden import empty-filter, unknown refs, attachments2, top arr
   const cipher: any = payload.ciphers[0];
   assert.equal(cipher.fields.length, 1, 'empty field filtered');
   assert.equal(cipher.login.uris.length, 1, 'empty uri filtered');
-  assert.equal(cipher.login.fido2Credentials.length, 1, 'empty fido2 filtered');
+  assert.equal(cipher.login.fido2Credentials.length, 0, 'empty/incomplete fido2 filtered (deep115440 batch5)');
+  assert.equal(payload.droppedPasskeyCount, 1, 'incomplete fido2 counted');
   assert.deepEqual(payload.folderRelationships, [{ key: 0, value: 1 }],
     'collection folder relationship kept');
 
@@ -555,8 +556,9 @@ test('D lows: CSV duplicate URI keeps uriMatches aligned', () => {
   const login: any = payload.ciphers[0].login;
   assert.deepEqual(login.uris, [
     { uri: 'https://a.example.com', match: 1 },
+    { uri: 'https://a.example.com', match: 2 },
     { uri: 'https://b.example.com', match: 3 },
-  ], 'the surviving b URI keeps its own match, not the duplicate slot');
+  ], 'match variants kept aligned (deep115440 batch5 dedupe key includes match)');
 });
 
 test('D lows: CSV typed/note rows preserve login columns', () => {

@@ -34,7 +34,14 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   const fingerprint = vaultFingerprint(props.ciphers);
   const [securityState, setSecurityState] = useState(() => getPasswordSecurityState(fingerprint));
   const [filter, setFilter] = useState<PasswordSecurityFilter>('all');
-  const [revealedPasswordIds, setRevealedPasswordIds] = useState<Set<string>>(() => new Set());
+  // deep115440: bind revealed ids to the vault fingerprint they
+  // were revealed under and judge during render, like VaultPage's
+  // revealCurrent — an effect-only reset paints a rotated password
+  // for one frame when the vault changes under the page.
+  const [revealedState, setRevealedState] = useState<{ fingerprint: string; ids: Set<string> }>(
+    () => ({ fingerprint, ids: new Set() }),
+  );
+  const revealedPasswordIds = revealedState.fingerprint === fingerprint ? revealedState.ids : new Set<string>();
   const reprompt = useRepromptGate({
     emailForReprompt: props.emailForReprompt,
     onVerifyMasterPassword: props.onVerifyMasterPassword,
@@ -43,7 +50,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   useEffect(() => {
     setSecurityState(getPasswordSecurityState(fingerprint));
     setFilter('all');
-    setRevealedPasswordIds(new Set());
+    setRevealedState({ fingerprint, ids: new Set() });
     return subscribePasswordSecurityState(() => {
       const next = readPasswordSecurityState(fingerprint);
       if (next) setSecurityState(next);
@@ -72,15 +79,21 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   const allPasswordsVisible = !!revealableItems.length && revealableItems.every((item) => revealedPasswordIds.has(item.cipherId));
 
   const revealPassword = (cipherId: string) => {
-    setRevealedPasswordIds((current) => new Set(current).add(cipherId));
+    // A reprompt callback landing after the vault moved on binds to
+    // the fingerprint it was approved under, so it stays masked
+    // under the new fingerprint instead of revealing into it.
+    setRevealedState((current) => ({
+      fingerprint,
+      ids: new Set(current.fingerprint === fingerprint ? current.ids : []).add(cipherId),
+    }));
   };
 
   const togglePasswordVisibility = (cipherId: string) => {
     if (revealedPasswordIds.has(cipherId)) {
-      setRevealedPasswordIds((current) => {
-        const next = new Set(current);
+      setRevealedState((current) => {
+        const next = new Set(current.fingerprint === fingerprint ? current.ids : []);
         next.delete(cipherId);
-        return next;
+        return { fingerprint, ids: next };
       });
       return;
     }
@@ -92,11 +105,11 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
 
   const toggleAllPasswordVisibility = () => {
     if (!report) return;
-    setRevealedPasswordIds(allPasswordsVisible ? new Set() : new Set(revealableItems.map((item) => item.cipherId)));
+    setRevealedState({ fingerprint, ids: allPasswordsVisible ? new Set() : new Set(revealableItems.map((item) => item.cipherId)) });
   };
 
   const scan = () => {
-    setRevealedPasswordIds(new Set());
+    setRevealedState({ fingerprint, ids: new Set() });
     setFilter('all');
     startPasswordSecurityScan(fingerprint, props.ciphers);
   };

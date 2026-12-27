@@ -15,7 +15,7 @@ import { LIMITS } from './config/limits';
 import { isRestoreQuiesceActive } from './services/backup-import';
 import { RateLimitService } from './services/ratelimit';
 import { markAccountPasskeySchemaReady } from './services/storage-account-passkey-repo';
-import { runMaintenanceSweep } from './services/maintenance-sweep';
+import { MAINTENANCE_CAPS, runMaintenanceSweep } from './services/maintenance-sweep';
 import {
   hiddenWebVaultServiceWorkerResponse,
   isBackendRequestPath,
@@ -134,6 +134,27 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
       dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
     }
   }
+}
+
+/**
+ * deep115440 batch9: the trash purge's due predicate (COALESCE over
+ * the deleted_at column and two legacy JSON stamps, with GLOB/date/
+ * unixepoch guards) cannot use an index, so every 5-minute tick
+ * re-scanned the whole ciphers table to find rows trashed more than
+ * TRASH_RETENTION_DAYS (30) ago. Rows only become due by ageing, so
+ * the purge runs on the maintenance sweep's hourly (heavy) slot —
+ * the first tick of the hour, decided from the cron scheduledTime
+ * with the same slot arithmetic — instead of every tick. Semantics
+ * are unchanged: the 30-day cutoff is untouched, a due row waits at
+ * most one extra hour past it, and a skipped slot (quiesce, lease
+ * held, deploy) simply defers the purge to the next hour's slot.
+ * Exported for regression tests.
+ */
+export function isTrashPurgeSlot(scheduledTimeMs: number): boolean {
+  // Same fallback as runMaintenanceSweep: a non-finite scheduled
+  // time decides the slot from the real clock instead of never.
+  const slotMs = Number.isFinite(scheduledTimeMs) ? scheduledTimeMs : Date.now();
+  return slotMs % MAINTENANCE_CAPS.heavyIntervalMs < MAINTENANCE_CAPS.tickMs;
 }
 
 /**
@@ -422,7 +443,11 @@ export default {
         // invites are history and only the explicit admin
         // scope=invalid endpoint may delete them.
         ['expired-invite cleanup', () => new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY).deleteExpiredActiveInvites()],
-        ['trash purge', () => purgeExpiredTrash(env)],
+        // deep115440 batch9: hourly slot only (see isTrashPurgeSlot);
+        // the 30-day trash retention itself is unchanged.
+        ...(isTrashPurgeSlot(scheduledTimeMs)
+          ? [['trash purge', () => purgeExpiredTrash(env)] as [string, () => Promise<unknown>]]
+          : []),
         ['maintenance sweep', () => runMaintenanceSweep(env, Date.now(), { scheduledTimeMs })],
         ['orphaned attachment sweep', () => sweepOrphanedAttachmentBlobs(env)],
       ],

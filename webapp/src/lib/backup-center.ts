@@ -79,10 +79,16 @@ export function formatDateTime(value: string | null | undefined): string {
 export function formatBytes(value: number | null | undefined): string {
   const n = Number(value || 0);
   if (!Number.isFinite(n) || n <= 0) return t('txt_backup_unknown_size');
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  // deep115440 batch7: locale decimal/grouping separators, same
+  // fraction digits as before.
+  const fmt = (digits: number) => new Intl.NumberFormat(getLocale(), {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  if (n < 1024) return `${new Intl.NumberFormat(getLocale()).format(n)} B`;
+  if (n < 1024 * 1024) return `${fmt(1).format(n / 1024)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${fmt(1).format(n / (1024 * 1024))} MB`;
+  return `${fmt(2).format(n / (1024 * 1024 * 1024))} GB`;
 }
 
 export function isReplaceRequiredError(error: unknown): boolean {

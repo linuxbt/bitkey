@@ -132,12 +132,12 @@ export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   // connector hostname; the options arrive in the URL, so they are
   // not trusted as-is.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
-  // deep31440: strip extensions.prf in and out, as the main
-  // connector does; appid and other extensions pass through.
+  // deep31440/deep115440 batch11: extensions allowlisted to
+  // appid only in and out, as the main connector does.
   if (publicKey.extensions && typeof publicKey.extensions === 'object') {
-    const extensions = { ...publicKey.extensions };
-    delete extensions.prf;
-    publicKey.extensions = extensions;
+    publicKey.extensions = 'appid' in publicKey.extensions
+      ? { appid: publicKey.extensions.appid }
+      : {};
   }
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
@@ -170,9 +170,9 @@ export function buildCredentialData(assertedCredential) {
     ? assertedCredential.getClientExtensionResults()
     : {};
   const extensions = extensionResults && typeof extensionResults === 'object'
-    ? { ...extensionResults }
+    && 'appid' in extensionResults
+    ? { appid: extensionResults.appid }
     : {};
-  delete extensions.prf;
   const clientData = base64UrlFromBuffer(response.clientDataJSON);
   return JSON.stringify({
     id: assertedCredential.id,

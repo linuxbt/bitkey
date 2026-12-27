@@ -68,10 +68,19 @@ import {
   pruneRemoteBackupArchives,
   uploadBackupArchive,
 } from '../services/backup-uploader';
-import { assertBackupInnerKeyDecryptable } from '../services/backup-inner-crypto';
+import {
+  assertBackupInnerKeyDecryptable,
+  assertBackupInnerKeyValid,
+  backupInnerEncryptionConfigured,
+} from '../services/backup-inner-crypto';
+import { encryptBackupSettingsEnvelope } from '../services/backup-settings-crypto';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { AuthService } from '../services/auth';
-import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import {
+  auditRequestMetadata,
+  safeWriteAuditEventSampled,
+  writeAuditEvent,
+} from '../services/audit-events';
 import { getBlobObject, blobObjectExists } from '../services/blob-store';
 import { sanitizeDownloadContentType } from '../utils/content-type';
 import { contentDispositionAttachment } from '../utils/content-disposition';
@@ -2912,12 +2921,24 @@ export async function runScheduledBackupIfDue(env: Env, scheduledTimeMs?: number
 }
 
 export async function handleGetAdminBackupSettings(request: Request, env: Env, actorUser: User): Promise<Response> {
-  void request;
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
+    // deep115440: session-only read of destination shape (provider,
+    // schedule, runtime) — sampled audit like the other admin
+    // sensitive reads; metadata is request metadata only, never
+    // destination/host/username values.
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: actorUser.id,
+      action: 'admin.backup.settings.read',
+      category: 'security',
+      level: 'info',
+      targetType: 'backup',
+      targetId: null,
+      metadata: auditRequestMetadata(request),
+    }, `admin.backup.settings.read:${actorUser.id}`);
     return jsonResponse(redactBackupSettingsSecrets(settings));
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be loaded', 409);
@@ -2962,6 +2983,63 @@ export function backupInnerKeyGateError(env: Env, hasInner: boolean): string | n
 }
 
 /**
+ * deep115440: encrypt-side twin — a configured-but-malformed
+ * BACKUP_ENCRYPTION_KEY (bad shape, low entropy, shared with
+ * another server secret) makes every backup run / local export
+ * fail deterministically inside archive building, after the
+ * single-use step-up proof. Unset stays allowed (single-layer
+ * backups with the manifest warning). Returns the error message,
+ * or null when creation may proceed.
+ */
+export function backupInnerKeyEncryptGateError(env: Env): string | null {
+  if (!backupInnerEncryptionConfigured(env)) return null;
+  try {
+    assertBackupInnerKeyValid(env);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : 'BACKUP_ENCRYPTION_KEY is invalid';
+  }
+}
+
+/**
+ * deep115440: destination config completeness + allowed-hosts
+ * origin, checked read-only before step-up on every path that
+ * spends stored destination credentials (run, download, delete).
+ * Both failures are deterministic — the transfer session would
+ * refuse identically after the proof is burned.
+ */
+export function backupDestinationPrecheckError(
+  env: Env,
+  destination: BackupDestinationRecord
+): string | null {
+  try {
+    ensureDestinationConfigReady(destination);
+    allowedBackupOrigin(destination, env.BACKUP_ALLOWED_HOSTS);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Backup destination is not ready';
+  }
+}
+
+/**
+ * deep115440: a malformed BACKUP_SETTINGS_ENCRYPTION_KEY makes the
+ * settings save fail deterministically at envelope encryption,
+ * after step-up. Probe the exact encrypt path (empty plaintext,
+ * result discarded) so low-entropy / shared-secret refusals are
+ * caught with the same verdict the save would reach.
+ */
+export async function backupSettingsKeyGateError(env: Env): Promise<string | null> {
+  try {
+    await encryptBackupSettingsEnvelope('', env);
+    return null;
+  } catch (error) {
+    return error instanceof Error
+      ? error.message
+      : 'BACKUP_SETTINGS_ENCRYPTION_KEY is invalid';
+  }
+}
+
+/**
  * deep23040: read-only precheck before the single-use step-up
  * proof on manual backup / local export — the failures it catches
  * (no active hybrid recovery key, incomplete destination config,
@@ -2980,9 +3058,13 @@ export async function backupRunPrecheckError(
     if (!activeKey?.ecdhPublicKey) {
       return 'No active backup public key: configure Backup encryption before exporting';
     }
+    // deep115440: malformed inner key is the same class of
+    // guaranteed run failure; refuse before step-up, not inside
+    // archive building after it.
+    const innerKeyError = backupInnerKeyEncryptGateError(env);
+    if (innerKeyError) return innerKeyError;
     if (destination) {
-      ensureDestinationConfigReady(destination);
-      allowedBackupOrigin(destination, env.BACKUP_ALLOWED_HOSTS);
+      return backupDestinationPrecheckError(env, destination);
     }
     return null;
   } catch (error) {
@@ -3091,6 +3173,10 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     }
     if (gateError) return errorResponse(gateError, 409);
   }
+  // deep115440: malformed settings key refuses before step-up —
+  // the locked save would fail at envelope encryption identically.
+  const settingsKeyError = await backupSettingsKeyGateError(env);
+  if (settingsKeyError) return errorResponse(settingsKeyError, 409);
   const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
   if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
   // Serialize load + enable-gate + save against recovery-key retirement, and
@@ -3192,6 +3278,12 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
     if (precheckDestination) {
       const precheckError = await backupRunPrecheckError(env, precheckDestination);
       if (precheckError) return errorResponse(precheckError, 409);
+    } else {
+      // deep115440: settings load deferred to the runner, but a
+      // malformed inner key fails the run regardless of what the
+      // runner finds — still refuse before step-up.
+      const innerKeyError = backupInnerKeyEncryptGateError(env);
+      if (innerKeyError) return errorResponse(innerKeyError, 409);
     }
     const stepUpError = await requireStepUpProof(
       actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
@@ -3303,6 +3395,11 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Remote backup download failed', 409);
   }
+  // deep115440: incomplete destination config / host outside
+  // BACKUP_ALLOWED_HOSTS fails deterministically in the transfer
+  // session; refuse before step-up instead of after it.
+  const destinationError = backupDestinationPrecheckError(env, destination);
+  if (destinationError) return errorResponse(destinationError, 409);
   const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
   if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
   try {
@@ -3554,6 +3651,10 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409);
   }
+  // deep115440: same deterministic destination failures as
+  // download — refuse before the lease and the step-up proof.
+  const destinationError = backupDestinationPrecheckError(env, destination);
+  if (destinationError) return errorResponse(destinationError, 409);
   // deep19440: hold the DO maintenance/job lease across the delete
   // so it cannot race a backup run uploading/pruning the same
   // destination. Acquired before step-up so a busy lease (409) does

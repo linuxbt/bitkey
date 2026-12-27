@@ -115,26 +115,21 @@ function withPrfExtension(
   options: PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions,
   salt: Uint8Array
 ): PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions {
+  // deep115440 batch11: only the PRF extension this client adds
+  // itself reaches the authenticator. Server-supplied extensions
+  // (largeBlob write/read, credBlob, ...) are stripped, not merged.
   return {
     ...options,
-    extensions: {
-      ...((options as any).extensions || {}),
-      ...buildPrfExtension(salt),
-    } as any,
+    extensions: buildPrfExtension(salt) as any,
   };
 }
 
 function withoutCreatePrfExtension(options: PublicKeyCredentialCreationOptions): PublicKeyCredentialCreationOptions {
-  const extensions = { ...(((options as any).extensions || {}) as Record<string, unknown>) };
-  delete extensions.prf;
-  if (!Object.keys(extensions).length) {
-    const { extensions: _extensions, ...rest } = options as any;
-    return rest as PublicKeyCredentialCreationOptions;
-  }
-  return {
-    ...options,
-    extensions: extensions as any,
-  };
+  // deep115440 batch11: strip every server-supplied extension, not
+  // just prf — the create ceremony runs with no extensions, or
+  // with only the client's own PRF added back by withPrfExtension.
+  const { extensions: _extensions, ...rest } = options as any;
+  return rest as PublicKeyCredentialCreationOptions;
 }
 
 function readPrfFirstResult(credential: PublicKeyCredential): ArrayBuffer | undefined {

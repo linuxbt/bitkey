@@ -116,6 +116,36 @@ export function isArithmeticProgression(
   return true;
 }
 
+// deep115440 H-L3: the alphabet-index spelling of a progression.
+// Stepping through the base64 alphabet crosses Z->a, z->0 and
+// 9->+/ (or 9->-_ url), where char codes jump; stepping through
+// hex crosses 9->a. Neither the char-code check above nor the
+// decoded-bytes check below sees those, yet the value is still
+// just start+step. Judge the indices directly: padding stripped,
+// every character inside one alphabet (a spelling mixing the
+// standard and url alphabets is no encoding at all), indices
+// stepping by one constant difference modulo the alphabet size.
+// Hex is case-insensitive, as hex spellings are.
+const BASE64_STANDARD_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_URL_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const HEX_ALPHABET = '0123456789abcdef';
+
+function hasAlphabetIndexProgression(value: string): boolean {
+  const unpadded = value.replace(/=+$/, '');
+  if (unpadded.length < 8) return false;
+  for (const alphabet of [BASE64_STANDARD_ALPHABET, BASE64_URL_ALPHABET]) {
+    const indices = Array.from(unpadded, (char) => alphabet.indexOf(char));
+    if (indices.every((index) => index >= 0)
+      && isArithmeticProgression(indices, alphabet.length)) return true;
+  }
+  const hexIndices = Array.from(
+    unpadded, (char) => HEX_ALPHABET.indexOf(char.toLowerCase()));
+  return hexIndices.every((index) => index >= 0)
+    && isArithmeticProgression(hexIndices, HEX_ALPHABET.length);
+}
+
 export function hasArithmeticProgressionPattern(
   value: string | undefined | null
 ): boolean {
@@ -123,6 +153,7 @@ export function hasArithmeticProgressionPattern(
   if (!trimmed) return false;
   const charCodes = Array.from(trimmed, (char) => char.codePointAt(0) ?? 0);
   if (isArithmeticProgression(charCodes)) return true;
+  if (hasAlphabetIndexProgression(trimmed)) return true;
   // The encoded spelling can hide a byte-level progression (stepped
   // bytes do not step in base64 text), so judge the decoded bytes
   // of a canonical base64/base64url/hex value too.

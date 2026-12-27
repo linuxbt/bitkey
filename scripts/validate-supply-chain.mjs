@@ -845,6 +845,16 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
   const entries = Object.entries(packages || {}).filter(
     ([key, entry]) => key !== '' && entry && typeof entry === 'object' && !entry.link && !entry.inBundle
   );
+  // deep115440 batch3: an empty entry list verified nothing yet
+  // returned no problems, so `--lockfile-registry` passed on a
+  // lockfile with no packages (or only link/inBundle entries the
+  // registry check cannot see). Fail closed like the offline
+  // lockfile check's "no packages checked".
+  if (entries.length === 0) {
+    return [
+      'package-lock.json: no packages checked (lockfile-registry entries is empty; failing closed)',
+    ];
+  }
   for (const [key, entry] of entries) {
     const name = packageNameOfKey(key);
     const identity = `${name}@${entry.version}`;

@@ -169,7 +169,21 @@ async function attemptPendingClearSerialized(text: string): Promise<boolean> {
  * only thing it can clobber is a copy made within the clear window
  * after the secret, which is the safer side of the trade-off.
  */
-export async function clearCopiedClipboardNow(): Promise<void> {
+export function clearCopiedClipboardNow(): Promise<void> {
+  // deep115440 batch11: run on copyWriteQueue like every other
+  // clipboard write. Unserialized, a clear issued while a copy
+  // write was still in flight wrote '' first and the copy then
+  // landed after it, leaving the secret on the clipboard past
+  // the lock/logout that was supposed to clear it. The pending
+  // secret is read when the queued clear runs, so it also covers
+  // a copy that was queued ahead of it; a copy queued after the
+  // clear still lands after it, in call order.
+  const run = copyWriteQueue.then(() => clearCopiedClipboardNowSerialized());
+  copyWriteQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function clearCopiedClipboardNowSerialized(): Promise<void> {
   const text = pendingSecret;
   if (!text) return;
   settlePending();
@@ -266,7 +280,9 @@ async function copyTextToClipboardSerialized(value: string, options: CopyTextOpt
     // We just wrote it, so clear it again right away rather than
     // reporting a successful copy of a secret into a locked vault.
     pendingSecret = text;
-    await clearCopiedClipboardNow();
+    // Already running on copyWriteQueue: clear inline instead of
+    // enqueueing behind ourselves.
+    await clearCopiedClipboardNowSerialized();
     return false;
   }
   if (sequence !== copySequence) {

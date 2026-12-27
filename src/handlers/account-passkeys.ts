@@ -916,10 +916,10 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
         userVerification: 'required',
       },
     });
-    (options as any).extensions = {
-      ...((options as any).extensions || {}),
-      prf: {},
-    };
+    // deep115440 batch11: the only extension on account-passkey
+    // options is the prf probe added here; nothing the options
+    // generator (or a future caller) put there rides along.
+    (options as any).extensions = { prf: {} };
     stage = 'save_challenge';
     if (!await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user, env.JWT_SECRET))) {
       return attachRotatedRecoveryCode(challengeTooManyResponse(), stepUpResult);

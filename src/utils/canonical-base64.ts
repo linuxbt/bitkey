@@ -63,12 +63,24 @@ export function isCanonicalBase64(value: unknown): value is string {
  * A serialized EncString (`<type>.<segment>[|<segment>...]`) whose
  * every segment is canonical base64. Shape/type rules stay with the
  * existing EncString validators; this only adds canonicality.
+ *
+ * deep115440 H-L2: type 7 (COSE Encrypt0) is produced only by the
+ * current XAES producer, which always writes padded standard
+ * base64 — so its segment must be exactly that form. The unpadded
+ * and url-alphabet spellings the segment helper tolerates for
+ * legacy type 2 segments (official clients historically emitted
+ * those) are alternate spellings of a type 7 value and are refused
+ * on write; type 2 keeps the legacy tolerance, and stored values
+ * echoed back verbatim keep their existing exemptions.
  */
 export function isCanonicalEncString(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const dot = value.indexOf('.');
   if (dot <= 0) return false;
   const parts = value.slice(dot + 1).split('|');
+  if (value.slice(0, dot) === '7') {
+    return parts.length > 0 && parts.every((part) => isCanonicalBase64(part));
+  }
   return parts.length > 0 && parts.every((part) => isCanonicalBase64Segment(part));
 }
 

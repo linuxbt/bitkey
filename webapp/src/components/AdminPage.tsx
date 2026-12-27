@@ -27,7 +27,14 @@ export default function AdminPage(props: AdminPageProps) {
   const inviteHoursValid = Number.isInteger(inviteHours) && inviteHours >= 1 && inviteHours <= 720;
   const [page, setPage] = useState(1);
   const pageSize = 20;
-  const formatExpiresAt = (x?: string) => (x ? new Date(x).toLocaleString(getLocale()) : t('txt_dash'));
+  const formatExpiresAt = (x?: string) => {
+    if (!x) return t('txt_dash');
+    const parsed = new Date(x);
+    // deep115440 batch7: an unparseable expiry renders the dash,
+    // not the literal "Invalid Date".
+    if (Number.isNaN(parsed.getTime())) return t('txt_dash');
+    return parsed.toLocaleString(getLocale());
+  };
   const totalPages = Math.max(1, Math.ceil(props.invites.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pagedInvites = props.invites.slice((safePage - 1) * pageSize, safePage * pageSize);

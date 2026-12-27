@@ -70,6 +70,16 @@ All notable changes to Bitkey are recorded here. Version history before
   (ML-KEM-1024 + P-384 + XAES-256-GCM) signed with ML-DSA-87; the Worker
   holds only backup public keys, and recovery private keys stay offline
   with the operator.
+- Remote backups gained an optional inner encryption layer:
+  `BACKUP_ENCRYPTION_KEY` (another independent random 32-byte value in
+  standard Base64, set as a Secret) XAES-256-GCM-encrypts the backup
+  inside the outer recovery-key layer, so a restore uploads only
+  ciphertext and plaintext never crosses the network. Unset keeps
+  single-layer backups (restore uploads the plaintext archive, with a
+  warning); once inner-layer backups exist the key is permanent —
+  losing it makes them unrestorable. It is distinct from
+  `BACKUP_SETTINGS_ENCRYPTION_KEY`, which encrypts the stored
+  WebDAV/S3 destination credentials.
 - Security audit fixes across authentication, session handling, backup
   import/export, sync, Sends, attachments and the web vault, each with
   regression tests in `scripts/`.

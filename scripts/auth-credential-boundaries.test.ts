@@ -27,10 +27,10 @@ test('all six signed-token verifiers enforce issuer, audience, purpose, lifetime
   const now = Math.floor(Date.now() / 1000);
   const tokens = await Promise.all([
     jwt.createJWT({ sub: 'owner', email: 'owner@example.test', name: null, sstamp: 'stamp' }, secret),
-    jwt.createFileDownloadToken('cipher', 'attachment', secret),
-    jwt.createAttachmentUploadToken('owner', 'cipher', 'attachment', secret),
+    jwt.createFileDownloadToken('cipher', 'attachment', secret, 'stamp'),
+    jwt.createAttachmentUploadToken('owner', 'cipher', 'attachment', secret, 'stamp'),
     jwt.createSendFileDownloadToken('send', 'file', secret),
-    jwt.createSendFileUploadToken('owner', 'send', 'file', secret),
+    jwt.createSendFileUploadToken('owner', 'send', 'file', secret, 'stamp'),
     jwt.createSendAccessToken('send', secret),
   ]);
   for (const [index, verify] of verifiers.entries()) {

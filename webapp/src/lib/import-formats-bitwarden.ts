@@ -98,6 +98,51 @@ function isEmptyImportFido2(credential: unknown): boolean {
     .every((value) => value == null || (typeof value === 'string' && !value.trim()));
 }
 
+// deep115440 batch5: a Passkey missing credentialId/keyValue/rpId is
+// an unusable shell (the server skips the whole item for it on the
+// raw route, and Web import used to store the shell). Drop just
+// that credential and count it as a dropped Passkey.
+function isIncompleteImportFido2(credential: unknown): boolean {
+  if (!credential || typeof credential !== 'object' || Array.isArray(credential)) return true;
+  const row = credential as Record<string, unknown>;
+  return !txt(row.credentialId) || !txt(row.keyValue) || !txt(row.rpId);
+}
+
+const IMPORT_FIDO2_KNOWN_KEYS = new Set([
+  'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId',
+  'counter', 'discoverable', 'userHandle', 'userName', 'rpName',
+  'userDisplayName', 'creationDate',
+]);
+
+function isMalformedImportDate(value: unknown): boolean {
+  if (value == null || value === '') return false;
+  return typeof value !== 'string' || Number.isNaN(Date.parse(value));
+}
+
+// Unknown credential keys and malformed FIDO2/history dates are
+// dropped/nulled downstream; count and name them instead of
+// silently turning a bad date into "now" or losing the key.
+function countFido2AndHistoryIssues(
+  fidoRaw: Array<Record<string, unknown>> | null,
+  historyRaw: Array<{ password?: string | null; lastUsedDate?: string | null }> | null,
+  note: (label: string, count: number) => void
+): void {
+  let unknownKeys = 0;
+  let malformedDates = 0;
+  for (const credential of fidoRaw || []) {
+    for (const [key, value] of Object.entries(credential)) {
+      if (!IMPORT_FIDO2_KNOWN_KEYS.has(key)
+        && value != null && value !== '' && value !== false) unknownKeys += 1;
+    }
+    if (isMalformedImportDate(credential.creationDate)) malformedDates += 1;
+  }
+  for (const entry of historyRaw || []) {
+    if (isMalformedImportDate(entry?.lastUsedDate)) malformedDates += 1;
+  }
+  if (unknownKeys) note('unknown Passkey credential fields (not imported)', unknownKeys);
+  if (malformedDates) note('malformed Passkey/password-history dates (ignored)', malformedDates);
+}
+
 // Vault caps (cipherMaxFields / cipherMaxUris): the server skips a
 // whole item whose fields/uris exceed them, so import truncates to
 // the cap and counts the excess for the summary warning (reusing
@@ -244,6 +289,10 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   let droppedUriCount = 0;
   let extraCollectionCount = 0;
   let skippedRelationshipCount = 0;
+  const issueSections = new Map<string, number>();
+  const noteIssue = (label: string, count = 1) => {
+    if (count > 0) issueSections.set(label, (issueSections.get(label) || 0) + count);
+  };
   for (const item of itemsRaw) {
     // deep1320: non-object entries are skipped and counted, never
     // imported as an empty 'Untitled' cipher.
@@ -254,14 +303,43 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     // Vault caps (cipherMaxFido2Credentials / cipherMaxPasswordHistory):
     // excess entries are counted for the summary warning instead of
     // being silently truncated downstream or failing the whole import.
-    const fidoRaw = Array.isArray(item?.login?.fido2Credentials)
+    // deep115440 batch5: a non-array nested collection used to
+    // become null silently; count and name each one.
+    if (item?.login?.fido2Credentials != null && !Array.isArray(item.login.fido2Credentials)) {
+      noteIssue('login.fido2Credentials (not a list; Passkeys not imported)');
+    }
+    if (item?.passwordHistory != null && !Array.isArray(item.passwordHistory)) {
+      noteIssue('passwordHistory (not a list; history not imported)');
+    }
+    if (item?.fields != null && !Array.isArray(item.fields)) {
+      noteIssue('fields (not a list; custom fields not imported)');
+    }
+    if (item?.login?.uris != null && !Array.isArray(item.login.uris)) {
+      noteIssue('login.uris (not a list; URIs not imported)');
+    }
+    if (item?.collectionIds != null && !Array.isArray(item.collectionIds)) {
+      noteIssue('collectionIds (not a list; collections not imported)');
+    }
+    // Organization ownership with no collection to convert into a
+    // folder is stripped below; count it instead of silently
+    // making the item personal.
+    if (txt(item?.organizationId)
+      && !(Array.isArray(item?.collectionIds) && item.collectionIds.some((id) => txt(id)))) {
+      noteIssue('organization assignment without collections (item imported as personal)');
+    }
+    const fidoAll = Array.isArray(item?.login?.fido2Credentials)
       ? item.login.fido2Credentials.filter((x) => !isEmptyImportFido2(x))
       : null;
+    const fidoRaw = fidoAll
+      ? fidoAll.filter((x) => !isIncompleteImportFido2(x))
+      : null;
+    if (fidoAll && fidoRaw) droppedPasskeyCount += fidoAll.length - fidoRaw.length;
     if (fidoRaw && fidoRaw.length > 50) droppedPasskeyCount += fidoRaw.length - 50;
     const historyRaw = Array.isArray(item?.passwordHistory)
       ? item.passwordHistory.filter((x) => !!x?.password)
       : null;
     if (historyRaw && historyRaw.length > 100) droppedHistoryCount += historyRaw.length - 100;
+    countFido2AndHistoryIssues(fidoRaw, historyRaw, noteIssue);
     const fieldsRaw = Array.isArray(item?.fields)
       ? item.fields.filter((x) => !isEmptyImportField(x))
       : null;
@@ -383,6 +461,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
 
   const unknownSections = unknownTopSections(parsed);
   const unknownSectionCount = unknownSections.reduce((sum, section) => sum + section.count, 0);
+  const issueCount = [...issueSections.values()].reduce((sum, count) => sum + count, 0);
   return {
     ciphers,
     folders,
@@ -392,10 +471,10 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     droppedPasskeyCount,
     droppedHistoryCount,
     skippedRelationshipCount,
-    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount > 0
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount + issueCount > 0
       ? {
           unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount
-            + unknownSectionCount,
+            + unknownSectionCount + issueCount,
           ...(extraCollectionCount > 0 ? { additionalGroupingCount: extraCollectionCount } : {}),
           unsupportedSections: [
             ...(extraCollectionCount > 0
@@ -403,6 +482,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
               : []),
             ...truncatedSections(droppedFieldCount, droppedUriCount),
             ...unknownSections.map((section) => section.name),
+            ...issueSections.keys(),
           ],
         }
       : {}),
@@ -447,6 +527,10 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   let droppedHistoryCount = 0;
   let droppedFieldCount = 0;
   let droppedUriCount = 0;
+  const issueSections = new Map<string, number>();
+  const noteIssue = (label: string, count = 1) => {
+    if (count > 0) issueSections.set(label, (issueSections.get(label) || 0) + count);
+  };
   // deep1320: non-object entries are skipped and counted; folder
   // relationships below remap through keptIndexByRawIndex.
   const keptIndexByRawIndex = new Map<number, number>();
@@ -465,6 +549,13 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     // exactly like the plaintext path — leading blanks must not
     // push real entries past the cap (EncString values are
     // non-empty strings, so the same emptiness checks apply).
+    // deep115440 batch5: non-array nested collections are nulled
+    // and counted here instead of riding to the server, which
+    // would skip the whole item for them.
+    if (cipher.fields != null && !Array.isArray(cipher.fields)) {
+      noteIssue('fields (not a list; custom fields not imported)');
+      cipher.fields = null;
+    }
     if (Array.isArray(cipher.fields)) {
       const kept = cipher.fields.filter((field) => !isEmptyImportField(field));
       if (kept.length > MAX_IMPORT_FIELDS) {
@@ -473,6 +564,10 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       cipher.fields = kept.slice(0, MAX_IMPORT_FIELDS);
     }
     const loginPatch: Record<string, unknown> = {};
+    if (login && login.uris != null && !Array.isArray(login.uris)) {
+      noteIssue('login.uris (not a list; URIs not imported)');
+      loginPatch.uris = null;
+    }
     if (login && Array.isArray(login.uris)) {
       const kept = login.uris.filter((uri) => !isEmptyImportUri(uri));
       if (kept.length > MAX_IMPORT_URIS) {
@@ -480,21 +575,44 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       }
       loginPatch.uris = kept.slice(0, MAX_IMPORT_URIS);
     }
+    if (login && login.fido2Credentials != null && !Array.isArray(login.fido2Credentials)) {
+      noteIssue('login.fido2Credentials (not a list; Passkeys not imported)');
+      loginPatch.fido2Credentials = null;
+    }
+    let keptFido: Array<Record<string, unknown>> | null = null;
     if (login && Array.isArray(login.fido2Credentials)) {
-      const kept = login.fido2Credentials.filter((cred) => !isEmptyImportFido2(cred));
+      const nonEmpty = login.fido2Credentials.filter((cred) => !isEmptyImportFido2(cred));
+      const kept = nonEmpty.filter((cred) => !isIncompleteImportFido2(cred));
+      droppedPasskeyCount += nonEmpty.length - kept.length;
       if (kept.length > 50) {
         droppedPasskeyCount += kept.length - 50;
       }
-      loginPatch.fido2Credentials = kept.slice(0, 50);
+      keptFido = kept.slice(0, 50) as Array<Record<string, unknown>>;
+      loginPatch.fido2Credentials = keptFido;
     }
     if (login && Object.keys(loginPatch).length) cipher.login = { ...login, ...loginPatch };
+    if (cipher.passwordHistory != null && !Array.isArray(cipher.passwordHistory)) {
+      noteIssue('passwordHistory (not a list; history not imported)');
+      cipher.passwordHistory = null;
+    }
+    let keptHistory: Array<{ password?: string | null; lastUsedDate?: string | null }> | null = null;
     if (Array.isArray(cipher.passwordHistory)) {
       const kept = cipher.passwordHistory.filter(
         (entry) => !!(entry as { password?: unknown } | null)?.password);
       if (kept.length > 100) {
         droppedHistoryCount += kept.length - 100;
       }
-      cipher.passwordHistory = kept.slice(0, 100);
+      keptHistory = kept.slice(0, 100) as Array<{ password?: string | null; lastUsedDate?: string | null }>;
+      cipher.passwordHistory = keptHistory;
+    }
+    countFido2AndHistoryIssues(keptFido, keptHistory, noteIssue);
+    if (cipher.collectionIds != null && !Array.isArray(cipher.collectionIds)) {
+      noteIssue('collectionIds (not a list; collections not imported)');
+    }
+    if (txt(cipher.organizationId)
+      && !(Array.isArray(cipher.collectionIds)
+        && cipher.collectionIds.some((id) => txt(id)))) {
+      noteIssue('organization assignment without collections (item imported as personal)');
     }
     cipher.organizationId = null;
     cipher.collectionIds = null;
@@ -528,6 +646,7 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   }
   const unknownSections = unknownTopSections(raw);
   const unknownSectionCount = unknownSections.reduce((sum, section) => sum + section.count, 0);
+  const issueCount = [...issueSections.values()].reduce((sum, count) => sum + count, 0);
   return {
     ciphers,
     folders,
@@ -537,14 +656,15 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     droppedPasskeyCount,
     droppedHistoryCount,
     skippedRelationshipCount,
-    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount > 0
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount + issueCount > 0
       ? {
           unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount
-            + unknownSectionCount,
+            + unknownSectionCount + issueCount,
           unsupportedSections: [
             ...(extraCollectionCount > 0 ? ['additional collections'] : []),
             ...truncatedSections(droppedFieldCount, droppedUriCount),
             ...unknownSections.map((section) => section.name),
+            ...issueSections.keys(),
           ],
         }
       : {}),

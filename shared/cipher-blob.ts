@@ -138,3 +138,31 @@ export function parseSealedCipherBlob(data: unknown, key: unknown): SealedCipher
     return null;
   }
 }
+
+// deep115440 H-L1: write-path canonical spelling. Validation alone
+// let the submitted raw string persist verbatim, so one sealed blob
+// could be stored under many spellings — reordered keys, pretty
+// whitespace, \uXXXX-escaped keys/values, format_version written
+// 1.0 — slipping past byte-equality dedupe/change checks and
+// bloating storage/sync/backups. A newly written blob is therefore
+// re-serialized in producer order after validation; what is stored
+// is byte-identical to what the real producer writes. Exactly the
+// three fields, no duplicates (same bar as the write checks this
+// replaces). Reads and verbatim echoes of a stored row never pass
+// through here, so legacy rows stay readable/editable. Exported for
+// the import write path to adopt the same canonicalization.
+export function canonicalizeSealedCipherBlob(data: unknown, key: unknown): string | null {
+  const blob = parseSealedCipherBlob(data, key);
+  if (!blob) return null;
+  if (sealedCipherBlobHasDuplicateTopLevelKeys(data)) return null;
+  try {
+    if (Object.keys(JSON.parse(data as string)).length !== 3) return null;
+  } catch {
+    return null;
+  }
+  return JSON.stringify({
+    format_version: 1,
+    wrapped_cek: blob.wrapped_cek,
+    envelope: blob.envelope,
+  });
+}

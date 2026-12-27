@@ -87,8 +87,10 @@ test('lease checkpoints: delete before removal, export before bytes', () => {
 test('both heartbeat sites record loss instead of swallowing it', () => {
   for (const [name, source] of [['backup', backupHandler], ['index', indexSource]] as const) {
     assert.match(source, /let leaseLost = false;/, name);
-    assert.match(source, /if \(!touchResponse\.ok\) leaseLost = true;/, name);
-    assert.match(source, /\.catch\(\(\) => \{ leaseLost = true; \}\);/, name);
+    assert.match(source, /let heartbeatSeq = 0;/, name);
+    assert.match(source, /const seq = \+\+heartbeatSeq;/, name);
+    assert.match(source, /if \(seq === heartbeatSeq\) leaseLost = !touchResponse\.ok;/, name);
+    assert.match(source, /\.catch\(\(\) => \{ if \(seq === heartbeatSeq\) leaseLost = true; \}\);/, name);
     assert.match(source, /release\.assertLeaseHeld = \(\) => \{/, name);
     assert.doesNotMatch(
       source,

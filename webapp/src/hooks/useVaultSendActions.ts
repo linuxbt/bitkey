@@ -1905,6 +1905,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         if (damagedUnusedFolders > 0) {
           onNotify('warning', t('txt_export_damaged_unused_folders', { count: damagedUnusedFolders }));
         }
+        // deep115440 batch6: report the downloaded file size so
+        // ImportPage can warn when it exceeds the import limit
+        // for this format (the warning was dead without it).
+        return { byteLength: result.bytes.byteLength };
       },
       downloadingAttachmentKey,
       attachmentDownloadPercent,

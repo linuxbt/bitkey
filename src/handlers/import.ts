@@ -6,8 +6,8 @@ import { exceedsVaultDataQuota, exceedsVaultRowQuota, getUserVaultDataBytes, VAU
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
-import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from '../../shared/cipher-blob';
-import { isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { canonicalizeSealedCipherBlob } from '../../shared/cipher-blob';
+import { cipherPayloadShapeError, isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
 import { isCanonicalEncString } from '../utils/canonical-base64';
@@ -349,11 +349,20 @@ async function findExistingImportRows(
 const IMPORT_TOP_LEVEL_KEYS = new Set([
   'folders', 'Folders', 'ciphers', 'Ciphers',
   'folderRelationships', 'FolderRelationships',
+  // Known metadata official clients may carry; it holds no vault
+  // content, so it is exempt from the unknown-field refusal.
+  'object', 'Object',
 ]);
 function isNonEmptyImportCollection(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (isPlainRecord(value)) return Object.keys(value).length > 0;
-  return false;
+  // deep115440 batch5: a non-empty unknown scalar (a count, a
+  // note, a flag for a section this endpoint cannot honor) used
+  // to vanish silently; refuse it like an unknown collection.
+  // Empty markers (null/false/0/'') carry nothing to lose.
+  if (typeof value === 'string') return value.trim() !== '';
+  if (typeof value === 'number') return value !== 0;
+  return value === true;
 }
 const IMPORT_ITEM_KNOWN_KEYS = new Set([
   'id', 'Id', 'object', 'Object', 'organizationId', 'OrganizationId',
@@ -467,6 +476,17 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // Checked before the idempotency hash below hashes the whole array.
   if (folderRelationships.length > LIMITS.performance.importItemLimit) {
     return errorResponse(`Import exceeds maximum of ${LIMITS.performance.importItemLimit} folder relationships`, 400);
+  }
+
+  // deep115440 batch8: shape-check every cipher BEFORE the
+  // idempotency hash below JSON.stringifies the whole array — a
+  // cipher nested thousands of levels deep overflowed the stack
+  // inside stringify (500) before any per-item check could refuse
+  // it. cipherPayloadShapeError is iterative and depth/field
+  // capped, so it rejects the payload as a plain 400 instead.
+  for (const cipher of ciphers) {
+    const shapeError = cipherPayloadShapeError(cipher);
+    if (shapeError) return errorResponse(shapeError, 400);
   }
 
   const idempotencyKeyHeader = (request.headers.get('Idempotency-Key') || '').trim();
@@ -983,10 +1003,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // top-level keys collapse under JSON.parse, so they are
     // rejected here too (a sealed-only item then skips below; a
     // named item imports without the damaged sealed payload).
-    const sealedData = parseSealedCipherBlob(importedData, key)
-      && !sealedCipherBlobHasDuplicateTopLevelKeys(importedData)
-      && Object.keys(JSON.parse(importedData as string)).length === 3
-      ? importedData as string : null;
+    // deep115440 batch6: canonicalizeSealedCipherBlob applies that
+    // same validation (parse + duplicate keys + exactly three
+    // fields) and returns the producer-order re-serialization, so
+    // the imported row stores the canonical string instead of the
+    // submitted respelling; null keeps the skip/count semantics
+    // below unchanged.
+    const sealedData = canonicalizeSealedCipherBlob(importedData, key);
     // Client import: sealed shape the official client mangled, but
     // complete outer fields present — import the outer item instead
     // of dropping it (Web import keeps the sealed shape intact).

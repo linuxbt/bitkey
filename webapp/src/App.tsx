@@ -31,7 +31,7 @@ import { clearAuditLogs, getAuditLogSettings, listAdminInvites, listAdminUsers, 
 import { getDomainRules, saveDomainRules } from '@/lib/api/domains';
 import { getSendById, getSends } from '@/lib/api/send';
 import { clearRotatedRecoveryCode } from '@/lib/api/shared';
-import { getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
+import { clearRepairScanCache, getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
 import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveIncrementalVaultCoreSnapshot } from '@/lib/api/vault-sync';
 import { isOwnNotificationContext } from '@/lib/notification-context';
 import {
@@ -348,7 +348,6 @@ export default function App() {
   const offlineHealInFlightRef = useRef(false);
   const vaultCoreQueryErrorRef = useRef(false);
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
-  const uriChecksumRepairAttemptRef = useRef<string>('');
   const pendingVaultCoreQueryRefreshRef = useRef<Promise<{ data?: VaultCoreSnapshot } | unknown> | null>(null);
   const pendingVaultCoreRefreshRef = useRef<Promise<unknown> | null>(null);
   const notificationRefreshTimerRef = useRef<number | null>(null);
@@ -1181,6 +1180,10 @@ export default function App() {
     clearPasswordSecurityCache();
     clearBackupAndGeneratorCaches();
     clearWebsiteIconCache();
+    // deep115440 batch9: the repair-scan cache (cipher ids +
+    // revision stamps) must not outlive the lock; the next unlock
+    // re-scans from scratch.
+    clearRepairScanCache();
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('lock');
     // Drop any pending confirm (its closure may capture entered passwords,
     // e.g. change-master-password) and the disable-TOTP dialog so neither
@@ -1236,6 +1239,7 @@ export default function App() {
       () => clearPasswordSecurityCache(),
       () => clearBackupAndGeneratorCaches(),
       () => clearWebsiteIconCache(),
+      () => clearRepairScanCache(),
     ]) {
       try { cleanup(); } catch { /* keep cleaning up */ }
     }
@@ -1710,11 +1714,6 @@ export default function App() {
   }, [phase, vaultInitialDecryptDone, isAdmin]);
 
   useEffect(() => {
-    if (session?.accessToken) return;
-    uriChecksumRepairAttemptRef.current = '';
-  }, [session?.accessToken]);
-
-  useEffect(() => {
     if (IS_DEMO_MODE) return;
     if (!session?.symEncKey || !session?.symMacKey) {
       setDecryptedFolders([]);
@@ -1753,26 +1752,28 @@ export default function App() {
         setDecryptedCiphers(result.ciphers);
         setVaultInitialDecryptDone(true);
         if (!session.accessToken) return;
-        const repairKey = `${session.accessToken}:${encryptedCiphers.map((cipher) => `${cipher.id}:${cipher.revisionDate || ''}`).join(',')}`;
-        if (uriChecksumRepairAttemptRef.current !== repairKey) {
-          uriChecksumRepairAttemptRef.current = repairKey;
-          void repairCipherKeyMismatches(authedFetch, session, result.ciphers)
-            .then(async (keyMismatchCount) => {
-              if (keyMismatchCount > 0) {
-                await invalidateVaultCoreSyncSnapshot(vaultCacheKey);
-                void refetchVaultCoreData();
-                return;
-              }
-              const uriChecksumCount = await repairCipherUriChecksums(authedFetch, session, result.ciphers);
-              if (uriChecksumCount > 0) {
-                await invalidateVaultCoreSyncSnapshot(vaultCacheKey);
-                void refetchVaultCoreData();
-              }
-            })
-            .catch(() => {
-              // Best-effort compatibility repair must not interrupt normal vault loading.
-            });
-        }
+        // deep115440 batch9: the repair scans cache already-scanned
+        // ciphers module-side (vaultCacheKey + id:revisionDate), so
+        // re-running the chain after every decrypt only scans new or
+        // changed ciphers instead of the whole vault whenever any
+        // single cipher (or the access token) changed. Cleared on
+        // lock/logout.
+        void repairCipherKeyMismatches(authedFetch, session, result.ciphers, vaultCacheKey)
+          .then(async (keyMismatchCount) => {
+            if (keyMismatchCount > 0) {
+              await invalidateVaultCoreSyncSnapshot(vaultCacheKey);
+              void refetchVaultCoreData();
+              return;
+            }
+            const uriChecksumCount = await repairCipherUriChecksums(authedFetch, session, result.ciphers, vaultCacheKey);
+            if (uriChecksumCount > 0) {
+              await invalidateVaultCoreSyncSnapshot(vaultCacheKey);
+              void refetchVaultCoreData();
+            }
+          })
+          .catch(() => {
+            // Best-effort compatibility repair must not interrupt normal vault loading.
+          });
       } catch (error) {
         if (!active) return;
         const message = error instanceof Error ? error.message : t('txt_decrypt_failed_2');

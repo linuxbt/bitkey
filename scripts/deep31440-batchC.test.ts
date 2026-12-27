@@ -286,7 +286,7 @@ test('deep31440 attachments: size mismatch does not burn download token', async 
     "INSERT INTO attachments(id,cipher_id,file_name,size,size_name,key,upload_pending) VALUES('att1','cipher1',?,5,'5 B',?,0)"
   ).run(enc(2), enc(3));
   const token = await createFileDownloadToken(
-    'cipher1', 'att1', (f.env as any).JWT_SECRET);
+    'cipher1', 'att1', (f.env as any).JWT_SECRET, 'stamp');
   const env = {
     ...f.env,
     ATTACHMENTS: {

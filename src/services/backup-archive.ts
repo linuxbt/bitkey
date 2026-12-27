@@ -598,18 +598,24 @@ function readArchiveExportedAt(bytes: Uint8Array): {
       (name) => { if (name === 'db.enc') encryptedV4 = true; }
     );
     const decoder = new TextDecoder();
+    // deep115440: assertManifestShape caps exportedAt at 64 chars
+    // on the import path, so a longer value can never restore.
+    // Inspect treats it as missing (null + stale) instead of
+    // showing/confirming a timestamp the restore then rejects
+    // after step-up/quota. Same rule in webapp backup.ts.
+    const boundedExportedAt = (value: unknown): string | null =>
+      typeof value === 'string' && value.length <= 64 && value.trim()
+        ? value.trim()
+        : null;
     if (files['manifest.json']) {
       const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as { exportedAt?: unknown };
-      if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
-        manifestExportedAt = manifest.exportedAt.trim();
-      }
+      manifestExportedAt = boundedExportedAt(manifest?.exportedAt);
     }
     if (files['signature.json']) {
       const signature = JSON.parse(decoder.decode(files['signature.json'])) as {
         signedFields?: { exportedAt?: unknown };
       };
-      const value = signature?.signedFields?.exportedAt;
-      if (typeof value === 'string' && value.trim()) signedExportedAt = value.trim();
+      signedExportedAt = boundedExportedAt(signature?.signedFields?.exportedAt);
     }
   } catch {
     // Not a readable archive: exportedAt stays null and stale=true so the
@@ -642,7 +648,24 @@ export function readBackupArchiveManifest(bytes: Uint8Array): BackupManifest | n
   try {
     const files = unzipBackupArchiveEntries(bytes, { 'manifest.json': MAX_BACKUP_MANIFEST_BYTES });
     if (!files['manifest.json']) return null;
-    return JSON.parse(new TextDecoder().decode(files['manifest.json'])) as BackupManifest;
+    const parsed = JSON.parse(new TextDecoder().decode(files['manifest.json'])) as unknown;
+    // deep115440: inspect-time read of an untrusted manifest — a
+    // non-object manifest is unreadable, and a malformed
+    // attachmentBlobs (non-array, or null/scalar entries) degrades
+    // to the well-formed entries instead of throwing in the
+    // inspect handler and 409-ing the whole inspection. The
+    // restore/import parse still rejects the shape authoritatively
+    // (assertManifestAttachmentBlobsShape); this only keeps the
+    // advisory counts computable.
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const manifest = parsed as BackupManifest;
+    if (manifest.attachmentBlobs !== undefined) {
+      manifest.attachmentBlobs = Array.isArray(manifest.attachmentBlobs)
+        ? manifest.attachmentBlobs.filter(
+          (blob) => !!blob && typeof blob === 'object' && !Array.isArray(blob))
+        : [];
+    }
+    return manifest;
   } catch {
     return null;
   }

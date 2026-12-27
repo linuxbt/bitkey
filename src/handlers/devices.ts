@@ -154,29 +154,33 @@ async function hasTrustMaterialTargets(
 // now requires that no trust material actually remains for the
 // named devices; residue is a 409 retry. A target that vanished
 // concurrently has no residue and stays an idempotent success.
-async function hasRemainingTrustMaterial(
+// Exported for regression tests (deep115440 bind-count check).
+export async function hasRemainingTrustMaterial(
   env: Env,
   userId: string,
   deviceIdentifiers: string[]
 ): Promise<boolean> {
   if (!deviceIdentifiers.length) return false;
-  const placeholders = deviceIdentifiers.map(() => '?').join(', ');
+  // deep115440: identifiers ride one json_each bind — a 100-device
+  // residue check binds userId + JSON only, never one D1 variable
+  // per device.
+  const identifiersJson = JSON.stringify(deviceIdentifiers);
   const keys = await env.DB
     .prepare(
       'SELECT 1 AS found FROM devices WHERE user_id = ? ' +
-      `AND device_identifier IN (${placeholders}) ` +
+      'AND device_identifier IN (SELECT value FROM json_each(?)) ' +
       'AND (encrypted_user_key IS NOT NULL OR encrypted_public_key IS NOT NULL ' +
       'OR encrypted_private_key IS NOT NULL) LIMIT 1'
     )
-    .bind(userId, ...deviceIdentifiers)
+    .bind(userId, identifiersJson)
     .first<{ found: number }>();
   if (keys) return true;
   const tokens = await env.DB
     .prepare(
       'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ? ' +
-      `AND device_identifier IN (${placeholders}) LIMIT 1`
+      'AND device_identifier IN (SELECT value FROM json_each(?)) LIMIT 1'
     )
-    .bind(userId, ...deviceIdentifiers)
+    .bind(userId, identifiersJson)
     .first<{ found: number }>();
   return !!tokens;
 }
@@ -184,21 +188,28 @@ async function hasRemainingTrustMaterial(
 // deep5520: precise remember-token residue check for the revoke
 // paths (the summary-page precheck cannot prove absence for one
 // device when the page is full, so it must not decide success).
-async function hasRemainingTrustedTokens(
+// Exported for regression tests (deep115440 bind-count check).
+export async function hasRemainingTrustedTokens(
   env: Env,
   userId: string,
   deviceIdentifiers?: string[]
 ): Promise<boolean> {
   if (deviceIdentifiers && !deviceIdentifiers.length) return false;
-  const placeholders = deviceIdentifiers?.map(() => '?').join(', ');
-  const row = await env.DB
-    .prepare(
-      'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ?' +
-      (placeholders ? ` AND device_identifier IN (${placeholders})` : '') +
-      ' LIMIT 1'
-    )
-    .bind(userId, ...(deviceIdentifiers || []))
-    .first<{ found: number }>();
+  // deep115440: json_each bind, as above — userId + JSON only.
+  const row = deviceIdentifiers
+    ? await env.DB
+      .prepare(
+        'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ?' +
+        ' AND device_identifier IN (SELECT value FROM json_each(?)) LIMIT 1'
+      )
+      .bind(userId, JSON.stringify(deviceIdentifiers))
+      .first<{ found: number }>()
+    : await env.DB
+      .prepare(
+        'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ? LIMIT 1'
+      )
+      .bind(userId)
+      .first<{ found: number }>();
   return !!row;
 }
 

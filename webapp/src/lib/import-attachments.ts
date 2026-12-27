@@ -246,7 +246,10 @@ export async function parseNodeWardenAttachmentArray(
         skippedCount += 1;
         continue;
       }
-      totalDecodedBytes += estimatedBytes;
+      // deep115440 batch5: the 256 MiB budget is charged only
+      // after the record validates (decode/size/hash below) — a
+      // corrupt record used to burn budget and starve later
+      // valid attachments.
     }
     try {
       const bytes = isZeroByte ? new Uint8Array(0) : base64ToBytes(base64);
@@ -261,6 +264,7 @@ export async function parseNodeWardenAttachmentArray(
       }
       const actualHash = await sha256HexOfBytes(bytes);
       if (expectedHash && expectedHash !== actualHash) { skippedCount += 1; continue; }
+      totalDecodedBytes += bytes.byteLength;
       const indexRaw = row.cipherIndex;
       const parsedIndex = typeof indexRaw === 'number'
         ? indexRaw

@@ -474,8 +474,15 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
         draft.customFields = draft.customFields.filter((_, index) => index !== totpFieldIndex);
       }
     }
+    // deep115440 batch5: incomplete Passkeys (empty
+    // credentialId/keyValue/rpId) are skipped here too, never
+    // stored as shells; the parsers count them as dropped.
     draft.loginFido2Credentials = Array.isArray(login.fido2Credentials)
-      ? login.fido2Credentials.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+      ? login.fido2Credentials.filter((item): item is Record<string, unknown> =>
+          !!item && typeof item === 'object'
+          && !!asText(item.credentialId).trim()
+          && !!asText(item.keyValue).trim()
+          && !!asText(item.rpId).trim())
       : [];
     draft.loginAutofillOnPageLoad = typeof login.autofillOnPageLoad === 'boolean' ? login.autofillOnPageLoad : null;
     draft.loginHttpAuthenticationEnabled = typeof login.httpAuthenticationEnabled === 'boolean' ? login.httpAuthenticationEnabled : null;
@@ -563,6 +570,19 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
   }
 
   preserveUnmappedImportDraftData(cipher, draft);
+  // deep115440 batch5: preserved unmapped data can push the draft
+  // past the vault caps (200 fields / 100 URIs), which made the
+  // server skip the whole item. Drop only the excess here; the
+  // import page counts it before chunking.
+  const droppedFieldCount = Math.max(0, draft.customFields.length - 200);
+  const droppedUriCount = Math.max(0, draft.loginUris.length - 100);
+  if (droppedFieldCount > 0) draft.customFields = draft.customFields.slice(0, 200);
+  if (droppedUriCount > 0) draft.loginUris = draft.loginUris.slice(0, 100);
+  if (droppedFieldCount + droppedUriCount > 0) {
+    const counts = draft as unknown as Record<string, unknown>;
+    counts.droppedFieldCount = droppedFieldCount;
+    counts.droppedUriCount = droppedUriCount;
+  }
   return draft;
 }
 

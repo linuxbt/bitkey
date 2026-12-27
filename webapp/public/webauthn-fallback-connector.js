@@ -185,11 +185,12 @@
   function normalizeOptions(options) {
     if (!options || typeof options !== "object") throw new Error("Cannot parse data.");
     var copy = safeShallowCopy(options);
-    // deep31440: strip extensions.prf in and out, as the main
-    // connector does; appid and other extensions pass through.
+    // deep31440/deep115440 batch11: extensions allowlisted to
+    // appid only in and out, as the main connector does.
     if (copy.extensions && typeof copy.extensions === "object") {
-      copy.extensions = safeShallowCopy(copy.extensions);
-      delete copy.extensions.prf;
+      copy.extensions = "appid" in copy.extensions
+        ? { appid: copy.extensions.appid }
+        : {};
     }
     copy.challenge = bytesFromBase64Url(copy.challenge);
     // deep2880: align with the main connector — force user
@@ -225,8 +226,8 @@
     var extensionResults = credential.getClientExtensionResults
       ? credential.getClientExtensionResults() : {};
     var extensions = extensionResults && typeof extensionResults === "object"
-      ? safeShallowCopy(extensionResults) : {};
-    delete extensions.prf;
+      && "appid" in extensionResults
+      ? { appid: extensionResults.appid } : {};
     var data = {
       id: credential.id,
       rawId: base64UrlFromBuffer(credential.rawId),

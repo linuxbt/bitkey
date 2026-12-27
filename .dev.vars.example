@@ -22,7 +22,8 @@
 # (temporary, delete after registration), JWT_SECRET,
 # ACCOUNT_ENCRYPTION_KEY, WEBAUTHN_RP_ID (or WEBAUTHN_ALLOWED_ORIGINS),
 # and the SKIP_DEPENDENCY_INSTALL=1 *build* variable (not a runtime
-# variable, so it does not belong in this file) — four remain after
+# variable; listed commented-out at the bottom for completeness) —
+# four remain after
 # registration. Remote backups add three more, all remote-backup
 # only: BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ALLOWED_HOSTS and
 # BACKUP_ENCRYPTION_KEY. The commented optional variables at the
@@ -67,8 +68,9 @@ WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787
 # Optional runtime variables (all commented out = defaults). In
 # production every runtime variable is a Cloudflare Secret, never a
 # plaintext [vars] entry or dashboard Text variable; the only plain
-# variables are the ENABLE_API_KEY / ENABLE_SEND / ENABLE_INVITES
-# *build* variables (Settings > Builds), which do not belong here.
+# variables are the SKIP_DEPENDENCY_INSTALL / ENABLE_API_KEY /
+# ENABLE_SEND / ENABLE_INVITES *build* variables (Settings > Builds),
+# which do not belong here as active entries.
 #
 # Passkey relying-party ID (full host name, no protocol). Unset derives
 # it from WEBAUTHN_ALLOWED_ORIGINS.
@@ -94,3 +96,11 @@ WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787
 # Comma-separated HTTPS Yubico validation endpoints (self-hosted
 # mirrors). Unset uses Yubico's default endpoint.
 # YUBICO_VALIDATION_URLS=https://api.yubico.com/wsapi/2.0/verify
+
+# Build variable (NOT a runtime variable and NOT read from .dev.vars):
+# in Cloudflare Workers Builds (Settings > Builds) set
+# SKIP_DEPENDENCY_INSTALL=1 so dependencies are not installed before
+# the lockfile/registry validation in the build command. Listed here
+# only so the deployment variable count is complete in one place;
+# do not uncomment it in .dev.vars.
+# SKIP_DEPENDENCY_INSTALL=1

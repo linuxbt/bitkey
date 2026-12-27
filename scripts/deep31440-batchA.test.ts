@@ -146,9 +146,10 @@ test('deep31440 A3/A4: connector ancestor click rule and prf stripping', async (
     }));
     assert.deepEqual(data.extensions, { appid: false });
   }
-  // Fallback connector is an IIFE: pin both strip sites in source.
+  // Fallback connector is an IIFE: pin both allowlist sites in source
+  // (deep115440 batch11: appid-only, superseding the prf delete).
   const fallback = read('webapp/public/webauthn-fallback-connector.js');
-  assert.equal(fallback.match(/delete (copy\.)?extensions\.prf;/g)?.length, 2);
+  assert.equal(fallback.match(/"appid" in (copy\.|extensionResults)/g)?.length, 2);
 });
 
 test('deep31440 A5: UpdateKeySet failures share one message', async () => {

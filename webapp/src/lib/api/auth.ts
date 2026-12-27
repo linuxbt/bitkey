@@ -583,10 +583,15 @@ export function createAuthedFetch(
     const method = String(init.method || 'GET').toUpperCase();
     // deep1080: bodies carrying one-time codes / master-password proofs
     // must never be replayed (401-refresh or 5xx retry burns the code).
+    // deep115440 batch11: step-up TOTP, the single-use user-verification
+    // token and the backup-key proof-of-possession pair are one-time
+    // too — a replay after 401/5xx presented a spent proof and failed
+    // (or burned the challenge) instead of surfacing the first result.
     const ONE_TIME_KEYS = ['masterPasswordHash', 'master_password_hash',
       'currentPasswordHash', 'totp', 'otp', 'recoveryCode',
       'twoFactorToken', 'two_factor_token', 'webauthnResponse',
-      'registrationResponse', 'stepUpCode'];
+      'registrationResponse', 'stepUpCode', 'currentTotpToken',
+      'userVerificationToken', 'popChallengeId', 'popResponse'];
     let carriesOneTimeCode = false;
     if (typeof init.body === 'string') {
       try {
@@ -594,6 +599,17 @@ export function createAuthedFetch(
         carriesOneTimeCode = !!parsed && typeof parsed === 'object'
           && ONE_TIME_KEYS.some((key) => key in parsed);
       } catch { /* non-JSON body */ }
+    }
+    // deep115440 batch11: header-carried proofs (backup import rides
+    // master-password hash + step-up in X-NodeWarden-* headers over a
+    // multipart body the JSON scan above cannot see) are one-time the
+    // same way; without this a 401 refresh replayed the import with a
+    // spent TOTP/recovery code.
+    if (!carriesOneTimeCode) {
+      const proofHeaders = new Headers(init.headers || {});
+      carriesOneTimeCode = proofHeaders.has('X-NodeWarden-Master-Password-Hash')
+        || proofHeaders.has('X-NodeWarden-Current-Totp-Token')
+        || proofHeaders.has('X-NodeWarden-Recovery-Code');
     }
     const idempotent = !carriesOneTimeCode
       && (method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE');
@@ -966,6 +982,10 @@ export async function updateProfile(
   }
   const body = await parseJson<Profile>(resp);
   if (!body) throw new Error('Invalid profile');
+  // deep115440 batch11: same account-key anchor check as getProfile —
+  // the PUT response replaces the trusted profile, so a swapped or
+  // stripped anchor in it must not slip past the pin.
+  await verifyProfileAccountKeys(body);
   return body;
 }
 

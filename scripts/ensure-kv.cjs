@@ -29,8 +29,9 @@
  * deploy proceed unpinned.
  *
  * Usage: node scripts/ensure-kv.cjs <config-path>
- * The config path is required and must name a gitignored local
- * copy (wrangler.deploy.toml on the `npm run deploy` path,
+ * The config path is required and its basename is allowlisted
+ * (case-insensitively) to a gitignored local copy
+ * (wrangler.deploy.toml on the `npm run deploy` path,
  * wrangler.my.toml for `npm run deploy:local`): with no argument
  * this script used to default to the tracked wrangler.kv.toml
  * template and pin the production KV id straight into it, and an
@@ -64,9 +65,9 @@ if (cliArgs.length > 1 || (cliArgs.length === 1 && !String(cliArgs[0]).trim())
     'use wrangler.deploy.toml via `npm run deploy` or wrangler.my.toml via `npm run deploy:local`)');
 }
 const CONFIG = path.resolve(REPO_ROOT, cliArgs[0] || 'wrangler.deploy.toml');
-// deep1080: config path is confined to a .toml file in the repo root;
+// deep1080: config path is confined to a file in the repo root;
 // an argument must not point the pin-write elsewhere.
-if (path.dirname(CONFIG) !== REPO_ROOT || !CONFIG.endsWith('.toml')) {
+if (path.dirname(CONFIG) !== REPO_ROOT) {
   throw new Error('[ensure-kv] config path must be a .toml file in the repository root');
 }
 const CONFIG_NAME = path.basename(CONFIG);
@@ -74,11 +75,20 @@ const CONFIG_NAME = path.basename(CONFIG);
 // however the path was spelled (./wrangler.kv.toml, an absolute
 // path into the repo root, ...). Production IDs belong in the
 // gitignored wrangler.deploy.toml / wrangler.my.toml copies.
-if (CONFIG_NAME === 'wrangler.toml' || CONFIG_NAME === 'wrangler.kv.toml') {
+// deep115440 batch3: that denylist only named the two templates,
+// so any other repo-root .toml (wrangler.prod.toml, a renamed
+// template copy, ...) still received the production KV id — and
+// a renamed copy is not covered by the gitignore anchors for the
+// two known names. The basename is therefore allowlisted to
+// exactly the two gitignored copies, case-insensitively (on a
+// case-insensitive filesystem WRANGLER.MY.TOML is the same file,
+// and the tracked templates stay refused under any spelling).
+const ALLOWED_CONFIG_NAMES = new Set(['wrangler.deploy.toml', 'wrangler.my.toml']);
+if (!ALLOWED_CONFIG_NAMES.has(CONFIG_NAME.toLowerCase())) {
   throw new Error(
-    `[ensure-kv] refusing to pin the KV id into the tracked template ${CONFIG_NAME}; ` +
-    'deploy with `npm run deploy` (wrangler.deploy.toml) or copy it to the gitignored ' +
-    'wrangler.my.toml and use `npm run deploy:local`');
+    `[ensure-kv] refusing to pin the KV id into ${CONFIG_NAME}; ` +
+    'the config basename must be wrangler.deploy.toml (`npm run deploy`) or the ' +
+    'gitignored wrangler.my.toml (`npm run deploy:local`)');
 }
 const BINDING = 'ATTACHMENTS_KV';
 const R2_BINDING = 'ATTACHMENTS';

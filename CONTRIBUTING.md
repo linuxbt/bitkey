@@ -10,7 +10,8 @@ so please keep changes focused and check the related parts of the project.
 ## Local Development
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
+node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Replace every dummy value in .dev.vars with a local throwaway one.

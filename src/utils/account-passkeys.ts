@@ -313,11 +313,21 @@ function boundedWebAuthnString(value: unknown, maxLength: number): string | null
 
 function normalizeClientExtensionResults(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  try {
-    return JSON.stringify(value).length <= 16384 ? value as Record<string, unknown> : {};
-  } catch {
-    return {};
+  // deep115440 batch11: allowlist, not pass-through — only the
+  // appid boolean (U2F appId verification) and the prf enabled
+  // flag survive. PRF results are key material and largeBlob
+  // blobs are authenticator storage; neither belongs in a
+  // server-bound response, and arbitrary extension payloads must
+  // not ride into the verifier/storage.
+  const input = value as Record<string, unknown>;
+  const normalized: Record<string, unknown> = {};
+  if (typeof input.appid === 'boolean') normalized.appid = input.appid;
+  const prf = input.prf;
+  if (prf && typeof prf === 'object' && !Array.isArray(prf)
+    && typeof (prf as Record<string, unknown>).enabled === 'boolean') {
+    normalized.prf = { enabled: (prf as Record<string, unknown>).enabled };
   }
+  return normalized;
 }
 
 function normalizeAuthenticatorAttachment(value: unknown): string | undefined {

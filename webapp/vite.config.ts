@@ -1276,6 +1276,66 @@ export default defineConfig(({ mode }) => {
           '**/*backup*credential*.txt',
           '**/*backup*credential*.env',
           '**/wrangler.my.toml.*',
+          // deep115440 batch3: mirror the deep55440 G2 .gitignore
+          // shapes the deny list had not caught up with —
+          // conf/cfg/ini sensitive names, plain csv/tsv dumps,
+          // pdf/docx/jsonl/ndjson documents, bare zst/xz/bz2
+          // archives, tfplan, .azure/.cloudflared credential
+          // dirs, keychain/mobileprovision, and camelCase
+          // sensitive names (backupCredentials, vaultExport,
+          // apiKey, ...) across the data extensions. Brace
+          // groups are picomatch expansion of the exact
+          // stem/extension sets in .gitignore G2a-G2f (Vite
+          // compiles fs.deny with picomatch, nocase + dot), so
+          // coverage matches MUST_IGNORE in
+          // validate-supply-chain.mjs without 400 extra lines.
+          // Every pattern is scoped to a data/config extension,
+          // so no frontend asset (.ts/.tsx/.css/.html/.js) is
+          // denied. my-vault.json is also named explicitly.
+          '**/*[Cc]redential*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,zst,xz,bz2,json,txt,yaml,yml,toml,xml}',
+          '**/*[Tt]oken*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Ss]ecret*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Aa]uth*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Ss]ession*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Cc]ookie*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Pp]assword*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Vv]ault*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,zst,xz,bz2,json,txt,yaml,yml,toml,xml}',
+          '**/*[Bb]ackup*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,zst,xz,bz2,json,txt,yaml,yml,toml,xml}',
+          '**/*[Ee]xport*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,zst,xz,bz2,json,txt,yaml,yml,toml,xml}',
+          '**/*[Aa]uthenticator*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Mm]nemonic*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*[Rr]ecovery*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Tt]otp*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*TOTP*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*api-key*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*api_key*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*private-key*.{conf,cfg,ini,csv,tsv,yaml,yml,toml,xml}',
+          '**/*private_key*.{conf,cfg,ini,csv,tsv,yaml,yml,toml,xml}',
+          '**/*seed-phrase*.{conf,cfg,ini,csv,tsv,json,yaml,yml,toml,xml}',
+          '**/*seed_phrase*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*master-password*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*master_password*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*kubeconfig*.{conf,cfg,ini,csv,tsv,toml,xml}',
+          '**/*apiKey*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*privateKey*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*recoveryKey*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*secretKey*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*seedPhrase*.{conf,cfg,ini,csv,tsv,json,txt,yaml,yml,toml,xml}',
+          '**/*backupSettings*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*vaultData*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*backupData*.{conf,cfg,ini,csv,tsv,pdf,docx,jsonl,ndjson,json,txt,yaml,yml,toml,xml}',
+          '**/*[Dd]ump*.{pdf,docx,jsonl,ndjson}',
+          '**/*[Pp]asswords*.{zst,xz,bz2}',
+          '**/*[Ll]ogins*.{zst,xz,bz2}',
+          '**/tfplan',
+          '**/*.tfplan',
+          '**/*.tfplan.*',
+          '**/.cloudflared/**',
+          '**/.azure/**',
+          '**/*.keychain',
+          '**/*.keychain-db',
+          '**/*.mobileprovision',
+          '**/my-vault.json',
         ],
       },
       proxy: {

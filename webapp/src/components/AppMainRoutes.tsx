@@ -84,7 +84,7 @@ export interface AppMainRoutesProps {
     options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
-  onExport: (request: ExportRequest) => Promise<void>;
+  onExport: (request: ExportRequest) => Promise<{ byteLength?: number } | void>;
   onCreateVaultItem: (draft: VaultDraft, attachments?: File[]) => Promise<void>;
   onUpdateVaultItem: (cipher: Cipher, draft: VaultDraft, options?: { addFiles?: File[]; removeAttachmentIds?: string[]; proof?: SensitiveProofInput }) => Promise<void>;
   onDeleteVaultItem: (cipher: Cipher, proof?: SensitiveProofInput) => Promise<void>;

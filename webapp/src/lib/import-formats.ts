@@ -206,11 +206,18 @@ function countSourceDroppedPasskeysAndHistory(
   if (source === 'keepass_xml') {
     // Entry history versions and DeletedObjects tombstones are not
     // imported; count both so neither disappears silently.
-    let history = 0;
-    for (const block of textRaw.match(/<History>[\s\S]*?<\/History>/g) || []) {
-      history += (block.match(/<Entry[\s>]/g) || []).length;
+    // deep115440 batch8: count on the parsed DOM, not by regex on
+    // the raw text — the regex counted tag-shaped text inside
+    // CDATA/comments/notes as history/tombstones, and missed
+    // self-closing <DeletedObject/> and attributed <History ...>
+    // elements entirely. The parser already ran on this text, so
+    // a parsererror here only means "count nothing" defensively.
+    const doc = new DOMParser().parseFromString(textRaw, 'application/xml');
+    if (doc.querySelector('parsererror')) {
+      return { passkeys: 0, history: 0, deletedObjects: 0 };
     }
-    const deletedObjects = (textRaw.match(/<DeletedObject[\s>]/g) || []).length;
+    const history = doc.querySelectorAll('History > Entry').length;
+    const deletedObjects = doc.querySelectorAll('DeletedObject').length;
     return { passkeys: 0, history, deletedObjects };
   }
   const includeHistory = source !== 'onepassword_1pux' && source !== 'onepassword_1pif';
@@ -375,18 +382,28 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
   // the excess (Bitwarden parsers already truncated + counted
   // their own, so only remaining excess lands here).
   let truncatedFieldCount = 0;
+  let truncatedUriCount = 0;
   for (const cipher of payload.ciphers || []) {
     if (Array.isArray(cipher.fields) && cipher.fields.length > 200) {
       truncatedFieldCount += cipher.fields.length - 200;
       cipher.fields = cipher.fields.slice(0, 200);
     }
+    // deep115440 batch5: same recheck for login URIs — the 101st
+    // URI used to make the server skip the whole item; drop and
+    // count only the excess.
+    const login = cipher.login as Record<string, unknown> | null;
+    if (login && Array.isArray(login.uris) && login.uris.length > 100) {
+      truncatedUriCount += login.uris.length - 100;
+      login.uris = login.uris.slice(0, 100);
+    }
   }
-  if (truncatedFieldCount > 0) {
+  if (truncatedFieldCount + truncatedUriCount > 0) {
     payload.unsupportedSectionCount =
-      (payload.unsupportedSectionCount || 0) + truncatedFieldCount;
+      (payload.unsupportedSectionCount || 0) + truncatedFieldCount + truncatedUriCount;
     payload.unsupportedSections = [...new Set([
       ...(payload.unsupportedSections || []),
-      'custom fields over the 200 limit (truncated)',
+      ...(truncatedFieldCount > 0 ? ['custom fields over the 200 limit (truncated)'] : []),
+      ...(truncatedUriCount > 0 ? ['login URIs over the 100 limit (truncated)'] : []),
     ])];
   }
   return payload;

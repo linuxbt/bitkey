@@ -30,7 +30,7 @@ import { auditRequestMetadata, buildAuditLog, maybePruneAuditLogsAfterWrite, wri
 import { readNullableFullUpdateField } from './cipher-full-update';
 import { isCanonicalEncString } from '../utils/canonical-base64';
 import { parseBulkIds } from '../utils/bulk-ids';
-import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from '../../shared/cipher-blob';
+import { canonicalizeSealedCipherBlob, parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { LIMITS } from '../config/limits';
 import { isRestoreQuiesceActive } from '../services/backup-import';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
@@ -545,9 +545,6 @@ function invalidCipherDataField(cipher: Cipher, storedData: unknown): string | n
     return null;
   }
   if (data === storedData) return null;
-  if (!parseSealedCipherBlob(data, cipher.key)) {
-    return 'Cipher data must be a sealed blob or null.';
-  }
   // deep4080: a newly written sealed blob must carry exactly its
   // three fields — extra keys would persist arbitrary (possibly
   // plaintext) content into storage/sync/backup. Stored rows echoed
@@ -555,15 +552,17 @@ function invalidCipherDataField(cipher: Cipher, storedData: unknown): string | n
   // deep25440: duplicate top-level keys collapse under JSON.parse,
   // so the three-key count alone let a second (plaintext) value
   // ride in the raw string; reject duplicates on write too.
-  if (sealedCipherBlobHasDuplicateTopLevelKeys(data)) {
+  // deep115440 H-L1: after that validation, store the canonical
+  // re-serialization (producer key order, no whitespace/escapes),
+  // not the submitted spelling — one blob, one stored string, so
+  // byte-equality dedupe/change checks see through respellings.
+  // Create passes no stored value, update passes the stored row's:
+  // only a non-echo write is canonicalized.
+  const canonical = canonicalizeSealedCipherBlob(data, cipher.key);
+  if (!canonical) {
     return 'Cipher data must be a sealed blob or null.';
   }
-  try {
-    const keys = Object.keys(JSON.parse(data));
-    if (keys.length !== 3) return 'Cipher data must be a sealed blob or null.';
-  } catch {
-    return 'Cipher data must be a sealed blob or null.';
-  }
+  (cipher as any).data = canonical;
   return null;
 }
 
@@ -2520,9 +2519,22 @@ function unwrapCipherBody(body: any): { cipherData: any; error: string | null } 
   const hasCamel = Object.prototype.hasOwnProperty.call(body, 'cipher');
   const hasPascal = Object.prototype.hasOwnProperty.call(body, 'Cipher');
   if (!hasCamel && !hasPascal) return { cipherData: body, error: null };
-  if (hasCamel && hasPascal
-    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
-    return { cipherData: null, error: 'Conflicting values for cipher' };
+  if (hasCamel && hasPascal) {
+    // deep115440 batch8: this comparison runs before
+    // cipherPayloadShapeError, and JSON.stringify on a cipher
+    // nested thousands of levels deep throws RangeError (stack
+    // overflow) instead of returning — a 500 for what is simply
+    // an over-nested payload. Treat an unstringifiable pair as
+    // the same 400 the shape check would have produced.
+    let conflicting: boolean;
+    try {
+      conflicting = JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher);
+    } catch {
+      return { cipherData: null, error: 'Cipher payload is nested too deeply.' };
+    }
+    if (conflicting) {
+      return { cipherData: null, error: 'Conflicting values for cipher' };
+    }
   }
   const cipherData = hasPascal ? body.Cipher : body.cipher;
   if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {

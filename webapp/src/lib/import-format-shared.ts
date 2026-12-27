@@ -368,6 +368,13 @@ function parseCsvRowCells(source: string): string[] {
     if (ch !== ' ' && ch !== '\t') fieldStart = false;
     cell += ch;
   }
+  // deep115440 batch8: EOF inside a quoted field means the file
+  // (or nested URI cell) was truncated mid-value; accepting the
+  // partial cell silently imported a cut-off credential/URI and
+  // swallowed every following row into it. Refuse loudly.
+  if (inQuotes) {
+    throw new Error('CSV file has an unclosed quoted field; no items were imported from this file.');
+  }
   cells.push(cell);
   return cells;
 }
@@ -544,6 +551,12 @@ function parseCsvCellRows(raw: string): string[][] {
     }
     if (ch !== ' ' && ch !== '\t') fieldStart = false;
     cell += ch;
+  }
+  // deep115440 batch8: same unclosed-quote refusal as the nested
+  // row parser above — a truncated final quoted field must not
+  // import as a partial value with the rest of the file folded in.
+  if (inQuotes) {
+    throw new Error('CSV file has an unclosed quoted field; no items were imported from this file.');
   }
   row.push(cell);
   rows.push(row);

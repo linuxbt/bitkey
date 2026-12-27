@@ -4,8 +4,6 @@ import { Eye, EyeOff } from 'lucide-preact';
 import { t } from '@/lib/i18n';
 
 export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElement>) {
-  const [visible, setVisible] = useState(false);
-  const action = t(visible ? 'txt_hide' : 'txt_reveal');
   // deep1320: an external value change (switching items/records)
   // re-masks; typing while revealed does not.
   // deep37440: that includes controlled/uncontrolled switches (a
@@ -16,12 +14,6 @@ export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElem
   // readOnly change) even when the value coincidentally matches.
   const lastTypedRef = useRef<string | null>(null);
   const value = typeof props.value === 'string' ? props.value : null;
-  useEffect(() => {
-    if (value !== lastTypedRef.current) {
-      setVisible(false);
-    }
-    lastTypedRef.current = value;
-  }, [value]);
   const identity = [
     props.id || '',
     props.name || '',
@@ -30,6 +22,33 @@ export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElem
     props.inputMode || '',
     props.readOnly ? 'readOnly' : '',
   ].join('|');
+  // deep115440: bind the reveal to the (value, identity) snapshot
+  // taken when it was revealed and judge it during render, like
+  // VaultPage's revealCurrent — an effect-only reset paints the new
+  // secret as text for one frame. Typing while revealed updates the
+  // snapshot's typed value, so typing (and a controlled echo of
+  // what was typed) stays revealed; any other value, or the same
+  // value under a different identity, is masked on its first frame.
+  const [revealSnapshot, setRevealSnapshot] = useState<{
+    value: string | null;
+    typedValue: string | null;
+    identity: string;
+  } | null>(null);
+  const visible = !!revealSnapshot
+    && revealSnapshot.identity === identity
+    && (value === revealSnapshot.value
+      || (value !== null && value === revealSnapshot.typedValue));
+  const setVisible = (next: boolean) => {
+    setRevealSnapshot(next ? { value, typedValue: value, identity } : null);
+  };
+  const action = t(visible ? 'txt_hide' : 'txt_reveal');
+  useEffect(() => {
+    if (value !== lastTypedRef.current) {
+      setVisible(false);
+    }
+    lastTypedRef.current = value;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
   const identityRef = useRef(identity);
   useEffect(() => {
     if (identityRef.current !== identity) {
@@ -49,7 +68,11 @@ export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElem
         autoCorrect="off"
         spellcheck={false}
         onInput={(event) => {
-          lastTypedRef.current = (event.currentTarget as HTMLInputElement).value;
+          const next = (event.currentTarget as HTMLInputElement).value;
+          lastTypedRef.current = next;
+          if (visible) {
+            setRevealSnapshot((current) => (current ? { ...current, typedValue: next } : current));
+          }
           onInput?.(event as never);
         }}
       />

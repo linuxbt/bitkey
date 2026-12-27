@@ -739,7 +739,10 @@ export class BackupTransferRunner {
        }
        files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, truncated, entries, missing }));
 
-      return new Response(zipSync(files), {
+      // deep115440: batch entries are encrypted attachment blobs
+      // (incompressible) plus a tiny manifest — store, don't burn
+      // DO CPU deflating ciphertext at the default level.
+      return new Response(zipSync(files, { level: 0 }), {
         status: 200,
         headers: {
           'Content-Type': 'application/zip',

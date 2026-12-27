@@ -113,7 +113,23 @@ export default function PublicSendPage(props: PublicSendPageProps) {
   const [needPassword, setNeedPassword] = useState(false);
   const [error, setError] = useState('');
   const [notFound, setNotFound] = useState(IS_DEMO_MODE && !initialDemoSend);
-  const [sendData, setSendData] = useState<PublicSendData | null>(initialDemoSend);
+  // deep115440: bind the loaded Send to the accessId it was loaded
+  // for and judge during render, like VaultPage's revealCurrent —
+  // an effect-only clear paints the previous link's Send for one
+  // frame after switching links. Every write goes through
+  // setSendData, which stamps the accessId of the render that
+  // started the load, so a late result for the old link is gated
+  // out under the new one even before the effect cleanup runs.
+  const [sendState, setSendState] = useState<{ accessId: string; data: PublicSendData | null }>(
+    { accessId: props.accessId, data: initialDemoSend },
+  );
+  const sendData = sendState.accessId === props.accessId ? sendState.data : null;
+  // The switch frame (stale stamp, effect not run yet) is a loading
+  // frame, not the previous link's password form / unavailable note.
+  const effectiveLoading = loading || sendState.accessId !== props.accessId;
+  const setSendData = (data: PublicSendData | null) => {
+    setSendState({ accessId: props.accessId, data });
+  };
   const [busy, setBusy] = useState(false);
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const [textRevealed, setTextRevealed] = useState(false);
@@ -266,7 +282,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
     };
   }, [props.accessId, props.keyPart]);
 
-  if (!loading && notFound) {
+  if (!effectiveLoading && notFound) {
     return <NotFoundPage title={t('txt_page_not_found')} message={t('txt_send_unavailable')} />;
   }
 
@@ -276,9 +292,9 @@ export default function PublicSendPage(props: PublicSendPageProps) {
         title={sendData ? (sendData.decName || t('txt_no_name')) : t('txt_nodewarden_send')}
         eyebrow={sendData ? t('txt_nodewarden_send') : undefined}
       >
-        {loading && <p className="muted">{t('txt_loading')}</p>}
+        {effectiveLoading && <p className="muted">{t('txt_loading')}</p>}
 
-        {!loading && needPassword && (
+        {!effectiveLoading && needPassword && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -303,7 +319,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
           </form>
         )}
 
-        {!loading && sendData && (
+        {!effectiveLoading && sendData && (
           <>
             {sendData.type === 0 ? (
               <div className="card public-send-card">
@@ -354,12 +370,12 @@ export default function PublicSendPage(props: PublicSendPageProps) {
           </>
         )}
 
-        {!loading && !sendData && !needPassword && !error && (
+        {!effectiveLoading && !sendData && !needPassword && !error && (
           <p className="muted">
             <Eye size={14} className="inline-status-icon" /> {t('txt_send_unavailable')}
           </p>
         )}
-        {!!error && <p className="local-error" role="alert">{error}</p>}
+        {!!error && !effectiveLoading && <p className="local-error" role="alert">{error}</p>}
       </StandalonePageFrame>
     </div>
   );

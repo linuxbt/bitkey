@@ -788,7 +788,7 @@ async function encryptPasswordHistory(
     if (!encryptedPassword) continue;
     out.push({
       password: encryptedPassword,
-      lastUsedDate: toIsoDateOrNow(entry?.lastUsedDate),
+      lastUsedDate: toIsoDateOrNullIfMalformed(entry?.lastUsedDate),
     });
   }
 
@@ -1098,12 +1098,17 @@ async function encryptUris(
   return out;
 }
 
-function toIsoDateOrNow(value: unknown): string {
+// deep115440 batch5: a present-but-malformed imported date must not
+// silently become "now" (that rewrites history and looks like a
+// fresh credential). It becomes null — the server falls back to
+// the cipher's creation stamp for Passkeys — and the import
+// parsers count it for the summary. An absent date keeps the
+// existing now-default.
+function toIsoDateOrNullIfMalformed(value: unknown): string | null {
   const raw = String(value ?? '').trim();
   if (!raw) return new Date().toISOString();
   const parsed = new Date(raw);
-  if (!Number.isFinite(parsed.getTime())) return new Date().toISOString();
-  return parsed.toISOString();
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }
 
 async function encryptMaybeFidoValue(
@@ -1137,6 +1142,12 @@ async function normalizeFido2Credentials(
   const out: Array<Record<string, unknown>> = [];
   for (const credential of credentials) {
     if (!credential || typeof credential !== 'object') continue;
+    // deep115440 batch5: an incomplete Passkey (empty
+    // credentialId/keyValue/rpId) is skipped, never stored as an
+    // unusable shell; import parsers count it as dropped.
+    if (!String(credential.credentialId ?? '').trim()
+      || !String(credential.keyValue ?? '').trim()
+      || !String(credential.rpId ?? '').trim()) continue;
     out.push({
       credentialId: await encryptMaybeFidoValue(credential.credentialId, enc, mac),
       keyType: await encryptMaybeFidoValue(credential.keyType, enc, mac, 'public-key'),
@@ -1150,7 +1161,7 @@ async function normalizeFido2Credentials(
       userDisplayName: await encryptMaybeNullableFidoValue(credential.userDisplayName, enc, mac),
       counter: await encryptMaybeFidoValue(credential.counter, enc, mac, '0'),
       discoverable: await encryptMaybeFidoValue(credential.discoverable, enc, mac, 'false'),
-      creationDate: toIsoDateOrNow(credential.creationDate),
+      creationDate: toIsoDateOrNullIfMalformed(credential.creationDate),
     });
   }
   return out.length ? out : null;
@@ -1380,10 +1391,56 @@ async function repairCipherLoginUris(
   };
 }
 
+// deep115440 batch9: background-repair scan cache. The repair scans
+// below decrypt-probe every cipher they are handed, and App re-runs
+// them after each vault decrypt; previously any single cipher change
+// (or an access-token rotation) re-scanned the whole vault. This
+// module-level set remembers which ciphers were already scanned, as
+// `kind + vaultCacheKey + id:revisionDate`, so only new or changed
+// ciphers are scanned again. The two repair kinds are tracked
+// separately: being scanned for URI checksums must not skip the
+// key-mismatch scan, or vice versa. Entries are marked before the
+// scan runs (attempt-once per id:revisionDate, mirroring the old
+// App-level attempt ref): a cipher whose repair write failed is not
+// retried until its revisionDate changes, and marking up front also
+// stops a concurrent second scan from double-repairing. The cache
+// holds only ids and revision stamps; App clears it on lock/logout
+// (clearRepairScanCache), so the next unlock re-scans from scratch.
+// Without a vaultCacheKey (legacy/test callers) nothing is cached
+// and every cipher is scanned, exactly as before.
+type RepairScanKind = 'key-mismatch' | 'uri-checksum';
+const repairScanCache = new Set<string>();
+
+export function clearRepairScanCache(): void {
+  repairScanCache.clear();
+}
+
+function filterUnscannedCiphers(
+  kind: RepairScanKind,
+  vaultCacheKey: string | undefined,
+  ciphers: Cipher[]
+): Cipher[] {
+  const cacheKey = String(vaultCacheKey || '').trim();
+  if (!cacheKey) return ciphers;
+  const unscanned: Cipher[] = [];
+  for (const cipher of ciphers) {
+    if (!cipher?.id) {
+      unscanned.push(cipher);
+      continue;
+    }
+    const entry = `${kind}\0${cacheKey}\0${cipher.id}:${cipher.revisionDate || ''}`;
+    if (repairScanCache.has(entry)) continue;
+    repairScanCache.add(entry);
+    unscanned.push(cipher);
+  }
+  return unscanned;
+}
+
 export async function repairCipherUriChecksums(
   authedFetch: AuthedFetch,
   session: SessionState,
-  ciphers: Cipher[]
+  ciphers: Cipher[],
+  vaultCacheKey?: string
 ): Promise<number> {
   if (!session.symEncKey || !session.symMacKey || !Array.isArray(ciphers) || ciphers.length === 0) {
     return 0;
@@ -1393,7 +1450,7 @@ export async function repairCipherUriChecksums(
   const userMac = base64ToBytes(session.symMacKey);
   let repaired = 0;
 
-  for (const cipher of ciphers) {
+  for (const cipher of filterUnscannedCiphers('uri-checksum', vaultCacheKey, ciphers)) {
     // Trashed items are read-only server-side; attempting repair
     // on one throws and blocks repair of every later item.
     if (!cipher?.id || cipher.deletedDate || cipher.type !== 1 || !cipher.login || !Array.isArray(cipher.login.uris)) continue;
@@ -1616,7 +1673,8 @@ async function hasItemKeyFieldMismatch(
 export async function repairCipherKeyMismatches(
   authedFetch: AuthedFetch,
   session: SessionState,
-  ciphers: Cipher[]
+  ciphers: Cipher[],
+  vaultCacheKey?: string
 ): Promise<number> {
   if (!session.symEncKey || !session.symMacKey || !Array.isArray(ciphers) || ciphers.length === 0) {
     return 0;
@@ -1626,7 +1684,7 @@ export async function repairCipherKeyMismatches(
   const userMac = base64ToBytes(session.symMacKey);
   let repaired = 0;
 
-  for (const cipher of ciphers) {
+  for (const cipher of filterUnscannedCiphers('key-mismatch', vaultCacheKey, ciphers)) {
     if (!cipher?.id || cipher.deletedDate || !looksLikeCipherString(cipher.key)) continue;
     // itemfix2: expanding a legacy sealed item generated a fresh
     // per-item key that is not stored yet; an unattended repair

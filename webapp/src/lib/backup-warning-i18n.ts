@@ -63,6 +63,13 @@ const PATTERNS: Array<{ re: RegExp; key: string; params: string[] }> = [
     key: 'txt_backup_warn_legacy_no_hash',
     params: ['count'],
   },
+  {
+    // deep115440 batch7: count-driven external switch (deep43440)
+    // localizes like the byte-size shape above.
+    re: /^(\d+) attachments exceed the (\d+)-entry inline archive limit: attachment bytes are stored as external blobs on the destination and this archive alone is not self-contained$/,
+    key: 'txt_backup_warn_external_entry_limit',
+    params: ['count', 'limit'],
+  },
 ];
 
 const EXACT_KEYS = new Map<string, string>([
@@ -108,6 +115,14 @@ const EXACT_KEYS = new Map<string, string>([
   [
     'BACKUP_ENCRYPTION_KEY has low entropy (too few distinct characters): this backup was decrypted with it, but new backups are refused until it is replaced with an independent random 32-byte key encoded as standard Base64. Keep the old value until every backup made with it has been replaced.',
     'txt_backup_warn_low_entropy_key',
+  ],
+  [
+    'This backup was exported without attachments; restoring it does not restore any attachment files',
+    'txt_backup_warn_without_attachments',
+  ],
+  [
+    'Backup trust anchors were cleared and backup destination settings were not restored: before the next backup, re-register the recovery key, re-pin/regenerate the backup signer, and re-enter backup destinations.',
+    'txt_backup_warn_trust_anchors_cleared',
   ],
   [
     'Attachment bytes are external blobs on this destination. Decrypt the archive with the recovery CLI, then import it with this destination selected (server fetches and hash-verifies the blobs) or merge the downloaded attachments/ blobs via the CLI (--external-blobs-dir). The archive alone does not contain the attachments.',

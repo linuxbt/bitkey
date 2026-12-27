@@ -29,6 +29,18 @@ function noteUnsupported(result: CiphersImportPayload, label: string, count = 1)
   result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
 }
 
+// deep115440 batch5: columns a parser does not map are preserved
+// as custom fields instead of being silently dropped.
+function preserveUnmappedColumns(
+  cipher: Record<string, unknown>,
+  row: Record<string, string>,
+  mapped: ReadonlySet<string>
+): void {
+  for (const [key, value] of Object.entries(row)) {
+    if (!mapped.has(key)) processKvp(cipher, key, value, false);
+  }
+}
+
 export function parseArcCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
@@ -42,6 +54,7 @@ export function parseArcCsv(textRaw: string): CiphersImportPayload {
     const uri = normalizeUri(row.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note);
+    preserveUnmappedColumns(cipher, row, new Set(['url', 'username', 'password', 'note']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -107,7 +120,16 @@ export function parseBlackberryCsv(textRaw: string): CiphersImportPayload {
       login.uris = uri ? [{ uri, match: null }] : null;
       login.password = secretVal(row.password);
       login.username = val(row.username);
+    } else {
+      // deep115440 batch5: a note row's login columns have no
+      // native slot; preserve them as custom fields (password
+      // hidden) instead of dropping them.
+      if (txt(row.username)) processKvp(cipher, 'username', row.username, false);
+      if (row.password) processKvp(cipher, 'password', row.password, true);
+      if (txt(row.url)) processKvp(cipher, 'url', row.url, false);
     }
+    preserveUnmappedColumns(cipher, row,
+      new Set(['name', 'extra', 'fav', 'grouping', 'url', 'username', 'password']));
     convertToNoteIfNeeded(cipher);
     result.ciphers.push(cipher);
   }
@@ -131,6 +153,8 @@ export function parseBlurCsv(textRaw: string): CiphersImportPayload {
       login.username = val(row.email);
       cipher.notes = val(row.username);
     }
+    preserveUnmappedColumns(cipher, row,
+      new Set(['label', 'domain', 'password', 'email', 'username']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -296,6 +320,10 @@ export function parseCodebookCsv(textRaw: string): CiphersImportPayload {
     processKvp(cipher, 'PIN', row.PIN || '', false);
     processKvp(cipher, 'Account', row.Account || '', false);
     processKvp(cipher, 'Date', row.Date || '', false);
+    preserveUnmappedColumns(cipher, row, new Set([
+      'Favorite', 'Entry', 'Note', 'Username', 'Email', 'Password',
+      'TOTP', 'Website', 'Phone', 'PIN', 'Account', 'Date', 'Category',
+    ]));
     convertToNoteIfNeeded(cipher);
     const idx = result.ciphers.push(cipher) - 1;
     addFolder(result, row.Category, idx);
@@ -369,6 +397,10 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
       login.uris = uri ? [{ uri, match: null }] : null;
       preserveCardColumns();
     }
+    preserveUnmappedColumns(cipher, row, new Set([
+      'Label', 'Notes', 'Text', 'Entry Type', 'Username', 'Password',
+      'Site URL', 'Name on card', 'Card Number', 'Expiry', 'CVV',
+    ]));
     convertToNoteIfNeeded(cipher);
     result.ciphers.push(cipher);
   }
@@ -424,6 +456,8 @@ export function parseKeePassCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.Password);
     const uri = normalizeUri(row['Web Site'] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    preserveUnmappedColumns(cipher, row,
+      new Set(['Account', 'Comments', 'Login Name', 'Password', 'Web Site']));
     result.ciphers.push(cipher);
   }
   return result;
@@ -542,14 +576,25 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
       result.ciphers.push(noteCipher);
       continue;
     }
+    // deep115440 batch5: a row matching neither Dashlane shape is
+    // counted and named, not just skipped.
     skipImportItem(result);
+    noteUnsupported(result, 'Dashlane CSV rows with an unrecognized shape (not imported)');
   }
   return result;
 }
 
 export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
-  const data = JSON.parse(textRaw) as Record<string, unknown>;
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // deep115440 batch5: a non-object document is counted and
+  // named instead of importing as a clean empty file.
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Dashlane document (not an object; nothing imported)');
+    return result;
+  }
+  const data = parsedRaw as Record<string, unknown>;
   // Dashlane exports carry more than logins (SECURENOTE, CREDITCARD,
   // IDENTITY, ADDRESS, ...). Only AUTHENTIFIANT is imported; every other
   // non-empty section is counted and named so the import summary warns
@@ -587,7 +632,11 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
   }
   if (Array.isArray(auth)) {
     for (const item of auth) {
-      if (!item || typeof item !== 'object') { skipImportItem(result); continue; }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        skipImportItem(result);
+        noteUnsupported(result, 'Dashlane AUTHENTIFIANT entries (not an object; not imported)');
+        continue;
+      }
       if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
       const row = item as Record<string, unknown>;
       const cipher = makeLoginCipher();
@@ -618,11 +667,18 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
         }
         return txt(entry);
       };
+      if (row.collections != null && !Array.isArray(row.collections)
+        && typeof row.collections !== 'string') {
+        noteUnsupported(result, 'Dashlane collections (not a list; grouping preserved as a field)');
+        processKvp(cipher, 'collections', JSON.stringify(row.collections), false);
+      }
       const groupings = [...new Set([
         txt(row.category),
         ...(Array.isArray(row.collections)
           ? row.collections.map(collectionName)
-          : [collectionName(row.collections)]),
+          : typeof row.collections === 'string'
+            ? [collectionName(row.collections)]
+            : []),
       ].filter(Boolean))];
       if (groupings.length) addFolder(result, groupings[0], idx);
       preserveAdditionalGroupings(result, cipher, 'Additional collections', groupings.slice(1));
@@ -643,8 +699,13 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
   // folder). DeletedObjects/history are counted by the dispatcher.
   const recycleBinUuid = txt(doc.querySelector('KeePassFile > Meta > RecycleBinUUID')?.textContent);
 
-  function qd(parent: Element, selector: string): Element[] {
-    return Array.from(parent.querySelectorAll(selector)).filter((x) => x.parentNode === parent);
+  // deep115440 batch8: direct children only, by tag name. The old
+  // querySelectorAll descendant scan re-walked the whole subtree
+  // for every group/entry/string, so a deeply nested or simply
+  // large KeePass file cost quadratic time before importing
+  // anything; children filtering is linear in the direct fan-out.
+  function qd(parent: Element, tagName: string): Element[] {
+    return Array.from(parent.children).filter((x) => x.tagName === tagName);
   }
 
   function ensureFolder(path: string): number {
@@ -656,7 +717,14 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
     return i;
   }
 
-  function walk(group: Element, isRoot: boolean, prefix: string, inRecycleBin = false): void {
+  function walk(group: Element, isRoot: boolean, prefix: string, inRecycleBin = false, depth = 0): void {
+    // deep115440 batch8: group nesting is recursive; a crafted
+    // file nested thousands of groups deep overflowed the stack
+    // (and real KeePass trees are nowhere near this). Refuse
+    // loudly instead of crashing or silently dropping the tail.
+    if (depth > 100) {
+      throw new Error('KeePass XML groups are nested too deeply (over 100 levels); no items were imported from this file.');
+    }
     const groupUuid = txt(group.querySelector(':scope > UUID')?.textContent);
     const isRecycleBin = inRecycleBin || (!!recycleBinUuid && groupUuid === recycleBinUuid);
     let current = prefix;
@@ -737,7 +805,7 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       const idx = result.ciphers.push(cipher) - 1;
       if (!isRoot && folder >= 0) result.folderRelationships.push({ key: idx, value: folder });
     }
-    for (const child of qd(group, 'Group')) walk(child, false, current, isRecycleBin);
+    for (const child of qd(group, 'Group')) walk(child, false, current, isRecycleBin, depth + 1);
   }
 
   walk(rootGroup, true, '');

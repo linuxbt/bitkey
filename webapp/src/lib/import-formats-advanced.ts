@@ -297,8 +297,17 @@ export function parseRoboFormCsv(textRaw: string): CiphersImportPayload {
     setLoginPassword(cipher, 'Password', row.Password);
     const uri = normalizeUri(row.Url || row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    if (txt(row.Url) && txt(row.URL) && normalizeUri(row.URL) !== uri) {
+      processKvp(cipher, 'URL', row.URL, false);
+    }
     if (row.Rf_fields) processKvp(cipher, 'Rf_fields', row.Rf_fields, true);
     if (row.RfFieldsV2) processKvp(cipher, 'RfFieldsV2', row.RfFieldsV2, true);
+    // deep115440 batch5: unmapped columns ride as custom fields.
+    for (const [key, value] of Object.entries(row)) {
+      if (['Folder', 'Note', 'Name', 'Login', 'Pwd', 'Password', 'Url', 'URL',
+        'Rf_fields', 'RfFieldsV2'].includes(key)) continue;
+      processKvp(cipher, key, value, false);
+    }
 
     convertToNoteIfNeeded(cipher);
     const idx = result.ciphers.push(cipher) - 1;
@@ -701,11 +710,28 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
 }
 
 export function parsePasskyJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { encrypted?: boolean; passwords?: any[] };
-  if (parsed.encrypted === true) throw new Error('Unable to import an encrypted passky backup.');
-  const list = Array.isArray(parsed.passwords) ? parsed.passwords : [];
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // deep115440 batch5: malformed document/section/entries are
+  // counted and named instead of a clean empty import or a crash.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Passky document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { encrypted?: boolean; passwords?: unknown };
+  if (parsed.encrypted === true) throw new Error('Unable to import an encrypted passky backup.');
+  if (parsed.passwords != null && !Array.isArray(parsed.passwords)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Passky passwords (not a list; entries not imported)');
+  }
+  const list = Array.isArray(parsed.passwords) ? parsed.passwords : [];
   for (const p of list) {
+    if (!isPlainImportRecord(p)) {
+      skipImportItem(result);
+      noteUnsupported(result, 'Passky password entries (not an object; not imported)');
+      continue;
+    }
     if (isDeletedOrArchivedImportItem(p)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(p.website, '--');
@@ -721,11 +747,30 @@ export function parsePasskyJson(textRaw: string): CiphersImportPayload {
 }
 
 export function parsePsonoJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as any;
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // deep115440 batch5: malformed document/sections/entries are
+  // counted and named instead of vanishing or crashing.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Psono document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as any;
+  if (parsed.items != null && !Array.isArray(parsed.items)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Psono items (not a list; entries not imported)');
+  }
+  if (parsed.folders != null && !Array.isArray(parsed.folders)) {
+    noteUnsupported(result, 'Psono folders (not a list; folders not imported)');
+  }
 
   function parseItem(item: any, folderName: string | null) {
-    if (!item || typeof item !== 'object') { skipImportItem(result); return; }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skipImportItem(result);
+      noteUnsupported(result, 'Psono entries (not an object; not imported)');
+      return;
+    }
     if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); return; }
     const type = txt(item.type);
     const cipher = makeLoginCipher();
@@ -823,22 +868,35 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       return;
     }
     skipImportItem(result);
+    noteUnsupported(result,
+      `Psono entry type "${type || '(blank)'}" (not imported)`);
   }
 
   function walkFolders(folders: any[], parent: string | null) {
     for (const f of folders || []) {
-      if (!f || typeof f !== 'object') { skipImportItem(result); continue; }
+      if (!f || typeof f !== 'object' || Array.isArray(f)) {
+        skipImportItem(result);
+        noteUnsupported(result, 'Psono folders (not an object; not imported)');
+        continue;
+      }
       const name = parent ? `${parent}/${txt(f.name)}` : txt(f.name);
       // deep55440 E3: an explicitly declared folder with no items
       // (and no populated subfolder) is recreated empty.
       if (txt(f.name)) ensureImportFolder(result, name);
-      for (const item of f.items || []) parseItem(item, name);
+      if (f.items != null && !Array.isArray(f.items)) {
+        skipImportItem(result);
+        noteUnsupported(result, 'Psono folder items (not a list; entries not imported)');
+      }
+      for (const item of Array.isArray(f.items) ? f.items : []) parseItem(item, name);
+      if (f.folders != null && !Array.isArray(f.folders)) {
+        noteUnsupported(result, 'Psono subfolders (not a list; folders not imported)');
+      }
       if (Array.isArray(f.folders)) walkFolders(f.folders, name);
     }
   }
 
-  for (const item of parsed.items || []) parseItem(item, null);
-  walkFolders(parsed.folders || [], null);
+  for (const item of Array.isArray(parsed.items) ? parsed.items : []) parseItem(item, null);
+  walkFolders(Array.isArray(parsed.folders) ? parsed.folders : [], null);
   return result;
 }
 
@@ -877,6 +935,23 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
     }
     const ids = (isPlainImportRecord(item.identifiers) ? item.identifiers : {}) as any;
     const isCard = txt(item?.type) === 'CreditCard';
+    // deep115440 batch5: card expiry was never read (expMonth/
+    // expYear stayed null). Accept the identifier spellings
+    // exports use; an unparseable value is preserved raw below.
+    const expiryRaw = txt(ids.expiry ?? ids.expirationDate ?? ids.expiryDate
+      ?? ids.expDate ?? ids.validThru ?? ids.valid_thru);
+    const expiryMatch = expiryRaw.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/) 
+      || expiryRaw.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/);
+    const expiryYearFirst = !!expiryMatch && expiryMatch[1].length === 4;
+    const expiryMonth = expiryMatch
+      ? validCardMonth(expiryYearFirst ? expiryMatch[2] : expiryMatch[1]) : null;
+    const expiryYear = expiryMatch && expiryMonth
+      ? ((expiryYearFirst ? expiryMatch[1] : expiryMatch[2]).length === 2
+          ? `20${expiryYearFirst ? expiryMatch[1] : expiryMatch[2]}`
+          : (expiryYearFirst ? expiryMatch[1] : expiryMatch[2]))
+      : null;
+    const separateMonth = validCardMonth(ids.expMonth ?? ids.expiryMonth);
+    const separateYear = txt(ids.expYear ?? ids.expiryYear);
     const base = isCard
       ? {
           type: 3,
@@ -891,8 +966,10 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
             cardholderName: val(ids.nameOnCard),
             code: val(ids.security_code),
             brand: cardBrand(val(ids.cardNumber)),
-            expMonth: null,
-            expYear: null,
+            expMonth: expiryMonth ?? separateMonth,
+            expYear: expiryYear ?? (separateYear
+              ? (separateYear.length === 2 ? `20${separateYear}` : separateYear)
+              : null),
           },
           identity: null,
           secureNote: null,
@@ -942,6 +1019,9 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
         && normalizeUri(String(ids.url)) !== normalizeUri(String(item.login_url))) {
         processKvp(base as Record<string, unknown>, 'url', String(ids.url), false);
       }
+    }
+    if (expiryRaw && (!isCard || !expiryMonth)) {
+      processKvp(base as Record<string, unknown>, 'expiry', expiryRaw, false);
     }
     if (ids.custom_fields != null && !Array.isArray(ids.custom_fields)) {
       noteUnsupported(result, 'PasswordBoss custom_fields (not a list; fields not imported)');

@@ -344,7 +344,7 @@ test('deep3840: public download of trashed cipher 404s without burning ticket', 
   const f = await fixture(ctx);
   f.seedCipher('c1', { deletedAt: '2026-01-02T00:00:00.000Z' });
   f.seedAttachment('a1', 'c1');
-  const token = await createFileDownloadToken('c1', 'a1', JWT_SECRET);
+  const token = await createFileDownloadToken('c1', 'a1', JWT_SECRET, 'stamp-1');
   const download = () => handlePublicDownloadAttachment(
     new Request(`https://vault.test/api/attachments/c1/a1?token=${encodeURIComponent(token)}`),
     f.env, 'c1', 'a1');

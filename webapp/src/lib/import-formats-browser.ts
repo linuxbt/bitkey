@@ -170,6 +170,11 @@ interface NodeWardenCsvData {
   // (absent in older exports).
   secureNoteType: number | null;
   creationDate: string | null;
+  // deep115440 batch5: incomplete Passkeys dropped from the
+  // extension JSON, plus named issues (unknown credential keys,
+  // malformed dates, non-list sections) for the summary.
+  droppedPasskeyCount: number;
+  issues: Array<[string, number]>;
 }
 
 // Parse the nodewarden_data_json column written by current exports.
@@ -216,10 +221,30 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
             : [],
         }
       : null;
-    const fido2Credentials = (Array.isArray(parsed.fido2Credentials) ? parsed.fido2Credentials : [])
+    const issues: Array<[string, number]> = [];
+    const noteIssue = (label: string, count = 1) => {
+      if (count > 0) issues.push([label, count]);
+    };
+    if (parsed.fido2Credentials != null && !Array.isArray(parsed.fido2Credentials)) {
+      noteIssue('login.fido2Credentials (not a list; Passkeys not imported)');
+    }
+    if (parsed.passwordHistory != null && !Array.isArray(parsed.passwordHistory)) {
+      noteIssue('passwordHistory (not a list; history not imported)');
+    }
+    let unknownCredentialKeys = 0;
+    let malformedDates = 0;
+    const isMalformedDate = (value: unknown): boolean =>
+      value != null && value !== ''
+      && (typeof value !== 'string' || Number.isNaN(Date.parse(value)));
+    const fidoNonEmpty = (Array.isArray(parsed.fido2Credentials) ? parsed.fido2Credentials : [])
       .filter((credential) => !!credential && typeof credential === 'object' && !Array.isArray(credential))
       .map((credential) => {
         const record = credential as Record<string, unknown>;
+        for (const [key, value] of Object.entries(record)) {
+          if (!(NODEWARDEN_CSV_FIDO2_FIELDS as readonly string[]).includes(key)
+            && value != null && value !== '' && value !== false) unknownCredentialKeys += 1;
+        }
+        if (isMalformedDate(record.creationDate)) malformedDates += 1;
         const out: Record<string, unknown> = {};
         for (const key of NODEWARDEN_CSV_FIDO2_FIELDS) {
           const value = record[key];
@@ -230,6 +255,14 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
       })
       .filter((credential) => Object.values(credential)
         .some((value) => value != null && !(typeof value === 'string' && !value.trim())));
+    // Incomplete Passkeys are dropped and counted, never stored
+    // as shells (same rule as the JSON import path).
+    const fido2Credentials = fidoNonEmpty.filter((credential) =>
+      txt(credential.credentialId) && txt(credential.keyValue) && txt(credential.rpId));
+    const droppedPasskeyCount = fidoNonEmpty.length - fido2Credentials.length;
+    if (unknownCredentialKeys) {
+      noteIssue('unknown Passkey credential fields (not imported)', unknownCredentialKeys);
+    }
     const passwordHistory = (Array.isArray(parsed.passwordHistory) ? parsed.passwordHistory : [])
       .filter((entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry))
       .map((entry) => {
@@ -240,6 +273,12 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
         };
       })
       .filter((entry) => !!entry.password);
+    for (const entry of passwordHistory) {
+      if (isMalformedDate(entry.lastUsedDate)) malformedDates += 1;
+    }
+    if (malformedDates) {
+      noteIssue('malformed Passkey/password-history dates (ignored)', malformedDates);
+    }
     const rawSecureNote = parsed.secureNote && typeof parsed.secureNote === 'object'
       ? (parsed.secureNote as Record<string, unknown>) : null;
     const secureNoteType = rawSecureNote
@@ -247,7 +286,7 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
       ? rawSecureNote.type : null;
     const creationDate = typeof parsed.creationDate === 'string' && parsed.creationDate.trim()
       ? parsed.creationDate.trim() : null;
-    return { fields, object, login, fido2Credentials, passwordHistory, secureNoteType, creationDate };
+    return { fields, object, login, fido2Credentials, passwordHistory, secureNoteType, creationDate, droppedPasskeyCount, issues };
   } catch {
     return 'invalid';
   }
@@ -446,6 +485,13 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     const type = txt(row.type).toLowerCase() || 'login';
 
     if (nodeWardenData) {
+      if (nodeWardenData.droppedPasskeyCount > 0) {
+        result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
+          + nodeWardenData.droppedPasskeyCount;
+      }
+      for (const [label, count] of nodeWardenData.issues) {
+        noteUnsupportedSection(result, label, count);
+      }
       // Current export: nodewarden_type + JSON fields/object are
       // authoritative; the legacy `fields` column is ignored so its
       // ambiguous lines cannot split values or hijack the type.
@@ -463,6 +509,10 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
         ));
         applyCsvPasswordHistory(result, cipher, nodeWardenData);
+        if (nodeWardenData.fido2Credentials.length) {
+          result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
+            + nodeWardenData.fido2Credentials.length;
+        }
         preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
@@ -488,6 +538,10 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           passport: null,
         });
         applyCsvPasswordHistory(result, cipher, nodeWardenData);
+        if (nodeWardenData.fido2Credentials.length) {
+          result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
+            + nodeWardenData.fido2Credentials.length;
+        }
         preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
@@ -520,7 +574,9 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       const uriPairs = uris
         .map((uri, i) => ({ uri, match: csvLogin?.uriMatches[i] ?? null }))
         .filter((pair) => {
-          const key = uriDedupeKey(pair.uri);
+          // deep115440 batch5: the same URI with a different
+          // match type is a distinct setting, not a duplicate.
+          const key = `${uriDedupeKey(pair.uri)}\n${pair.match ?? ''}`;
           if (seenUriKeys.has(key)) return false;
           seenUriKeys.add(key);
           return true;

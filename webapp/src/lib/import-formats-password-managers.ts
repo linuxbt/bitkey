@@ -285,6 +285,12 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
       for (let i = 7; i < row.length; i += 2) {
         const k = txt(row[i]);
         const v = txt(row[i + 1]);
+        if (k && i + 1 >= row.length) {
+          // deep115440 batch5: a dangling label with no value
+          // column is malformed; count and name it.
+          noteUnsupported(result, 'Keeper CSV custom fields without a value (not imported)');
+          continue;
+        }
         if (!k) continue;
         if (k === 'TFC:Keeper') {
           // deep43440 E6: duplicate TOTP slot -> hidden custom field.
@@ -302,11 +308,40 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parseKeeperJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { records?: any[] };
-  const records = Array.isArray(parsed.records) ? parsed.records : [];
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // deep115440 batch5: malformed document/section/entries are
+  // counted and named instead of a clean empty import or a crash.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Keeper document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { records?: unknown };
+  if (parsed.records != null && !Array.isArray(parsed.records)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Keeper records (not a list; entries not imported)');
+  }
+  const records = Array.isArray(parsed.records) ? parsed.records : [];
   for (const record of records) {
+    if (!isPlainImportRecord(record)) {
+      skipImportItem(result);
+      noteUnsupported(result, 'Keeper records (not an object; not imported)');
+      continue;
+    }
     if (isDeletedOrArchivedImportItem(record)) { skipImportItem(result); continue; }
+    if (record.fields != null && !Array.isArray(record.fields)) {
+      noteUnsupported(result, 'Keeper record fields (not a list; fields not imported)');
+    }
+    if (record.custom != null && !Array.isArray(record.custom)) {
+      noteUnsupported(result, 'Keeper record custom fields (not a list; fields not imported)');
+    }
+    if (record.custom_fields != null && !isPlainImportRecord(record.custom_fields)) {
+      noteUnsupported(result, 'Keeper custom_fields (not an object; fields not imported)');
+    }
+    if (record.folders != null && !Array.isArray(record.folders)) {
+      noteUnsupported(result, 'Keeper record folders (not a list; folders not imported)');
+    }
     const cipher = makeLoginCipher();
     cipher.name = val(record.title, '--');
     cipher.notes = val(record.notes);
@@ -351,14 +386,14 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
     if (login) {
       login.username = val(record.login);
       login.password = secretVal(record.password);
-      const uri = normalizeUri(record.login_url || '');
+      const uri = normalizeUri(String(record.login_url || ''));
       login.uris = uri ? [{ uri, match: null }] : null;
     } else {
       if (txt(record.login)) processKvp(cipher, 'login', String(record.login), false);
       if (record.password) processKvp(cipher, 'password', String(record.password), true);
       if (txt(record.login_url)) processKvp(cipher, 'login_url', String(record.login_url), false);
     }
-    const cf = record.custom_fields || {};
+    const cf = isPlainImportRecord(record.custom_fields) ? record.custom_fields : {};
     if (login && cf['TFC:Keeper']) login.totp = val(cf['TFC:Keeper']);
     for (const key of Object.keys(cf)) {
       if (key === 'TFC:Keeper' && login) continue;
@@ -371,6 +406,10 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
       return raw === null || raw === undefined || raw === '' ? [] : [raw];
     };
     for (const field of typedFields) {
+      if (!isPlainImportRecord(field)) {
+        noteUnsupported(result, 'Keeper typed fields (not an object; not imported)');
+        continue;
+      }
       const fieldType = txt(field?.type);
       const label = txt(field?.label) || fieldType || 'field';
       for (const rawValue of fieldValues(field)) {
@@ -499,6 +538,11 @@ export function parseLogMeOnceCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row[3]);
     const uri = normalizeUri(row[1] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    // deep115440 batch5: columns past the positional four are
+    // preserved as custom fields instead of being dropped.
+    for (let i = 4; i < row.length; i++) {
+      if (txt(row[i])) processKvp(cipher, `column ${i + 1}`, row[i], false);
+    }
     result.ciphers.push(cipher);
   }
   return result;
@@ -517,6 +561,10 @@ export function parseMeldiumCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.Password);
     const uri = normalizeUri(row.Url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    for (const [key, value] of Object.entries(row)) {
+      if (['DisplayName', 'Notes', 'UserName', 'Password', 'Url'].includes(key)) continue;
+      processKvp(cipher, key, value, false);
+    }
     result.ciphers.push(cipher);
   }
   return result;
@@ -600,6 +648,11 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           expYear: year,
         };
         if (content?.pin != null && String(content.pin) !== '') processKvp(cipher, 'PIN', String(content.pin), true);
+        // deep115440 batch5: an expirationDate the parser cannot
+        // read is preserved verbatim instead of vanishing.
+        if (txt(content?.expirationDate) && !month) {
+          processKvp(cipher, 'expirationDate', String(content.expirationDate), false);
+        }
       } else if (itemType === 'identity') {
         const content = item?.data?.content || {};
         const name = splitFullName(val(content?.fullName));

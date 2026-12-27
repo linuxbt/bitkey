@@ -650,7 +650,11 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
       if (typeof manifest?.includes?.attachments === 'boolean') {
         includesAttachments = manifest.includes.attachments;
       }
-      if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
+      // deep115440: mirror the server inspect rule — exportedAt
+      // over 64 chars is treated as missing (the import path caps
+      // it there, so confirming it could only fail later).
+      if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.length <= 64
+        && manifest.exportedAt.trim()) {
         manifestExportedAt = manifest.exportedAt.trim();
       }
       if (manifest?.attachmentStorage === 'external') {
@@ -663,7 +667,9 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
         signedFields?: { exportedAt?: unknown };
       };
       const value = signature?.signedFields?.exportedAt;
-      if (typeof value === 'string' && value.trim()) signedExportedAt = value.trim();
+      if (typeof value === 'string' && value.length <= 64 && value.trim()) {
+        signedExportedAt = value.trim();
+      }
     }
   } catch {
     // Unreadable archive: exportedAt stays null and stale, never guessed.

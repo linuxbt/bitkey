@@ -10,6 +10,7 @@ import { contentDispositionAttachment } from '../utils/content-disposition';
 import {
   createAttachmentUploadToken,
   createFileDownloadToken,
+  fileTokenStampMatches,
   verifyAttachmentUploadToken,
   verifyFileDownloadToken,
 } from '../utils/jwt';
@@ -47,6 +48,19 @@ function normalizeOptionalId(value: unknown): string | null {
   if (value == null) return null;
   const normalized = String(value).trim();
   return normalized ? normalized : null;
+}
+
+// deep115440 batch11: file tokens bind a digest of the owner's
+// security stamp at mint time (see jwt.ts); minting needs the
+// current stamp, read with one narrow query.
+async function ownerSecurityStamp(env: Env, userId: string): Promise<string | null> {
+  const row = await env.DB
+    .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ security_stamp: string | null }>()
+    .catch(() => null);
+  const stamp = String(row?.security_stamp || '').trim();
+  return stamp || null;
 }
 
 function notifyCipherUpdateForRequest(
@@ -322,6 +336,10 @@ export async function handleCreateAttachment(
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
+  const securityStamp = await ownerSecurityStamp(env, userId);
+  if (!securityStamp) {
+    return errorResponse('Server configuration error', 500);
+  }
   const attachmentId = generateUUID();
 
   // Create attachment metadata
@@ -337,7 +355,7 @@ export async function handleCreateAttachment(
   // deep31440: pre-sign the upload token BEFORE creating the row,
   // so a signing failure cannot strand a metadata row the client
   // was told failed to create.
-  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
+  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret, securityStamp);
   if (!await storage.createAttachmentForUpload(attachment, userId, LIMITS.request.cipherMaxAttachments)) {
     return errorResponse('Cipher not found or attachment limit reached', 404);
   }
@@ -451,7 +469,11 @@ export async function handleRenewAttachmentUpload(
     || await blobObjectExists(env, getAttachmentObjectKey(cipherId, attachmentId))) {
     return errorResponse('Attachment file has already been uploaded', 409);
   }
-  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
+  const securityStamp = await ownerSecurityStamp(env, userId);
+  if (!securityStamp) {
+    return errorResponse('Server configuration error', 500);
+  }
+  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret, securityStamp);
   return jsonResponse({
     object: 'attachment-fileUpload',
     attachmentId,
@@ -496,8 +518,12 @@ export async function handlePublicUploadAttachment(
     return errorResponse('Cannot upload attachments to a deleted cipher. Restore it first.', 400);
   }
   // deep2280: banned owners' pre-issued file tokens stop working.
-  const ownerRow = await env.DB.prepare('SELECT status FROM users WHERE id = ? LIMIT 1').bind(claims.userId).first<{ status: string | null }>().catch(() => null);
+  const ownerRow = await env.DB.prepare('SELECT status, security_stamp FROM users WHERE id = ? LIMIT 1').bind(claims.userId).first<{ status: string | null; security_stamp: string | null }>().catch(() => null);
   if (ownerRow?.status !== 'active') return errorResponse('Cipher not found', 404);
+  // deep115440 batch11: a stamp rotation since minting kills the token.
+  if (!await fileTokenStampMatches(claims.stampDigest, jwtSecret, ownerRow.security_stamp)) {
+    return errorResponse('Invalid or expired token', 401);
+  }
   const attachment = await storage.getAttachmentForUser(attachmentId, claims.userId);
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
@@ -562,7 +588,11 @@ export async function handleGetAttachment(
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
-  const token = await createFileDownloadToken(cipherId, attachmentId, jwtSecret);
+  const securityStamp = await ownerSecurityStamp(env, userId);
+  if (!securityStamp) {
+    return errorResponse('Server configuration error', 500);
+  }
+  const token = await createFileDownloadToken(cipherId, attachmentId, jwtSecret, securityStamp);
   
   // Generate download URL with token
   const url = new URL(request.url);
@@ -750,8 +780,13 @@ export async function handlePublicDownloadAttachment(
   // Check before fetching the blob or consuming the single-use
   // token, so restoring the item leaves the ticket still usable.
   if (cipherRow?.deletedAt) return errorResponse('Attachment not found', 404);
-  const dlOwner = cipherRow ? await env.DB.prepare('SELECT status FROM users WHERE id = ? LIMIT 1').bind(cipherRow.userId).first<{ status: string | null }>().catch(() => null) : null;
+  const dlOwner = cipherRow ? await env.DB.prepare('SELECT status, security_stamp FROM users WHERE id = ? LIMIT 1').bind(cipherRow.userId).first<{ status: string | null; security_stamp: string | null }>().catch(() => null) : null;
   if (dlOwner?.status !== 'active') return errorResponse('Attachment not found', 404);
+  // deep115440 batch11: stamp rotation since minting kills the
+  // token; checked before the blob fetch / single-use consume.
+  if (!await fileTokenStampMatches(claims.stampDigest, secret, dlOwner.security_stamp)) {
+    return errorResponse('Invalid or expired token', 401);
+  }
 
   const path = getAttachmentObjectKey(cipherId, attachmentId);
   // deep4080: a spent token is refused before fetching the blob.

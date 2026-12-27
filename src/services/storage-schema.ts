@@ -40,7 +40,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS domain_settings (' +
   'user_id TEXT PRIMARY KEY, equivalent_domains TEXT NOT NULL DEFAULT \'[]\', custom_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', updated_at TEXT NOT NULL, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
-  'ALTER TABLE domain_settings ADD COLUMN custom_equivalent_domains TEXT NOT NULL DEFAULT \'[]\'',
+  // deep115440 batch10: nullable, no default (CREATE above keeps
+  // NOT NULL DEFAULT '[]'). A legacy equivalent-only row must read
+  // back NULL so the mapper synthesizes custom rules from
+  // equivalent_domains; a materialized '[]' is a valid "owner
+  // deleted every rule" value and would shadow that fallback.
+  'ALTER TABLE domain_settings ADD COLUMN custom_equivalent_domains TEXT',
   'ALTER TABLE domain_settings ADD COLUMN excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\'',
 
   'CREATE TABLE IF NOT EXISTS user_revisions (' +
@@ -55,7 +60,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE ciphers ADD COLUMN archived_at TEXT',
   'ALTER TABLE ciphers ADD COLUMN folder_id TEXT',
   'ALTER TABLE ciphers ADD COLUMN notes TEXT',
-  'ALTER TABLE ciphers ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+  // deep115440 batch10: nullable, no default (CREATE above keeps
+  // NOT NULL DEFAULT 0). A legacy row's favorite lives in the data
+  // JSON and the mapper falls back to it only when the column is
+  // NULL; a materialized 0 would shadow it and unfavorite the item.
+  'ALTER TABLE ciphers ADD COLUMN favorite INTEGER',
   'ALTER TABLE ciphers ADD COLUMN reprompt INTEGER',
   'ALTER TABLE ciphers ADD COLUMN key TEXT',
   'ALTER TABLE ciphers ADD COLUMN deleted_at TEXT',
@@ -349,6 +358,35 @@ async function ensureAdminUserExists(db: D1Database): Promise<void> {
 const ALTER_ADD_COLUMN = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/i;
 const CREATE_TABLE = /^CREATE TABLE IF NOT EXISTS /i;
 const CREATE_INDEX_OR_TRIGGER = /^CREATE (UNIQUE )?INDEX|^CREATE TRIGGER/i;
+
+// deep115440 batch10: the cold-isolate probe in storage.ts verifies
+// the full schema shape before trusting schema.version. Both lists
+// are derived from the statements above (plus the quota tables and
+// the config table ensureStorageSchema creates inline) so a new
+// table/ALTER column is probed automatically instead of drifting
+// out of a hand-maintained copy.
+const CREATE_TABLE_NAME = /^CREATE TABLE IF NOT EXISTS (\w+)/i;
+export const STORAGE_SCHEMA_TABLES: readonly string[] = [...new Set([
+  'config',
+  ...[...SCHEMA_STATEMENTS, ...STORAGE_QUOTA_TRIGGERS, ...VAULT_DATA_QUOTA_TRIGGERS]
+    .flatMap((stmt) => {
+      const match = CREATE_TABLE_NAME.exec(stmt.trim());
+      return match ? [match[1]] : [];
+    }),
+])];
+export const STORAGE_SCHEMA_ALTER_COLUMNS: Readonly<Record<string, readonly string[]>> =
+  Object.fromEntries(
+    [...new Set(SCHEMA_STATEMENTS.flatMap((stmt) => {
+      const match = ALTER_ADD_COLUMN.exec(stmt.trim());
+      return match ? [match[1]] : [];
+    }))].map((table) => [
+      table,
+      SCHEMA_STATEMENTS.flatMap((stmt) => {
+        const match = ALTER_ADD_COLUMN.exec(stmt.trim());
+        return match && match[1] === table ? [match[2]] : [];
+      }),
+    ])
+  );
 
 export interface EnsureStorageSchemaResult {
   /** Critical statements (unique indexes / triggers) that failed. */

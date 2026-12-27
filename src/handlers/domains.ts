@@ -266,13 +266,21 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     'globalEquivalentDomains',
     'GlobalEquivalentDomains',
   ]);
-  const customEquivalentDomains = customEquivalentDomainsRaw === undefined
+  // deep115440: fields the payload omits are merged from the
+  // LATEST stored settings after proof (below), not only from
+  // this pre-proof snapshot — a concurrent update landing during
+  // proof must not be silently reverted by a partial update.
+  // Provided fields keep last-writer-wins.
+  const customOmitted = customEquivalentDomainsRaw === undefined
+    && equivalentDomainsRaw === undefined;
+  const excludedOmitted = excludedGlobalEquivalentDomainsRaw === undefined;
+  let customEquivalentDomains = customEquivalentDomainsRaw === undefined
     ? (equivalentDomainsRaw === undefined
         ? current.customEquivalentDomains
         : normalizeCustomEquivalentDomains(normalizeEquivalentDomains(equivalentDomainsRaw)))
     : normalizeCustomEquivalentDomains(customEquivalentDomainsRaw);
-  const equivalentDomains = customRulesToActiveEquivalentDomains(customEquivalentDomains);
-  const excludedGlobalEquivalentDomains = excludedGlobalEquivalentDomainsRaw === undefined
+  let equivalentDomains = customRulesToActiveEquivalentDomains(customEquivalentDomains);
+  let excludedGlobalEquivalentDomains = excludedGlobalEquivalentDomainsRaw === undefined
     ? current.excludedGlobalEquivalentDomains
     : normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw);
   // deep2760: a normalized no-op saves nothing, bumps nothing,
@@ -295,29 +303,32 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   // with the current row's stored bytes swapped out, mirroring the
   // quota trigger. Without it an over-quota rule set burned the
   // one-time code and only then aborted at save.
-  const newRowBytes = vaultDataRowBytes([
-    JSON.stringify(equivalentDomains),
-    JSON.stringify(customEquivalentDomains),
-    JSON.stringify(excludedGlobalEquivalentDomains),
-  ]);
-  let existingBytes = 0;
-  try {
-    const [totalBytes, oldRow] = await Promise.all([
-      getUserVaultDataBytes(env.DB, userId),
-      env.DB.prepare(
-        'SELECT length(CAST(COALESCE(equivalent_domains, \'\') AS BLOB))' +
-        ' + length(CAST(COALESCE(custom_equivalent_domains, \'\') AS BLOB))' +
-        ' + length(CAST(COALESCE(excluded_global_equivalent_domains, \'\') AS BLOB)) AS bytes' +
-        ' FROM domain_settings WHERE user_id = ?'
-      ).bind(userId).first<{ bytes: number }>(),
+  const domainQuotaExceeded = async (): Promise<boolean> => {
+    const newRowBytes = vaultDataRowBytes([
+      JSON.stringify(equivalentDomains),
+      JSON.stringify(customEquivalentDomains),
+      JSON.stringify(excludedGlobalEquivalentDomains),
     ]);
-    existingBytes = Math.max(0, totalBytes - Number(oldRow?.bytes ?? 0));
-  } catch {
-    // Usage unreadable: the single-row cap below still applies and
-    // the save trigger remains the authority on the total.
-    existingBytes = 0;
-  }
-  if (exceedsVaultDataQuota(existingBytes, [newRowBytes])) {
+    let existingBytes = 0;
+    try {
+      const [totalBytes, oldRow] = await Promise.all([
+        getUserVaultDataBytes(env.DB, userId),
+        env.DB.prepare(
+          'SELECT length(CAST(COALESCE(equivalent_domains, \'\') AS BLOB))' +
+          ' + length(CAST(COALESCE(custom_equivalent_domains, \'\') AS BLOB))' +
+          ' + length(CAST(COALESCE(excluded_global_equivalent_domains, \'\') AS BLOB)) AS bytes' +
+          ' FROM domain_settings WHERE user_id = ?'
+        ).bind(userId).first<{ bytes: number }>(),
+      ]);
+      existingBytes = Math.max(0, totalBytes - Number(oldRow?.bytes ?? 0));
+    } catch {
+      // Usage unreadable: the single-row cap below still applies and
+      // the save trigger remains the authority on the total.
+      existingBytes = 0;
+    }
+    return exceedsVaultDataQuota(existingBytes, [newRowBytes]);
+  };
+  if (await domainQuotaExceeded()) {
     return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
   }
   // Exact wording: errorResponse appends the Web Vault guidance for it.
@@ -329,10 +340,19 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   if (!await freshActorAfterProof(storage, user)) {
     return attachRotatedRecoveryCode(errorResponse('Account changed during verification; retry', 409), stepUpResult);
   }
+  // deep115440: merge omitted fields from the latest stored
+  // settings and recompute the derived equivalentDomains, so a
+  // concurrent change to an omitted field survives this partial
+  // update instead of being reverted to the pre-proof snapshot.
+  const latest = await storage.getUserDomainSettings(userId);
+  if (customOmitted) customEquivalentDomains = latest.customEquivalentDomains;
+  if (excludedOmitted) {
+    excludedGlobalEquivalentDomains = latest.excludedGlobalEquivalentDomains;
+  }
+  equivalentDomains = customRulesToActiveEquivalentDomains(customEquivalentDomains);
   // deep37440 G-M1: a concurrent update during proof may have
   // already landed exactly these rules; writing again would bump,
   // notify and audit a change that is no longer a change.
-  const latest = await storage.getUserDomainSettings(userId);
   if (canonicalDomainSettings({
     equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains,
   }) === canonicalDomainSettings(latest)) {
@@ -341,6 +361,13 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       latest.customEquivalentDomains,
       latest.excludedGlobalEquivalentDomains
     )), stepUpResult);
+  }
+  // deep115440: the merged row can be larger than the pre-proof
+  // one (concurrent omitted field grew); re-check quota against
+  // current usage before writing, same measure as above.
+  if (await domainQuotaExceeded()) {
+    return attachRotatedRecoveryCode(
+      errorResponse(VAULT_DATA_QUOTA_ERROR, 413), stepUpResult);
   }
 
   // Domain rules ride the sync payload, so a change (including revoking
@@ -390,7 +417,7 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     metadata: {
       count: customEquivalentDomains.length,
       changed: JSON.stringify([customEquivalentDomains, excludedGlobalEquivalentDomains])
-        !== JSON.stringify([current.customEquivalentDomains, current.excludedGlobalEquivalentDomains]),
+        !== JSON.stringify([latest.customEquivalentDomains, latest.excludedGlobalEquivalentDomains]),
       ...auditRequestMetadata(request),
     },
   });

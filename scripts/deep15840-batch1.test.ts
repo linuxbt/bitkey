@@ -345,7 +345,7 @@ test('deep15840 4: public download refuses pending upload before blob/token use'
   f.sqlite.prepare(
     "INSERT INTO attachments(id,cipher_id,file_name,size,size_name,key,upload_pending,upload_pending_since) VALUES('a1','c1','a.bin',10,'10','7.AA==',1,?)"
   ).run(Date.now());
-  const token = await createFileDownloadToken('c1', 'a1', f.env.JWT_SECRET);
+  const token = await createFileDownloadToken('c1', 'a1', f.env.JWT_SECRET, 'stamp');
   const download = () => handlePublicDownloadAttachment(
     new Request(`https://vault.test/api/attachments/c1/a1?token=${encodeURIComponent(token)}`),
     f.env, 'c1', 'a1');

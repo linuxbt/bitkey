@@ -1,6 +1,7 @@
 import type { JWTPayload } from '../types';
 import { LIMITS } from '../config/limits';
 import { isCanonicalBase64UrlSegment } from './canonical-base64';
+import { constantTimeEquals } from './api-key';
 
 const ISSUER = 'nodewarden';
 const AUDIENCES = {
@@ -130,10 +131,37 @@ export function createRefreshToken(): string {
   return base64UrlEncode(bytes);
 }
 
+// deep115440 batch11: file tokens (attachment upload/download,
+// Send upload) carry an HMAC digest of the owner's security stamp
+// at mint time, and the public use points compare it against the
+// owner's CURRENT stamp. Rotating the stamp (password change, 2FA
+// change, session revocation) therefore kills already-issued file
+// tokens instead of leaving them usable for their remaining TTL.
+// The raw stamp never rides in the token. Legacy tokens minted
+// before this claim existed are refused outright rather than
+// grandfathered: they live at most 5 minutes, an in-flight
+// upload/download simply re-requests (renew / fresh download URL,
+// the pending row is untouched), and accepting claim-less tokens
+// would keep exactly the pre-rotation tokens this closes usable
+// after a post-deploy rotation.
+export async function fileTokenStampDigest(secret: string, securityStamp: string): Promise<string> {
+  const signature = await crypto.subtle.sign(
+    'HMAC', await getHmacKey(secret), encoder.encode(`bitkey-file-token-stamp:${securityStamp}`));
+  return base64UrlEncode(new Uint8Array(signature));
+}
+
+export async function fileTokenStampMatches(
+  claimDigest: unknown, secret: string, securityStamp: string | null | undefined
+): Promise<boolean> {
+  if (!validId(claimDigest) || !validId(securityStamp)) return false;
+  return constantTimeEquals(claimDigest, await fileTokenStampDigest(secret, securityStamp));
+}
+
 export interface FileDownloadClaims {
   cipherId: string;
   attachmentId: string;
   jti: string;
+  stampDigest: string;
   exp: number;
 }
 
@@ -141,25 +169,38 @@ export interface AttachmentUploadClaims {
   userId: string;
   cipherId: string;
   attachmentId: string;
+  stampDigest: string;
   exp: number;
 }
 
-export function createFileDownloadToken(cipherId: string, attachmentId: string, secret: string): Promise<string> {
-  return signToken('attachment_download', { cipherId, attachmentId, jti: createRefreshToken() }, secret);
+export async function createFileDownloadToken(
+  cipherId: string, attachmentId: string, secret: string, securityStamp: string
+): Promise<string> {
+  return signToken('attachment_download', {
+    cipherId, attachmentId, jti: createRefreshToken(),
+    stampDigest: await fileTokenStampDigest(secret, securityStamp),
+  }, secret);
 }
 
 export async function verifyFileDownloadToken(token: string, secret: string): Promise<FileDownloadClaims | null> {
   const claims = await verifyToken<FileDownloadClaims>(token, secret, 'attachment_download');
-  return claims && validId(claims.cipherId) && validId(claims.attachmentId) && validId(claims.jti) ? claims : null;
+  return claims && validId(claims.cipherId) && validId(claims.attachmentId) && validId(claims.jti)
+    && validId(claims.stampDigest) ? claims : null;
 }
 
-export function createAttachmentUploadToken(userId: string, cipherId: string, attachmentId: string, secret: string): Promise<string> {
-  return signToken('attachment_upload', { userId, cipherId, attachmentId }, secret);
+export async function createAttachmentUploadToken(
+  userId: string, cipherId: string, attachmentId: string, secret: string, securityStamp: string
+): Promise<string> {
+  return signToken('attachment_upload', {
+    userId, cipherId, attachmentId,
+    stampDigest: await fileTokenStampDigest(secret, securityStamp),
+  }, secret);
 }
 
 export async function verifyAttachmentUploadToken(token: string, secret: string): Promise<AttachmentUploadClaims | null> {
   const claims = await verifyToken<AttachmentUploadClaims>(token, secret, 'attachment_upload');
-  return claims && validId(claims.userId) && validId(claims.cipherId) && validId(claims.attachmentId) ? claims : null;
+  return claims && validId(claims.userId) && validId(claims.cipherId) && validId(claims.attachmentId)
+    && validId(claims.stampDigest) ? claims : null;
 }
 
 export interface SendFileDownloadClaims {
@@ -174,6 +215,7 @@ export interface SendFileUploadClaims {
   userId: string;
   sendId: string;
   fileId: string;
+  stampDigest: string;
   exp: number;
 }
 
@@ -186,13 +228,19 @@ export async function verifySendFileDownloadToken(token: string, secret: string)
   return claims && validId(claims.sendId) && validId(claims.fileId) && validId(claims.jti) ? claims : null;
 }
 
-export function createSendFileUploadToken(userId: string, sendId: string, fileId: string, secret: string): Promise<string> {
-  return signToken('send_upload', { userId, sendId, fileId }, secret);
+export async function createSendFileUploadToken(
+  userId: string, sendId: string, fileId: string, secret: string, securityStamp: string
+): Promise<string> {
+  return signToken('send_upload', {
+    userId, sendId, fileId,
+    stampDigest: await fileTokenStampDigest(secret, securityStamp),
+  }, secret);
 }
 
 export async function verifySendFileUploadToken(token: string, secret: string): Promise<SendFileUploadClaims | null> {
   const claims = await verifyToken<SendFileUploadClaims>(token, secret, 'send_upload');
-  return claims && validId(claims.userId) && validId(claims.sendId) && validId(claims.fileId) ? claims : null;
+  return claims && validId(claims.userId) && validId(claims.sendId) && validId(claims.fileId)
+    && validId(claims.stampDigest) ? claims : null;
 }
 
 export interface SendAccessTokenClaims {

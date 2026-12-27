@@ -775,10 +775,16 @@ export function formatAttachmentSize(attachment: CipherAttachment): string {
   if (sizeName) return sizeName;
   const bytes = parseAttachmentSizeBytes(attachment);
   if (bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  // deep115440 batch7: locale decimal/grouping separators, same
+  // fraction digits as before.
+  const fmt2 = new Intl.NumberFormat(getLocale(), {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (bytes < 1024) return `${new Intl.NumberFormat(getLocale()).format(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${fmt2.format(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${fmt2.format(bytes / (1024 * 1024))} MB`;
+  return `${fmt2.format(bytes / (1024 * 1024 * 1024))} GB`;
 }
 
 export function sortTimeValue(cipher: Cipher): number {

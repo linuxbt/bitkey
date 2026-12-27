@@ -341,9 +341,23 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   // in registerBackupPublicKey covers the common case; this partial unique index
   // makes a concurrent second insert fail atomically instead of leaving two
   // active keys (which would strand backups the user cannot restore).
-  await env.DB.prepare(
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_public_keys_single_active ON ${BACKUP_PUBLIC_KEY_TABLE}(status) WHERE status = 'active'`
-  ).run();
+  // deep115440 batch10: a legacy table that already holds two active
+  // rows cannot build the index; throwing here bricked every backup
+  // key read/register on such an install. Log and continue without
+  // deleting or retiring either row — which key is authoritative is
+  // the admin's call (retire one, then the next ensure builds the
+  // index; creation is retried on every ensure until then).
+  try {
+    await env.DB.prepare(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_public_keys_single_active ON ${BACKUP_PUBLIC_KEY_TABLE}(status) WHERE status = 'active'`
+    ).run();
+  } catch (error) {
+    console.error(
+      'Backup public key single-active index could not be created ' +
+      '(legacy table may hold multiple active keys); continuing without it, no rows changed',
+      error
+    );
+  }
 }
 
 async function readActiveBackupPublicKeyRow(env: Env): Promise<BackupPublicKeyRow | null> {
@@ -925,9 +939,15 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
   // table, and dropping that would delete the migrated signer.
   const currentSql = await readSignerTableSql(env);
   if (currentSql && currentSql.replace(/\s+/g, ' ').toLowerCase().includes('singleton')) return;
-  await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
+  // deep115440 batch10: DROP + RENAME ride one D1 batch (atomic), so
+  // no crash/concurrent reader can observe the signer table missing
+  // between the two statements; the leftover-adoption path above
+  // only remains for migrations interrupted by older code.
   try {
-    await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+    await env.DB.batch([
+      env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`),
+      env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`),
+    ]);
   } catch (error) {
     if (!await readSignerTableSql(env)) throw error;
   }
