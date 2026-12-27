@@ -60,6 +60,25 @@ test('#167: out-of-alphabet separator/domain fall back, defaults intact', () => 
   assert.equal(stored.email.domain, defaultGeneratorSettings.email.domain);
 });
 
+test('#167: literal fallbacks match defaults for invalid values', () => {
+  const stored = generatorSettingsForStorage({
+    ...defaultGeneratorSettings,
+    mode: 'bogus',
+    password: { ...defaultGeneratorSettings.password, length: Number.NaN, minUppercase: Number.NaN },
+    passphrase: { ...defaultGeneratorSettings.passphrase, words: Number.NaN, separator: 'é' },
+    email: { ...defaultGeneratorSettings.email, type: 'bogus', domain: 'exämple.com' },
+    sshKey: { ...defaultGeneratorSettings.sshKey, rsaLength: 1024 },
+  } as any);
+  assert.equal(stored.mode, defaultGeneratorSettings.mode);
+  assert.equal(stored.password.length, defaultGeneratorSettings.password.length);
+  assert.equal(stored.password.minUppercase, defaultGeneratorSettings.password.minUppercase);
+  assert.equal(stored.passphrase.words, defaultGeneratorSettings.passphrase.words);
+  assert.equal(stored.passphrase.separator, defaultGeneratorSettings.passphrase.separator);
+  assert.equal(stored.email.type, defaultGeneratorSettings.email.type);
+  assert.equal(stored.email.domain, defaultGeneratorSettings.email.domain);
+  assert.equal(stored.sshKey.rsaLength, defaultGeneratorSettings.sshKey.rsaLength);
+});
+
 test('#168/#169: malformed attachment metadata and URI entries still counted', () => {
   const result = normalizeBitwardenImport({
     items: [{

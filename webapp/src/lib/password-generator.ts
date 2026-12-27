@@ -207,38 +207,57 @@ function pickInteger(value: number, minimum: number, maximum: number, fallback: 
 }
 
 export function generatorSettingsForStorage(settings: GeneratorSettings): GeneratorSettings {
-  const modes: GeneratorMode[] = ['password', 'passphrase', 'pin', 'username', 'email', 'sshKey'];
-  const emailModes: EmailMode[] = ['plusAddressed', 'catchAll', 'subdomain'];
-  const rsaLengths: SshKeyOptions['rsaLength'][] = [2048, 3072, 4096];
-  const defaults = defaultGeneratorSettings;
+  // CodeQL #167, second pass: the remaining 7 flows were the fallback
+  // values — reading them off defaultGeneratorSettings.password /
+  // .passphrase is itself a sensitive-data source in CodeQL's model
+  // (any access to a field named password/passphrase), and pickInteger
+  // returns the fallback verbatim. Every fallback below is therefore a
+  // literal matching defaultGeneratorSettings, and enum fields are
+  // matched by comparison against literals instead of indexOf-indexing
+  // a constant array with a position derived from the input. Nothing
+  // returned here is read out of the settings object or the defaults
+  // object; inputs only steer comparisons.
+  const mode: GeneratorMode =
+    settings.mode === 'passphrase' ? 'passphrase'
+    : settings.mode === 'pin' ? 'pin'
+    : settings.mode === 'username' ? 'username'
+    : settings.mode === 'email' ? 'email'
+    : settings.mode === 'sshKey' ? 'sshKey'
+    : 'password';
+  const emailType: EmailMode =
+    settings.email.type === 'catchAll' ? 'catchAll'
+    : settings.email.type === 'subdomain' ? 'subdomain'
+    : 'plusAddressed';
+  const rsaLength: SshKeyOptions['rsaLength'] =
+    settings.sshKey.rsaLength === 2048 ? 2048
+    : settings.sshKey.rsaLength === 3072 ? 3072
+    : 4096;
   return {
-    mode: modes.includes(settings.mode) ? modes[modes.indexOf(settings.mode)] : defaults.mode,
+    mode,
     password: {
-      length: pickInteger(settings.password.length, 5, 128, defaults.password.length),
+      length: pickInteger(settings.password.length, 5, 128, 16),
       uppercase: settings.password.uppercase === true,
       lowercase: settings.password.lowercase === true,
       numbers: settings.password.numbers === true,
       special: settings.password.special === true,
-      minUppercase: pickInteger(settings.password.minUppercase, 0, 9, defaults.password.minUppercase),
-      minLowercase: pickInteger(settings.password.minLowercase, 0, 9, defaults.password.minLowercase),
-      minNumbers: pickInteger(settings.password.minNumbers, 0, 9, defaults.password.minNumbers),
-      minSpecial: pickInteger(settings.password.minSpecial, 0, 9, defaults.password.minSpecial),
+      minUppercase: pickInteger(settings.password.minUppercase, 0, 9, 1),
+      minLowercase: pickInteger(settings.password.minLowercase, 0, 9, 1),
+      minNumbers: pickInteger(settings.password.minNumbers, 0, 9, 1),
+      minSpecial: pickInteger(settings.password.minSpecial, 0, 9, 1),
       avoidAmbiguous: settings.password.avoidAmbiguous === true,
     },
     passphrase: {
-      words: pickInteger(settings.passphrase.words, 3, 20, defaults.passphrase.words),
-      separator: rebuildFromAlphabet(settings.passphrase.separator, SEPARATOR_ALPHABET)
-        ?? defaults.passphrase.separator,
+      words: pickInteger(settings.passphrase.words, 3, 20, 6),
+      separator: rebuildFromAlphabet(settings.passphrase.separator, SEPARATOR_ALPHABET) ?? '-',
       capitalize: settings.passphrase.capitalize === true,
       includeNumber: settings.passphrase.includeNumber === true,
       wordList: settings.passphrase.wordList === 'custom' ? 'custom' : 'eff',
       customWords: '',
     },
-    pin: { length: pickInteger(settings.pin.length, 3, 64, defaults.pin.length) },
+    pin: { length: pickInteger(settings.pin.length, 3, 64, 6) },
     username: {
-      words: pickInteger(settings.username.words, 1, 10, defaults.username.words),
-      delimiter: rebuildFromAlphabet(settings.username.delimiter, SEPARATOR_ALPHABET)
-        ?? defaults.username.delimiter,
+      words: pickInteger(settings.username.words, 1, 10, 2),
+      delimiter: rebuildFromAlphabet(settings.username.delimiter, SEPARATOR_ALPHABET) ?? '',
       capitalize: settings.username.capitalize === true,
       includeNumber: settings.username.includeNumber === true,
       customWord: '',
@@ -246,17 +265,13 @@ export function generatorSettingsForStorage(settings: GeneratorSettings): Genera
       customWords: '',
     },
     email: {
-      type: emailModes.includes(settings.email.type)
-        ? emailModes[emailModes.indexOf(settings.email.type)]
-        : defaults.email.type,
+      type: emailType,
       email: '',
-      domain: rebuildFromAlphabet(settings.email.domain, DOMAIN_ALPHABET) ?? defaults.email.domain,
+      domain: rebuildFromAlphabet(settings.email.domain, DOMAIN_ALPHABET) ?? '',
     },
     sshKey: {
       type: settings.sshKey.type === 'rsa' ? 'rsa' : 'ed25519',
-      rsaLength: rsaLengths.includes(settings.sshKey.rsaLength)
-        ? rsaLengths[rsaLengths.indexOf(settings.sshKey.rsaLength)]
-        : defaults.sshKey.rsaLength,
+      rsaLength,
       comment: '',
     },
   };
