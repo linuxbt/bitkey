@@ -97,8 +97,9 @@ jobs:
 
       # Gate: uploading SARIF alone never fails the job, so fail explicitly
       # on unsuppressed high/critical security results (rule
-      # security-severity >= 7.0; rules without a security-severity score
-      # gate on level=error). Quality-only findings stay advisory in the
+      # security-severity >= 7.0; security-tagged rules without a
+      # security-severity score gate on level=error). Quality-only
+      # findings stay advisory in the
       # Security tab. Results suppressed in source (// codeql[<rule-id>],
       # registered in .github/codeql-exclusions.yml) carry SARIF
       # suppressions[] and do not trip the gate while the suppression
@@ -143,8 +144,21 @@ jobs:
                           for inv in invocations)):
                       print("::error::CodeQL SARIF invocation failed; failing closed.")
                       sys.exit(1)
-                  rules = run.get("tool", {}).get("driver", {}).get("rules", [])
-                  by_id = {r.get("id"): r for r in rules}
+                  # Rule metadata (security-severity, default level)
+                  # may live under tool.extensions[].rules instead of
+                  # tool.driver.rules (query-pack rules do); reading
+                  # only the driver leaves severity unknown and every
+                  # level=error quality result trips the gate even at
+                  # zero alerts (CI 2026-12-27, both languages).
+                  # result.ruleIndex indexes driver.rules only.
+                  tool = run.get("tool") or {}
+                  rules = (tool.get("driver") or {}).get("rules") or []
+                  by_id = {r.get("id"): r for r in rules if isinstance(r, dict)}
+                  for ext in tool.get("extensions") or []:
+                      if isinstance(ext, dict):
+                          for r in ext.get("rules") or []:
+                              if isinstance(r, dict):
+                                  by_id.setdefault(r.get("id"), r)
                   for result in run.get("results", []):
                       # deep122640 F6: a suppression only skips the gate
                       # while it stands — status "rejected" means the
@@ -166,8 +180,19 @@ jobs:
                           severity = None
                       level = result.get("level") or rule.get(
                           "defaultConfiguration", {}).get("level", "warning")
+                      # Quality rules carry no security-severity and
+                      # may default to level=error; gating those made
+                      # the workflow fail whenever any quality error
+                      # existed, contradicting "quality-only findings
+                      # stay advisory" above (failing before alerts
+                      # reached zero, both languages). The error-level
+                      # fallback now applies only to security-tagged
+                      # rules, or to results whose rule metadata is
+                      # missing entirely (fail closed).
+                      tags = props.get("tags") or []
                       if (severity is not None and severity >= 7.0) or (
-                              severity is None and level == "error"):
+                              severity is None and level == "error" and (
+                                  not rule or "security" in tags)):
                           loc = ""
                           try:
                               phys = result["locations"][0]["physicalLocation"]
