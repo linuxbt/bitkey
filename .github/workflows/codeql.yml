@@ -41,18 +41,21 @@ jobs:
         include:
           - language: actions
             build-mode: none
-            extra-queries: ""
+            extra-packs: ""
           - language: javascript-typescript
             build-mode: none
             # AlertSuppression tags results matched by in-source
             # // codeql[<rule-id>] comments with SARIF suppressions[] so the
             # dismiss-alerts step below can dismiss them; GitHub code
-            # scanning itself ignores SARIF suppressions. It must go
-            # through the init action's `queries` input: `packs` takes
-            # scope/name pack references, and passing the pack:query
-            # spec there meant the query never ran and no suppression
-            # was ever tagged (alerts #91/#161/#165/#166 stayed open).
-            extra-queries: ",codeql/javascript-queries:AlertSuppression.ql"
+            # scanning itself ignores SARIF suppressions. It goes through
+            # the init action's `packs` input as a pack:query specifier
+            # (advanced-security/dismiss-alerts README: packs:
+            # codeql/java-queries:AlertSuppression.ql). Do NOT move it to
+            # `queries`: that input takes suite names / external-repo
+            # specifiers and database init fatals with "Specifier for
+            # external repository is invalid:
+            # codeql/javascript-queries:AlertSuppression.ql" (CI 2026-12-27).
+            extra-packs: "codeql/javascript-queries:AlertSuppression.ql"
 
     steps:
       - name: Checkout repository
@@ -70,7 +73,8 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-extended,security-and-quality${{ matrix.extra-queries }}
+          queries: security-extended,security-and-quality
+          packs: ${{ matrix.extra-packs }}
 
       - name: Perform CodeQL Analysis
         id: analyze
@@ -117,7 +121,28 @@ jobs:
           for path in files:
               with open(path, encoding="utf-8") as fh:
                   sarif = json.load(fh)
-              for run in sarif.get("runs", []):
+              # deep127440 C8: an empty/malformed SARIF must fail
+              # closed, not read as zero findings — at least one
+              # run, the expected tool driver, a results array,
+              # and no failed invocation.
+              runs = sarif.get("runs") if isinstance(sarif, dict) else None
+              if not isinstance(runs, list) or not runs:
+                  print("::error::CodeQL SARIF has no runs; failing closed.")
+                  sys.exit(1)
+              for run in runs:
+                  driver = ((run.get("tool") or {}).get("driver") or {}) if isinstance(run, dict) else {}
+                  if not str(driver.get("name", "")).lower().startswith("codeql"):
+                      print("::error::CodeQL SARIF driver %r is not codeql; failing closed." % driver.get("name"))
+                      sys.exit(1)
+                  if not isinstance(run.get("results"), list):
+                      print("::error::CodeQL SARIF run has no results array; failing closed.")
+                      sys.exit(1)
+                  invocations = run.get("invocations")
+                  if invocations is not None and (not isinstance(invocations, list) or any(
+                          not isinstance(inv, dict) or inv.get("executionSuccessful") is False
+                          for inv in invocations)):
+                      print("::error::CodeQL SARIF invocation failed; failing closed.")
+                      sys.exit(1)
                   rules = run.get("tool", {}).get("driver", {}).get("rules", [])
                   by_id = {r.get("id"): r for r in rules}
                   for result in run.get("results", []):
