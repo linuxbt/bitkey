@@ -7,7 +7,7 @@ export function cipherFieldMetadata(field: object): Pick<VaultDraftField, 'linke
   return {
     ...(typeof raw.linkedId === 'number' || raw.linkedId === null ? { linkedId: raw.linkedId } : {}),
     extra: Object.fromEntries(Object.entries(raw).filter(([key]) =>
-      !['type', 'name', 'value', 'linkedId'].includes(key) && !/^dec[A-Z]/.test(key)
+      !['type', 'name', 'value', 'linkedId'].includes(key) && !/^[Dd]ec(?:[A-Z]|[_-])/.test(key)
     )),
   };
 }

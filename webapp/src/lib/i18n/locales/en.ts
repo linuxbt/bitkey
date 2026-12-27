@@ -1,6 +1,6 @@
 // Complete English locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const en: Record<string, string> = {
-  "txt_csv_formula_warning": "CSV keeps passwords and TOTP secrets exact so re-import does not change them; other formula-like cells are tab-prefixed. Spreadsheet apps may still execute password/TOTP values beginning with =, +, - or @ as formulas, and CSV cannot carry passkeys, password history or attachments. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
+  "txt_csv_formula_warning": "CSV keeps passwords and TOTP secrets exact so re-import does not change them; other formula-like cells are tab-prefixed. Spreadsheet apps may still execute password/TOTP values beginning with =, +, - or @ as formulas. Passkeys and password history are carried only in Bitkey's extension column, so other password managers will not import them; attachments and empty folders are not exported. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
   "txt_kdf_settings": "Key derivation (KDF)",
   "txt_offline_unlock_opt_in": "Enable offline unlock on this device",
   "txt_offline_unlock_opt_in_help": "Off by default. This stores a password-encrypted vault key locally, which permits offline password guessing if the browser data is stolen. Enable only on a trusted device; sign in again to activate. Offline unlock expires 30 days after your last online sign-in.",

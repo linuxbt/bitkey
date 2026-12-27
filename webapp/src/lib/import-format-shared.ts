@@ -95,34 +95,43 @@ const DROPPED_ATTACHMENT_ARRAY_KEYS = new Set([
   'attached_files',
 ]);
 
-export function countDroppedAttachmentsInValue(value: unknown, depth = 0): number {
-  if (!value || typeof value !== 'object' || depth > 12) return 0;
-  if (Array.isArray(value)) {
-    return value.reduce((sum, entry) => sum + countDroppedAttachmentsInValue(entry, depth + 1), 0);
-  }
+export function countDroppedAttachmentsInValue(value: unknown): number {
+  // deep117840 D2: iterative walk — the old recursion stopped at
+  // depth 12, silently undercounting dropped attachments nested
+  // deeper than that (and a raised cap would risk the call stack
+  // on adversarial nesting). The explicit stack is heap-bound.
   let count = 0;
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    const normalizedKey = key.toLowerCase();
-    if (DROPPED_ATTACHMENT_ARRAY_KEYS.has(normalizedKey) && Array.isArray(entry)) {
-      count += entry.filter((item) => item && typeof item === 'object').length;
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const current = stack.pop();
+    if (!current || typeof current !== 'object') continue;
+    if (Array.isArray(current)) {
+      for (const entry of current) stack.push(entry);
       continue;
     }
-    // 1Password document items / file fields: { documentAttributes: {...} }
-    // and section field values shaped { file: { fileName, ... } }.
-    if (normalizedKey === 'documentattributes' && entry && typeof entry === 'object') {
-      count += 1;
-      continue;
+    for (const [key, entry] of Object.entries(current as Record<string, unknown>)) {
+      const normalizedKey = key.toLowerCase();
+      if (DROPPED_ATTACHMENT_ARRAY_KEYS.has(normalizedKey) && Array.isArray(entry)) {
+        count += entry.filter((item) => item && typeof item === 'object').length;
+        continue;
+      }
+      // 1Password document items / file fields: { documentAttributes: {...} }
+      // and section field values shaped { file: { fileName, ... } }.
+      if (normalizedKey === 'documentattributes' && entry && typeof entry === 'object') {
+        count += 1;
+        continue;
+      }
+      if (
+        normalizedKey === 'file' &&
+        entry &&
+        typeof entry === 'object' &&
+        ('fileName' in (entry as Record<string, unknown>) || 'filename' in (entry as Record<string, unknown>))
+      ) {
+        count += 1;
+        continue;
+      }
+      stack.push(entry);
     }
-    if (
-      normalizedKey === 'file' &&
-      entry &&
-      typeof entry === 'object' &&
-      ('fileName' in (entry as Record<string, unknown>) || 'filename' in (entry as Record<string, unknown>))
-    ) {
-      count += 1;
-      continue;
-    }
-    count += countDroppedAttachmentsInValue(entry, depth + 1);
   }
   return count;
 }

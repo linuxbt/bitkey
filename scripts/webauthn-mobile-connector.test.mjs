@@ -96,7 +96,7 @@ test('serializes the exact assertion shape emitted by Bitwarden common-webauthn'
     id: 'credential-id',
     rawId: 'AQL_',
     type: 'public-key',
-    extensions: { appid: false },
+    extensions: {},
     response: { authenticatorData: 'AwQ', clientDataJson: 'BQY', signature: 'Bwg' },
   });
   assert.equal(base64UrlFromBuffer(Uint8Array.from([251, 255])), '-_8');

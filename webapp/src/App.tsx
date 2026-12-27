@@ -73,7 +73,7 @@ import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
 import { clearWebsiteIconCache } from '@/lib/website-icon-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
-import { decryptSendsInWorker, decryptVaultCoreInWorker } from '@/lib/vault-worker';
+import { decryptSendsInWorker, decryptVaultCoreInWorker, isVaultWorkerTerminatedError, terminateVaultWorker } from '@/lib/vault-worker';
 import {
   DEMO_CIPHERS,
   DEMO_ADMIN_INVITES,
@@ -1168,6 +1168,9 @@ export default function App() {
   }
 
   function lockCurrentSession(options: { broadcast?: boolean } = {}) {
+    // deep117840 E4: kill the decrypt worker even if there is no
+    // session left to lock — nothing decrypted outlives the lock.
+    terminateVaultWorker();
     const currentSession = sessionRef.current;
     if (!currentSession) return;
     bumpLockGeneration();
@@ -1218,6 +1221,7 @@ export default function App() {
   }
 
   function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
+    terminateVaultWorker(); // deep117840 E4, as in lockCurrentSession
     bumpLockGeneration();
     void clearCopiedClipboardNow();
     clearAuthFormState();
@@ -1388,12 +1392,20 @@ export default function App() {
     // scroll containers, so a bubble-phase window listener missed
     // activity inside the vault list/detail panes.
     window.addEventListener('scroll', markActivity, { passive: true, capture: true });
+    // deep117840 E1: wheel over a non-scrollable pane (or at its
+    // scroll edge) fires no scroll event, so a user reading with
+    // the wheel alone looked idle and got auto-locked mid-read.
+    // Wheel is deliberate input like pointerdown; mousemove is
+    // deliberately not activity (a bumped desk must not hold the
+    // vault open).
+    window.addEventListener('wheel', markActivity, { passive: true });
     window.addEventListener('touchstart', markActivity, { passive: true });
     window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener('pointerdown', markActivity);
       window.removeEventListener('keydown', markActivity);
       window.removeEventListener('scroll', markActivity, { capture: true });
+      window.removeEventListener('wheel', markActivity);
       window.removeEventListener('touchstart', markActivity);
       window.removeEventListener('storage', handleStorage);
     };
@@ -1746,7 +1758,11 @@ export default function App() {
             symEncKeyB64: session.symEncKey!,
             symMacKeyB64: session.symMacKey!,
           });
-        } catch {
+        } catch (workerError) {
+          // deep117840 E4: lock/logout terminated the worker —
+          // do not fall back to main-thread decrypt with the
+          // captured keys; the outer catch stays silent too.
+          if (isVaultWorkerTerminatedError(workerError)) throw workerError;
           result = await decryptVaultCore({
             folders: encryptedFolders,
             ciphers: encryptedCiphers,
@@ -1783,7 +1799,7 @@ export default function App() {
             // Best-effort compatibility repair must not interrupt normal vault loading.
           });
       } catch (error) {
-        if (!active) return;
+        if (!active || isVaultWorkerTerminatedError(error)) return;
         const message = error instanceof Error ? error.message : t('txt_decrypt_failed_2');
         setVaultDecryptError(message);
         setVaultInitialDecryptDone(true);
@@ -1825,7 +1841,8 @@ export default function App() {
             symMacKeyB64: session.symMacKey!,
             origin: window.location.origin,
           });
-        } catch {
+        } catch (workerError) {
+          if (isVaultWorkerTerminatedError(workerError)) throw workerError;
           sends = await decryptSends({
             sends: encryptedSends,
             symEncKeyB64: session.symEncKey!,
@@ -1838,7 +1855,7 @@ export default function App() {
         setDecryptedSends(sends);
         setSendsDecryptDone(true);
       } catch (error) {
-        if (!active) return;
+        if (!active || isVaultWorkerTerminatedError(error)) return;
         setSendsDecryptDone(true);
         pushToast('error', error instanceof Error ? error.message : t('txt_decrypt_failed_2'));
       }

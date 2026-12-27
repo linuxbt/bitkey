@@ -146,6 +146,44 @@ const CIPHER_NESTED_SNAKE_ALIASES = new Set([
   'last_used_date', 'file_name', 'file_size', 'size_name',
 ]);
 
+// deep117840: mirror the dec/proof deep strip from
+// handlers/ciphers.ts (stripDecAndProofFieldsDeep) so a stored
+// legacy row carrying variant-spelled plaintext/proof fields
+// (DecPassword, dec_password, dec-password, master-password-hash,
+// ...) is cleaned when archive/unarchive/restore/partial rewrites
+// it through buildCipherData, not only on full create/update.
+// Same boundary rule: dec (any case) followed by an uppercase
+// letter or a separator and a letter; a lowercase continuation
+// (decrypted, ...) is an ordinary unknown field and is kept.
+// Proof keys match on the normalized name (separators removed,
+// lowercased). This is a strip only — no other normalization of
+// the stored payload happens here.
+const SENSITIVE_PROOF_FIELD_KEYS = new Set([
+  'masterpasswordhash', 'currenttotptoken', 'totptoken',
+  'recoverycode',
+]);
+
+function isDecOrProofFieldKey(key: string): boolean {
+  if (SENSITIVE_PROOF_FIELD_KEYS.has(
+    key.replace(/[-_]/g, '').toLowerCase())) {
+    return true;
+  }
+  if (key.length < 4 || key.slice(0, 3).toLowerCase() !== 'dec') {
+    return false;
+  }
+  const next = key[3];
+  if (next >= 'A' && next <= 'Z') return true;
+  if (next !== '-' && next !== '_') return false;
+  let index = 3;
+  while (index < key.length && (key[index] === '-' || key[index] === '_')) {
+    index += 1;
+  }
+  if (index >= key.length) return false;
+  const letter = key[index];
+  return (letter >= 'A' && letter <= 'Z')
+    || (letter >= 'a' && letter <= 'z');
+}
+
 function stripNestedSnakeAliases(value: unknown, depth = 0): void {
   if (!value || typeof value !== 'object' || depth > 32) return;
   if (Array.isArray(value)) {
@@ -154,7 +192,7 @@ function stripNestedSnakeAliases(value: unknown, depth = 0): void {
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (CIPHER_NESTED_SNAKE_ALIASES.has(key)) {
+    if (CIPHER_NESTED_SNAKE_ALIASES.has(key) || isDecOrProofFieldKey(key)) {
       delete record[key];
     } else {
       stripNestedSnakeAliases(record[key], depth + 1);

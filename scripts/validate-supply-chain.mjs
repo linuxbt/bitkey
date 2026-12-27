@@ -1027,6 +1027,11 @@ function rejectNestedManifests() {
   // directories are not followed (a symlinked manifest file is
   // still seen by name); the entry cap fails closed instead of
   // scanning an unbounded tree on the build path.
+  // deep117840 F1: the skip applies at the repository root only.
+  // A nested node_modules/dist/.wrangler/.git directory is not
+  // build output of this tree — it is a second install surface
+  // hiding behind a familiar name, so it is scanned like any
+  // other directory and a manifest inside it is rejected.
   const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.wrangler']);
   const found = [];
   let entries = 0;
@@ -1038,7 +1043,9 @@ function rejectNestedManifests() {
       if (entries > 20000) return;
       const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
       if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
-        if (!SKIP_DIRS.has(dirent.name)) walk(path.join(dir, dirent.name), childRel);
+        if (rel !== '' || !SKIP_DIRS.has(dirent.name)) {
+          walk(path.join(dir, dirent.name), childRel);
+        }
       } else if (NESTED_MANIFEST_NAMES.has(dirent.name)) {
         found.push(childRel);
       }
@@ -1856,6 +1863,30 @@ const MUST_IGNORE = [
   'nested/backupCredentials.yaml',
   'src/backupCredentials.json',
   'webapp/src/vaultExport.txt',
+  // deep117840 F3: keystore/seed/wallet/keypair/firebase-adminsdk/
+  // ssh-key data shapes (json/txt), root and nested. Mirrored in
+  // .gitignore and the vite fs.deny list.
+  'keystore.json',
+  'nested/my-keystore.json',
+  'src/keystore.json',
+  'keystore.txt',
+  'seed.txt',
+  'nested/seed.txt',
+  'my-seed.txt',
+  'seed.json',
+  'nested/seed.json',
+  'wallet.json',
+  'nested/wallet.json',
+  'my-wallet.txt',
+  'keypair.json',
+  'nested/keypair.json',
+  'keypair.txt',
+  'firebase-adminsdk.json',
+  'nested/firebase-adminsdk-abc123.json',
+  'ssh-key.txt',
+  'nested/ssh-key.txt',
+  'my-ssh_key.txt',
+  'sshkey.txt',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1912,6 +1943,10 @@ const MUST_NOT_IGNORE = [
   'docs/guide.pdf',
   'docs/guide.docx',
   'webapp/package.json',
+  // deep117840 F3: the new data shapes must not swallow source.
+  'webapp/src/lib/ssh-key-generator.ts',
+  'src/services/wallet.ts',
+  'scripts/keystore-check.ts',
   '.nvmrc',
   '.tool-versions',
   '.pnpmfile.cjs',

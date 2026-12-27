@@ -731,8 +731,14 @@ const PUBLIC_CODE_ASSET_ALLOWLIST = new Set([
   'payment-logos/NOTICE.md',
 ]);
 const PUBLIC_CODE_ASSET_EXTENSIONS = new Set(['.html', '.js', '.md']);
+// deep117840 F2: stems match as substrings, not only as
+// delimiter-bounded words — concatenated names (mysecret.png,
+// apikey.png, masterkey.png) publish just as verbatim. Stems
+// added: apikey/authtoken/session/cookie/master/wallet/keypair.
+// master(?!card) keeps the shipped payment-logos mastercard.svg
+// publishable; no other current public/ segment contains a stem.
 const PUBLIC_SECRET_SHAPE_RE =
-  /(^|[._-])(secret|secrets|credential|credentials|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault)([._-]|$)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
+  /(secret|credential|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault|apikey|authtoken|session|cookie|master(?!card)|wallet|keypair)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
 function assertNoSymlinkedBuildPaths(): void {
   const publicDir = path.resolve(rootDir, 'public');
   const walk = (dir: string, relPrefix = ''): void => {
@@ -1341,6 +1347,22 @@ export default defineConfig(({ mode }) => {
           '**/*.keychain-db',
           '**/*.mobileprovision',
           '**/my-vault.json',
+          // deep117840 F3: mirror the .gitignore keystore/seed/
+          // wallet/keypair/firebase-adminsdk/ssh-key data shapes
+          // (json/txt only, so ssh-key-generator.ts and other
+          // source stay servable in dev).
+          '**/*[Kk]eystore*.{json,txt}',
+          '**/[Ss]eed.{json,txt}',
+          '**/*-[Ss]eed.{json,txt}',
+          '**/[Ss]eed-*.{json,txt}',
+          '**/*_[Ss]eed.{json,txt}',
+          '**/[Ss]eed_*.{json,txt}',
+          '**/*[Ww]allet*.{json,txt}',
+          '**/*[Kk]eypair*.{json,txt}',
+          '**/*[Ff]irebase-adminsdk*.json',
+          '**/*[Ss]sh-key*.{json,txt}',
+          '**/*[Ss]sh_key*.{json,txt}',
+          '**/*[Ss]shkey*.{json,txt}',
         ],
       },
       proxy: {

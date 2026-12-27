@@ -56,7 +56,7 @@
 
 ### 2.1 安全审计修复 - 2026-12-15
 
-**个人 API key、Send 和第三方网站图标查询默认关闭。** 如需启用，请分别添加[构建变量](#可选功能开关)，再重新构建并部署。首位管理员改用您在 Worker Secret 中自行配置的 `ADMIN_SETUP_KEY` 注册（类型选 **Secret**，不要选 Text），不再从部署日志读取。
+**个人 API key 和 Send 默认关闭。** 如需启用，请分别添加[构建变量](#可选功能开关)，再重新构建并部署。**第三方网站图标查询也默认关闭**，但它不是构建功能：如需启用，在 Worker 运行时把 Secret `DISABLE_ICON_DOWNLOAD` 设为 `0`（类型选 **Secret**，不要选 Text；无需重新构建），且仅在您接受把密码库中的网站域名发送给第三方图标服务时才设置。首位管理员改用您在 Worker Secret 中自行配置的 `ADMIN_SETUP_KEY` 注册（类型选 **Secret**，不要选 Text），不再从部署日志读取。
 
 **使用 WebDAV 或 S3 的管理员请在部署前**配置独立的 `BACKUP_SETTINGS_ENCRYPTION_KEY` 和 `BACKUP_ALLOWED_HOSTS`。保留原 `JWT_SECRET`，直到确认旧配置迁移成功并完成恢复测试。详见[远程备份升级步骤](#本次安全升级与备份兼容性)。
 
@@ -71,7 +71,7 @@
 - **Send 密码尝试限流**：`send_access` OAuth 授权和 `/api/sends/access/*` 接口分别拥有独立的每 IP 额度（分别 15 次/分和 10 次/分），泄露的 Send 链接无法被暴力破解。
 - **远程备份目标**每次传输前都会解析主机名，指向私有、回环、链路本地或元数据地址时直接拒绝，DNS 变化无法绕过白名单。
 - **主密码策略** 网页端注册或修改主密码时，现在要求至少 16 位，并同时包含大写字母、小写字母、数字和特殊字符；常用与易猜的主密码（例如 `Admin...`、`123456...`）会被拒绝。注册和改密还会通过 Pwned Passwords 的 k-anonymity 范围接口检查是否属于已泄露密码（只有 SHA-1 前 5 位十六进制字符会离开浏览器），命中已知泄露则拒绝。所有检查都在浏览器内完成，明文主密码不会发送给服务器。
-- **网站图标查询**默认关闭。只有在您接受把密码库中的网站域名发送给第三方图标服务时，才设置 `DISABLE_ICON_DOWNLOAD=0`。
+- **网站图标查询**默认关闭。只有在您接受把密码库中的网站域名发送给第三方图标服务时，才在 Worker 运行时设置 Secret `DISABLE_ICON_DOWNLOAD=0`（不是构建变量）。
 - **CSV 导出**现在直接中和可能被电子表格当成公式的单元格（以 `=`、`+`、`-`、`@`、制表符或回车开头），不再只弹出警告——例外是密码与 TOTP 列永不中和（逐字节保留以便再导入），在电子表格中仍可能被当公式执行。绝不要用电子表格打开 CSV 导出，不确定时用加密 JSON。
 
 **本地验证**已通过 230 项测试、前后端 TypeScript 检查和 11 种语言校验。已核对网页端和 Worker 的五组构建产物，覆盖单独开启各项功能、同时开启、均未配置和变量值无效的情况。切换 Send 开关后，网页端下次联网时会重新同步，离线时仍可查看已缓存的密码库条目。旧凭据迁移已用本地 D1 测试数据验证。生产 D1 迁移结果及远程备份恢复仍需管理员在部署后确认。
@@ -248,7 +248,7 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 可选功能开关
 
-以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，避免依赖在 lockfile/registry 校验之前被自动安装（部署命令只跑本地 lockfile/域名校验；双 tsc 与全测试在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。这三个 `ENABLE_*` 构建变量加上 `SKIP_DEPENDENCY_INSTALL=1` 是唯一的明文变量：所有 Worker **运行时**变量（包括带同样前缀的 `ENABLE_PUSH_RELAY`）一律配置为 Cloudflare **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`。
+以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，避免依赖在 lockfile/registry 校验之前被自动安装（部署命令只跑本地 lockfile/域名校验；双 tsc 与全测试在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。网站图标查询不在这些构建功能之列：只有在 Worker 运行时设置 Secret `DISABLE_ICON_DOWNLOAD=0` 时才会开启。这三个 `ENABLE_*` 构建变量加上 `SKIP_DEPENDENCY_INSTALL=1` 是唯一的明文变量：所有 Worker **运行时**变量（包括带同样前缀的 `ENABLE_PUSH_RELAY`）一律配置为 Cloudflare **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`。
 
 | 启用所需的构建变量 | 关闭时的行为 |
 |---|---|

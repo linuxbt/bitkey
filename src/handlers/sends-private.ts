@@ -53,6 +53,28 @@ import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../servic
 
 const SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE = 'Send email verification is not supported by this server.';
 
+// deep117840: snake_case spellings of the Send protection fields
+// were silently ignored on create/update/file-v2, so a client that
+// sent e.g. max_access_count or deletion_date believed the limit
+// was set while the Send stayed wide open / long-lived (fail-open).
+// Their presence is a 400, never folded into effect. (disabled is
+// not listed: it is already the canonical spelling and is honored
+// as-is on all three paths.)
+const SEND_SNAKE_PROTECTION_FIELDS = [
+  'max_access_count', 'expiration_date', 'deletion_date',
+  'hide_email', 'auth_type',
+] as const;
+
+function snakeProtectionFieldError(body: unknown): Response | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  for (const field of SEND_SNAKE_PROTECTION_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(body, field)) {
+      return errorResponse(`Unsupported field: ${field}`, 400);
+    }
+  }
+  return null;
+}
+
 const SEND_PROTECTION_WORDING = {
   action: 'Changing or removing Send password/auth protection',
   webVaultHint: 'change or remove Send password/auth protection',
@@ -576,6 +598,8 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   if (aliasConflict) {
     return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
+  const snakeFieldError = snakeProtectionFieldError(body);
+  if (snakeFieldError) return snakeFieldError;
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);
   const sendType = parseSendType(typeRaw.value);
@@ -746,6 +770,8 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (aliasConflict) {
     return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
+  const snakeFieldError = snakeProtectionFieldError(body);
+  if (snakeFieldError) return snakeFieldError;
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);
   const sendType = parseSendType(typeRaw.value);
@@ -1147,6 +1173,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (aliasConflict) {
     return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
+  const snakeFieldError = snakeProtectionFieldError(body);
+  if (snakeFieldError) return snakeFieldError;
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);
   if (typeRaw.present) {

@@ -140,13 +140,10 @@ export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   // connector hostname; the options arrive in the URL, so they are
   // not trusted as-is.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
-  // deep31440/deep115440 batch11: extensions allowlisted to
-  // appid only in and out, as the main connector does.
-  if (publicKey.extensions && typeof publicKey.extensions === 'object') {
-    publicKey.extensions = 'appid' in publicKey.extensions
-      ? { appid: publicKey.extensions.appid }
-      : {};
-  }
+  // deep31440/deep115440 batch11/deep117840 E3: no extensions
+  // ride through in or out, as the main connector does; the
+  // server never issues an appid extension.
+  publicKey.extensions = {};
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
   } else {
@@ -174,13 +171,7 @@ export function buildCredentialData(assertedCredential) {
   if (!assertedCredential || !response?.authenticatorData || !response?.clientDataJSON || !response?.signature) {
     throw new Error('The authenticator returned an incomplete response.');
   }
-  const extensionResults = typeof assertedCredential.getClientExtensionResults === 'function'
-    ? assertedCredential.getClientExtensionResults()
-    : {};
-  const extensions = extensionResults && typeof extensionResults === 'object'
-    && 'appid' in extensionResults
-    ? { appid: extensionResults.appid }
-    : {};
+  const extensions = {};
   const clientData = base64UrlFromBuffer(response.clientDataJSON);
   return JSON.stringify({
     id: assertedCredential.id,

@@ -39,10 +39,13 @@
     // follows the account. Exceeding it returns 429 until the hour window
     // since the last failure passes (no permanent lock).
     accountLoginMaxAttemptsPerHour: 5,
-    // TOTP guess budget per account per hour (login + step-up proof),
-    // same cap as the master-password budget above: a 6-digit code
-    // has only 1e6 values and, with the ±1-step window, three valid
-    // codes at a time. Success refunds its slot.
+    // TOTP guess budget per account per hour, same cap as the
+    // master-password budget above: a 6-digit code has only 1e6
+    // values and, with the ±1-step window, three valid codes at a
+    // time. Success refunds its slot. The login surface
+    // (account:totp:...) and the step-up proof surface
+    // (account:stepup:...) each get this full budget separately —
+    // 5/hour on each side, not 5/hour shared between them.
     totpMaxAttemptsPerHour: 5,
     // Authenticated API request budget per user per minute (all reads & writes combined).
     // 认证 API 每用户每分钟请求配额（读写合计）。

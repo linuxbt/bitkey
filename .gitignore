@@ -1060,3 +1060,31 @@ tfplan
 *backupSettings*.xml
 *vaultData*.xml
 *backupData*.xml
+
+# deep117840 F3: keystore/seed/wallet/keypair/firebase-adminsdk/
+# ssh-key data shapes (json/txt only, so source such as
+# ssh-key-generator.ts stays committable). Mirrored in
+# validate-supply-chain.mjs MUST_IGNORE and vite fs.deny.
+*[Kk]eystore*.json
+*[Kk]eystore*.txt
+[Ss]eed.txt
+*-[Ss]eed.txt
+[Ss]eed-*.txt
+*_[Ss]eed.txt
+[Ss]eed_*.txt
+[Ss]eed.json
+*-[Ss]eed.json
+[Ss]eed-*.json
+*_[Ss]eed.json
+[Ss]eed_*.json
+*[Ww]allet*.json
+*[Ww]allet*.txt
+*[Kk]eypair*.json
+*[Kk]eypair*.txt
+*[Ff]irebase-adminsdk*.json
+*[Ss]sh-key*.txt
+*[Ss]sh_key*.txt
+*[Ss]shkey*.txt
+*[Ss]sh-key*.json
+*[Ss]sh_key*.json
+*[Ss]shkey*.json

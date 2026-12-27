@@ -132,12 +132,16 @@ function withPrfExtension(
   };
 }
 
-function withoutCreatePrfExtension(options: PublicKeyCredentialCreationOptions): PublicKeyCredentialCreationOptions {
+function withoutServerExtensions<T extends PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions>(
+  options: T
+): T {
   // deep115440 batch11: strip every server-supplied extension, not
-  // just prf — the create ceremony runs with no extensions, or
-  // with only the client's own PRF added back by withPrfExtension.
+  // just prf — the ceremony runs with no extensions, or with only
+  // the client's own PRF added back by withPrfExtension.
+  // deep117840 G2: the 2FA ceremonies below use this too, aligning
+  // them with the account-passkey path.
   const { extensions: _extensions, ...rest } = options as any;
-  return rest as PublicKeyCredentialCreationOptions;
+  return rest as T;
 }
 
 function readPrfFirstResult(credential: PublicKeyCredential): ArrayBuffer | undefined {
@@ -261,7 +265,7 @@ export async function createAccountPasskeyCredential(
     throw new Error(t('txt_passkey_browser_not_supported'));
   }
   const nativeOptions = cloneCreationOptions(response.options);
-  const noPrfOptions = withoutCreatePrfExtension(nativeOptions);
+  const noPrfOptions = withoutServerExtensions(nativeOptions);
   const createWithOptions = async (options: PublicKeyCredentialCreationOptions): Promise<PublicKeyCredential> => {
     const credential = await navigator.credentials.create({ publicKey: options });
     if (!(credential instanceof PublicKeyCredential)) {
@@ -294,7 +298,7 @@ export async function createTwoFactorPasskeyCredential(options: unknown): Promis
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error(t('txt_passkey_browser_not_supported'));
   }
-  const credential = await navigator.credentials.create({ publicKey: cloneCreationOptions(options) });
+  const credential = await navigator.credentials.create({ publicKey: withoutServerExtensions(cloneCreationOptions(options)) });
   if (!(credential instanceof PublicKeyCredential)) {
     throw new Error(t('txt_no_passkey_created'));
   }
@@ -305,7 +309,7 @@ export async function assertTwoFactorPasskey(options: unknown): Promise<string> 
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error(t('txt_passkey_browser_not_supported'));
   }
-  const credential = await navigator.credentials.get({ publicKey: cloneRequestOptions(options) });
+  const credential = await navigator.credentials.get({ publicKey: withoutServerExtensions(cloneRequestOptions(options)) });
   if (!(credential instanceof PublicKeyCredential)) {
     throw new Error(t('txt_invalid_passkey_assertion_response'));
   }

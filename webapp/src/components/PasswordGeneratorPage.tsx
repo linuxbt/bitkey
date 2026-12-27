@@ -8,6 +8,7 @@ import {
   defaultGeneratorSettings,
   estimateStrength,
   generateValue,
+  generatorSettingsForStorage,
   normalizeGeneratorSettings,
   passphraseEntropyBits,
   type EmailMode,
@@ -64,7 +65,8 @@ export default function PasswordGeneratorPage() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      // deep117840 E2: customWords never reach localStorage.
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(generatorSettingsForStorage(settings)));
     } catch {
       // The generator remains fully usable when browser storage is unavailable.
     }

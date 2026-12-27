@@ -1,6 +1,6 @@
 // Complete Simplified Chinese locale. Keep keys and placeholders unchanged.
 const zhCN: Record<string, string> = {
-  "txt_csv_formula_warning": "CSV 会原样保留密码和 TOTP 密钥以便重新导入不变，其他疑似公式的单元格会加制表符前缀。电子表格软件仍可能将以 =、+、- 或 @ 开头的密码/TOTP 当作公式执行，且 CSV 无法携带 Passkey、密码历史和附件。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
+  "txt_csv_formula_warning": "CSV 会原样保留密码和 TOTP 密钥以便重新导入不变，其他疑似公式的单元格会加制表符前缀。电子表格软件仍可能将以 =、+、- 或 @ 开头的密码/TOTP 当作公式执行。Passkey 和密码历史只保存在 Bitkey 扩展列中，其他密码管理器导入时不会读取；附件和空文件夹不会导出。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
   "txt_kdf_settings": "密钥派生（KDF）",
   "txt_offline_unlock_opt_in": "在此设备启用离线解锁",
   "txt_offline_unlock_opt_in_help": "默认关闭。启用后会在本地保存由主密码加密的密码库密钥，浏览器数据泄露后可能被离线猜测密码。请仅在可信设备启用，并重新登录以生效。离线解锁在上次在线登录 30 天后过期。",

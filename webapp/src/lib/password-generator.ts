@@ -151,6 +151,22 @@ export function normalizeGeneratorSettings(value: unknown): GeneratorSettings {
   };
 }
 
+// deep117840 E2: custom word lists are user-supplied vocabulary
+// (names, places, phrases they reuse) and must not persist in
+// localStorage next to the other generator settings — they live
+// for the page session only and are re-entered next visit. Every
+// other setting persists as before. Reading stays compatible both
+// ways: normalizeGeneratorSettings defaults a missing customWords
+// to '' and still accepts a legacy stored list for the session
+// (the next write then clears it from storage).
+export function generatorSettingsForStorage(settings: GeneratorSettings): GeneratorSettings {
+  return {
+    ...settings,
+    passphrase: { ...settings.passphrase, customWords: '' },
+    username: { ...settings.username, customWords: '' },
+  };
+}
+
 function randomIndex(length: number): number {
   if (!Number.isSafeInteger(length) || length < 1) throw new RangeError('Random source must not be empty');
   const range = 0x1_0000_0000;

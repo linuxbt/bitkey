@@ -167,34 +167,33 @@ function countDroppedEntries(value: unknown): number {
 
 function countDroppedPasskeysAndHistoryInValue(
   value: unknown,
-  includeHistory: boolean,
-  depth = 0
+  includeHistory: boolean
 ): { passkeys: number; history: number } {
-  if (!value || typeof value !== 'object' || depth > 12) return { passkeys: 0, history: 0 };
-  if (Array.isArray(value)) {
-    return value.reduce(
-      (sum, entry) => {
-        const next = countDroppedPasskeysAndHistoryInValue(entry, includeHistory, depth + 1);
-        return { passkeys: sum.passkeys + next.passkeys, history: sum.history + next.history };
-      },
-      { passkeys: 0, history: 0 }
-    );
-  }
+  // deep117840 D2: iterative walk — the old recursion stopped at
+  // depth 12, silently undercounting passkeys/history nested
+  // deeper than that.
   let passkeys = 0;
   let history = 0;
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (DROPPED_PASSKEY_KEYS.has(normalizedKey)) {
-      passkeys += countDroppedEntries(entry);
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const current = stack.pop();
+    if (!current || typeof current !== 'object') continue;
+    if (Array.isArray(current)) {
+      for (const entry of current) stack.push(entry);
       continue;
     }
-    if (includeHistory && DROPPED_HISTORY_KEYS.has(normalizedKey)) {
-      history += countDroppedEntries(entry);
-      continue;
+    for (const [key, entry] of Object.entries(current as Record<string, unknown>)) {
+      const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (DROPPED_PASSKEY_KEYS.has(normalizedKey)) {
+        passkeys += countDroppedEntries(entry);
+        continue;
+      }
+      if (includeHistory && DROPPED_HISTORY_KEYS.has(normalizedKey)) {
+        history += countDroppedEntries(entry);
+        continue;
+      }
+      stack.push(entry);
     }
-    const next = countDroppedPasskeysAndHistoryInValue(entry, includeHistory, depth + 1);
-    passkeys += next.passkeys;
-    history += next.history;
   }
   return { passkeys, history };
 }
@@ -435,23 +434,40 @@ export const IMPORT_CHUNK_BYTE_LIMIT = 20 * 1024 * 1024;
 // costed at their JSON length. Strings the client sends unencrypted
 // (ids, dates) are overestimated, which only makes chunks smaller.
 export function estimateImportWireBytes(value: unknown): number {
-  if (typeof value === 'string') {
-    return (ENC_STRING_PATTERN.test(value.trim())
-      ? value.trim().length
-      : estimateEncStringLength(value)) + 2;
+  // deep117840 D1: iterative walk — a deeply nested import value
+  // (adversarial or just pathological JSON) used to overflow the
+  // call stack here and fail the whole import before chunking.
+  // The explicit stack is heap-bound and the arithmetic is
+  // unchanged, so chunk boundaries for ordinary payloads are too.
+  let total = 0;
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const current = stack.pop();
+    if (typeof current === 'string') {
+      total += (ENC_STRING_PATTERN.test(current.trim())
+        ? current.trim().length
+        : estimateEncStringLength(current)) + 2;
+    } else if (current === null || current === undefined) {
+      total += 4;
+    } else if (typeof current === 'number' || typeof current === 'boolean') {
+      total += String(current).length;
+    } else if (Array.isArray(current)) {
+      total += 2;
+      for (const entry of current) {
+        total += 1;
+        stack.push(entry);
+      }
+    } else if (typeof current === 'object') {
+      total += 2;
+      for (const [key, entry] of Object.entries(current as Record<string, unknown>)) {
+        total += key.length + 3 + 1;
+        stack.push(entry);
+      }
+    } else {
+      total += 8;
+    }
   }
-  if (value === null || value === undefined) return 4;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
-  if (Array.isArray(value)) {
-    return 2 + value.reduce((sum, entry) => sum + estimateImportWireBytes(entry) + 1, 0);
-  }
-  if (typeof value === 'object') {
-    return 2 + Object.entries(value as Record<string, unknown>).reduce(
-      (sum, [key, entry]) => sum + key.length + 3 + estimateImportWireBytes(entry) + 1,
-      0
-    );
-  }
-  return 8;
+  return total;
 }
 
 export interface ImportPayloadChunk {
@@ -588,17 +604,59 @@ export function chunkImportPayload(
 // account-encrypted payloads the values are EncStrings, so this only
 // catches byte-identical repeats there (re-encryption changes the
 // ciphertext); plaintext formats are fully covered.
-function stableImportValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableImportValue);
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) out[key] = stableImportValue(entry);
+// deep117840 D1: serialize the stable (sorted-key) form
+// iteratively. Building a sorted copy recursively and handing it
+// to JSON.stringify overflowed the call stack twice over on
+// deeply nested values, failing the whole import during dedupe;
+// the explicit stack here is heap-bound. Output matches
+// JSON.stringify(stableCopy) for JSON-shaped values: sorted keys,
+// undefined object entries omitted, undefined array entries null.
+function stableImportStringify(value: unknown): string {
+  const parts: string[] = [];
+  type Frame =
+    | { kind: 'value'; value: unknown }
+    | { kind: 'raw'; text: string };
+  const stack: Frame[] = [{ kind: 'value', value }];
+  while (stack.length) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'raw') {
+      parts.push(frame.text);
+      continue;
     }
-    return out;
+    const current = frame.value;
+    if (Array.isArray(current)) {
+      parts.push('[');
+      stack.push({ kind: 'raw', text: ']' });
+      for (let i = current.length - 1; i >= 0; i--) {
+        const entry = current[i];
+        stack.push({
+          kind: 'value',
+          value: entry === undefined || typeof entry === 'function' || typeof entry === 'symbol'
+            ? null
+            : entry,
+        });
+        if (i > 0) stack.push({ kind: 'raw', text: ',' });
+      }
+      continue;
+    }
+    if (current && typeof current === 'object') {
+      const record = current as Record<string, unknown>;
+      const keys = Object.keys(record).sort()
+        .filter((key) => record[key] !== undefined
+          && typeof record[key] !== 'function'
+          && typeof record[key] !== 'symbol');
+      parts.push('{');
+      stack.push({ kind: 'raw', text: '}' });
+      for (let i = keys.length - 1; i >= 0; i--) {
+        stack.push({ kind: 'value', value: record[keys[i]] });
+        stack.push({ kind: 'raw', text: `${JSON.stringify(keys[i])}:` });
+        if (i > 0) stack.push({ kind: 'raw', text: ',' });
+      }
+      continue;
+    }
+    parts.push(JSON.stringify(current) ?? 'null');
   }
-  return value;
+  return parts.join('');
 }
 
 export function importCipherFingerprint(cipher: Record<string, unknown>): string {
@@ -609,7 +667,7 @@ export function importCipherFingerprint(cipher: Record<string, unknown>): string
     attachments: _attachments,
     ...rest
   } = cipher || {};
-  return JSON.stringify(stableImportValue(rest));
+  return stableImportStringify(rest);
 }
 
 export interface ImportDedupeResult {

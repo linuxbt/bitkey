@@ -193,13 +193,10 @@
   function normalizeOptions(options) {
     if (!options || typeof options !== "object") throw new Error("Cannot parse data.");
     var copy = safeShallowCopy(options);
-    // deep31440/deep115440 batch11: extensions allowlisted to
-    // appid only in and out, as the main connector does.
-    if (copy.extensions && typeof copy.extensions === "object") {
-      copy.extensions = "appid" in copy.extensions
-        ? { appid: copy.extensions.appid }
-        : {};
-    }
+    // deep31440/deep115440 batch11/deep117840 E3: no extensions
+    // ride through in or out, as the main connector does; the
+    // server never issues an appid extension.
+    copy.extensions = {};
     copy.challenge = bytesFromBase64Url(copy.challenge);
     // deep2880: align with the main connector — force user
     // verification, and a supplied rpId must be a registrable
@@ -231,11 +228,7 @@
   function credentialToDataString(credential) {
     var response = credential.response;
     var clientDataJSON = base64UrlFromBuffer(response.clientDataJSON);
-    var extensionResults = credential.getClientExtensionResults
-      ? credential.getClientExtensionResults() : {};
-    var extensions = extensionResults && typeof extensionResults === "object"
-      && "appid" in extensionResults
-      ? { appid: extensionResults.appid } : {};
+    var extensions = {};
     var data = {
       id: credential.id,
       rawId: base64UrlFromBuffer(credential.rawId),

@@ -444,8 +444,8 @@ test('batch11-4: connector extensions appid-only; account passkey prf-only', asy
   });
   for (const connector of [main, mobile]) {
     const normalized = connector.normalizePublicKeyOptions(options, 'vault.example.test');
-    assert.deepEqual(normalized.extensions, { appid: 'https://vault.example.test' },
-      'only appid reaches the authenticator');
+    assert.deepEqual(normalized.extensions, {},
+      'no extensions reach the authenticator (deep117840)');
     const data = JSON.parse(connector.buildCredentialData({
       id: 'cred',
       rawId: Uint8Array.from([1, 2, 3]).buffer,
@@ -461,12 +461,12 @@ test('batch11-4: connector extensions appid-only; account passkey prf-only', asy
         signature: Uint8Array.from([6]).buffer,
       },
     }));
-    assert.deepEqual(data.extensions, { appid: true },
-      'only the appid result returns to the parent');
+    assert.deepEqual(data.extensions, {},
+      'no extension results return to the parent (deep117840)');
   }
   // Fallback connector is an IIFE: pin both allowlist sites.
   const fallback = read('webapp/public/webauthn-fallback-connector.js');
-  assert.equal(fallback.match(/"appid" in (copy\.|extensionResults)/g)?.length, 2);
+  assert.doesNotMatch(fallback, /"appid" in/);
   assert.doesNotMatch(fallback, /delete (copy\.)?extensions\.prf;/);
 
   // Account passkey client: only the client's own prf is added;

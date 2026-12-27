@@ -114,23 +114,21 @@ export function parseConnectorRequest(search) {
 export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   const source = typeof webauthnJson === 'string' ? JSON.parse(webauthnJson) : webauthnJson;
   if (!source || typeof source !== 'object' || !source.challenge) throw new Error('Cannot parse WebAuthn data.');
-  // deep31440/deep115440 batch11: extensions are allowlisted to
-  // appid only, in and out (see buildCredentialData) — this
+  // deep31440/deep115440 batch11/deep117840 E3: no extensions
+  // ride through, in or out (see buildCredentialData) — this
   // connector is the 2FA assertion surface, and a parent-supplied
   // PRF evaluation would turn a security-key touch into key
   // material for whoever framed the page; largeBlob/credBlob and
-  // friends likewise never ride through. User
+  // friends likewise never ride through. The server never issues
+  // an appid extension either, so that passthrough is gone too.
+  // User
   // verification is forced, and a supplied rpId must be a
   // registrable suffix of the connector hostname — the options arrive
   // from the parent page, so they are not trusted as-is. The server
   // already issues userVerification 'required', so the official
   // desktop/extension flows are unchanged.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
-  if (publicKey.extensions && typeof publicKey.extensions === 'object') {
-    publicKey.extensions = 'appid' in publicKey.extensions
-      ? { appid: publicKey.extensions.appid }
-      : {};
-  }
+  publicKey.extensions = {};
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
   } else {
@@ -158,16 +156,10 @@ export function buildCredentialData(assertedCredential) {
   if (!assertedCredential || !response?.authenticatorData || !response?.clientDataJSON || !response?.signature) {
     throw new Error('The authenticator returned an incomplete response.');
   }
-  const extensionResults = typeof assertedCredential.getClientExtensionResults === 'function'
-    ? assertedCredential.getClientExtensionResults()
-    : {};
-  // deep31440/deep115440 batch11: never hand PRF output (or any
-  // non-appid extension result) back to the parent (see
-  // normalizePublicKeyOptions); only the appid boolean passes.
-  const extensions = extensionResults && typeof extensionResults === 'object'
-    && 'appid' in extensionResults
-    ? { appid: extensionResults.appid }
-    : {};
+  // deep31440/deep115440 batch11/deep117840 E3: never hand PRF
+  // output (or any extension result) back to the parent (see
+  // normalizePublicKeyOptions).
+  const extensions = {};
   return JSON.stringify({
     id: assertedCredential.id,
     rawId: base64UrlFromBuffer(assertedCredential.rawId),

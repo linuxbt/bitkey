@@ -910,7 +910,20 @@ export async function saveRemoteAttachmentIndex(
   }
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
   const state = await readRemoteAttachmentIndexState(env, index.destinationBinding);
-  index.generation = Math.max(index.generation || 0, state?.generation || 0) + 1;
+  // deep117840 C2: with no recorded state (first save, or the
+  // state row was lost and this save is the rebuild), numbering
+  // must not restart from a small counter — an older signed index
+  // at the recorded generation + 1 would then authenticate as the
+  // crash-window generation and roll the registry back. Floor the
+  // generation at the current time before incrementing, so every
+  // previously issued small generation stays below the recorded
+  // one. An unauthenticated index's self-reported generation is
+  // never trusted as the current value; only an authenticated
+  // in-memory generation counts toward the floor.
+  const currentGeneration = index.authenticated ? (index.generation || 0) : 0;
+  index.generation = state
+    ? Math.max(currentGeneration, state.generation) + 1
+    : Math.max(currentGeneration, Date.now()) + 1;
   const { signRemoteAttachmentIndex } = await import('../services/backup-v4');
   const signature = await signRemoteAttachmentIndex(env, canonicalRemoteAttachmentIndex(index));
   const payload: RemoteAttachmentIndexPayload = {
@@ -1632,7 +1645,8 @@ export async function executeConfiguredBackup(
         // skips this round (trusted stays false), and the persist
         // below overwrites it with a signed rebuild whose archive
         // registry is recovered from the signed archives; the save
-        // keeps generation monotonic (max of in-memory/recorded + 1).
+        // keeps generation monotonic (recorded + 1, or floored at
+        // the current time when no state is recorded, deep117840 C2).
         // Transport/permission failures do not land here and the
         // remote index stays untouched.
         remoteAttachmentIndexRebuilt = true;
@@ -1865,12 +1879,24 @@ export async function executeConfiguredBackup(
               remoteAttachmentIndex.blobs.delete(blobName);
             }
             const retained = new Set(result.retainedArchiveNames);
+            // deep117840 C1: a duplicate copy the listing confirms
+            // is gone from the destination is unregistered — kept
+            // registered, it blocked orphan-blob pruning forever.
+            // Only duplicates: a missing countable archive stays
+            // registered and fail-closed, and a duplicate still in
+            // the listing stays registered as before.
+            const missing = new Set(result.missingRegisteredNames);
+            const listed = new Set(result.listedArchiveNames);
             for (const fileName of Array.from(remoteAttachmentIndex.archives.keys())) {
               // Copies are not in the retained set (prune never saw
               // them) but stay registered: if their representative
               // was pruned, a copy becomes countable next run instead
               // of being forgotten and re-downloaded.
-              if (!retained.has(fileName) && !deduped.duplicates.has(fileName)) {
+              if (deduped.duplicates.has(fileName)
+                && missing.has(fileName) && !listed.has(fileName)) {
+                remoteAttachmentIndex.archives.delete(fileName);
+                remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
+              } else if (!retained.has(fileName) && !deduped.duplicates.has(fileName)) {
                 remoteAttachmentIndex.archives.delete(fileName);
                 remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
               }

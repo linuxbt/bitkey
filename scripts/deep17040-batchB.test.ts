@@ -83,7 +83,8 @@ test('deep17040 B: corrupt index self-heals by signed overwrite, generation mono
   };
 
   await saveRemoteAttachmentIndex(session, emptyIndex(), f.env, 'destination-A');
-  assert.equal(JSON.parse(new TextDecoder().decode(stored!)).generation, 1);
+  const gen1 = JSON.parse(new TextDecoder().decode(stored!)).generation;
+  assert.ok(gen1 > 1000000000000, 'first generation is timestamp-floored (deep117840)');
   assert.equal((await loadRemoteAttachmentIndex(session, f.env, 'destination-A')).authenticated, true);
 
   // Corrupt JSON on the destination: typed error, and the caller's
@@ -92,7 +93,7 @@ test('deep17040 B: corrupt index self-heals by signed overwrite, generation mono
   await assert.rejects(loadRemoteAttachmentIndex(session, f.env, 'destination-A'), isCorrupt);
   await saveRemoteAttachmentIndex(session, emptyIndex(), f.env, 'destination-A');
   const healed = JSON.parse(new TextDecoder().decode(stored!));
-  assert.equal(healed.generation, 2, 'generation is recorded max + 1, never restarted');
+  assert.equal(healed.generation, gen1 + 1, 'generation is recorded max + 1, never restarted');
   const loaded = await loadRemoteAttachmentIndex(session, f.env, 'destination-A');
   assert.equal(loaded.authenticated, true, 'overwritten index authenticates next run');
   assert.equal(loaded.blobs.get('c1/a1')?.sizeBytes, 10);
@@ -104,7 +105,7 @@ test('deep17040 B: corrupt index self-heals by signed overwrite, generation mono
   stored = new Uint8Array(16 * 1024 * 1024 + 1).fill(0x20);
   await assert.rejects(loadRemoteAttachmentIndex(session, f.env, 'destination-A'), isCorrupt);
   await saveRemoteAttachmentIndex(session, emptyIndex(), f.env, 'destination-A');
-  assert.equal(JSON.parse(new TextDecoder().decode(stored!)).generation, 3);
+  assert.equal(JSON.parse(new TextDecoder().decode(stored!)).generation, gen1 + 2);
   assert.equal((await loadRemoteAttachmentIndex(session, f.env, 'destination-A')).authenticated, true);
   assert.equal(puts, 3);
 });

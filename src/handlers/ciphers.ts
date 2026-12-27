@@ -1940,23 +1940,51 @@ export function isUriChecksumOnlyChange(existing: Cipher, next: Cipher): boolean
 
 // Sensitive-operation proof fields must never ride the opaque cipher
 // passthrough into storage or back out in a response.
-const SENSITIVE_PROOF_FIELDS = [
-  'masterPasswordHash', 'MasterPasswordHash',
-  'currentTotpToken', 'CurrentTotpToken',
-  'totpToken', 'TotpToken',
-  'recoveryCode', 'RecoveryCode',
-] as const;
+// deep117840: variant spellings (master-password-hash,
+// Master_Password_Hash, recovery-code, ...) bypassed the exact-name
+// set, so proof keys are matched on the normalized key name
+// (separators removed, lowercased) instead of an enumerated list.
+const SENSITIVE_PROOF_FIELD_KEYS = new Set([
+  'masterpasswordhash', 'currenttotptoken', 'totptoken',
+  'recoverycode',
+]);
+
+function isSensitiveProofFieldKey(key: string): boolean {
+  return SENSITIVE_PROOF_FIELD_KEYS.has(
+    key.replace(/[-_]/g, '').toLowerCase());
+}
 
 export function stripSensitiveProofFields(cipher: Cipher): void {
-  for (const field of SENSITIVE_PROOF_FIELDS) {
-    delete (cipher as any)[field];
+  for (const key of Object.keys(cipher)) {
+    if (isSensitiveProofFieldKey(key)) delete (cipher as any)[key];
   }
 }
 
 // deep1320: decrypted plaintext fields (decName/decPassword/...) and
 // sensitive proof fields must never ride the opaque passthrough into
 // storage or back out in a response, at any nesting level.
-const DEC_FIELD_RE = /^dec[A-Z]/;
+// deep117840: variant spellings (DecPassword, dec_password,
+// dec-password, DECPassword, ...) bypassed /^dec[A-Z]/, so the dec
+// prefix is matched case-insensitively — but only when it is
+// immediately followed by an uppercase letter or a separator and a
+// letter. A lowercase continuation (decrypted, decryptNote, ...) is
+// an ordinary unknown field and keeps its passthrough.
+function isDecFieldKey(key: string): boolean {
+  if (key.length < 4 || key.slice(0, 3).toLowerCase() !== 'dec') {
+    return false;
+  }
+  const next = key[3];
+  if (next >= 'A' && next <= 'Z') return true;
+  if (next !== '-' && next !== '_') return false;
+  let index = 3;
+  while (index < key.length && (key[index] === '-' || key[index] === '_')) {
+    index += 1;
+  }
+  if (index >= key.length) return false;
+  const letter = key[index];
+  return (letter >= 'A' && letter <= 'Z')
+    || (letter >= 'a' && letter <= 'z');
+}
 // deep31440: snake_case spellings of nested cipher fields
 // (login.user_name, uris[].uri_checksum, fido2 credential_id,
 // card.exp_month, identity.first_name, fields[].linked_id,
@@ -2003,8 +2031,8 @@ export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (DEC_FIELD_RE.test(key)
-      || (SENSITIVE_PROOF_FIELDS as readonly string[]).includes(key)
+    if (isDecFieldKey(key)
+      || isSensitiveProofFieldKey(key)
       || CIPHER_NESTED_SNAKE_ALIASES.has(key)) {
       delete record[key];
     } else {
@@ -3620,6 +3648,12 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (hasUnsupportedOrganizationScope(body)) {
     return unsupportedResponse(ORGANIZATION_SCOPE_UNSUPPORTED);
   }
+  // deep117840: snake_case folder_id was silently ignored, so the
+  // client believed the item moved while it stayed put (fail-open).
+  // Reject it outright instead of folding it into effect.
+  if (Object.prototype.hasOwnProperty.call(body, 'folder_id')) {
+    return errorResponse('Unsupported field: folder_id', 400);
+  }
   if (body.favorite !== undefined && typeof body.favorite !== 'boolean') {
     return errorResponse('favorite must be a boolean', 400);
   }
@@ -3842,6 +3876,14 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+
+  // deep117840: snake_case folder_id was silently ignored, so the
+  // batch was unfiled (or left put) while the client believed it
+  // moved to the named folder (fail-open). Reject, never fold.
+  if (body && typeof body === 'object'
+    && Object.prototype.hasOwnProperty.call(body, 'folder_id')) {
+    return errorResponse('Unsupported field: folder_id', 400);
   }
 
   const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);

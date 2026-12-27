@@ -227,6 +227,45 @@ export async function revertInviteUsed(db: D1Database, code: string, userId: str
   return (result.meta.changes ?? 0) > 0;
 }
 
+// deep117840 H1: resolve an opaque invite id to a legacy plaintext
+// row's stored code without paging the whole invites table (the
+// admin delete path resolves before proof, so a wrong id used to
+// force a full-table scan — and listInvites' read-migration —
+// before the 404). An EXISTS probe answers "no legacy rows" in
+// one query; otherwise only non-hash rows are paged (SQL mirror
+// of isStoredInviteHash: exactly 64 lowercase hex chars) and each
+// is hashed until one matches. Returns the stored plaintext code
+// for deleteInvite, or null when no legacy row matches.
+const LEGACY_INVITE_PREDICATE =
+  "NOT (length(code) = 64 AND code NOT GLOB '*[^0-9a-f]*')";
+const LEGACY_INVITE_SCAN_PAGE_SIZE = 500;
+
+export async function findLegacyInviteStoredCode(
+  db: D1Database,
+  opaqueInviteId: string
+): Promise<string | null> {
+  const probe = await db
+    .prepare(`SELECT EXISTS(SELECT 1 FROM invites WHERE ${LEGACY_INVITE_PREDICATE}) AS present`)
+    .first<{ present: number }>();
+  if (!probe || !Number(probe.present)) return null;
+  for (let offset = 0; ; offset += LEGACY_INVITE_SCAN_PAGE_SIZE) {
+    const res = await db
+      .prepare(
+        `SELECT code FROM invites WHERE ${LEGACY_INVITE_PREDICATE} ` +
+        'ORDER BY code LIMIT ? OFFSET ?')
+      .bind(LEGACY_INVITE_SCAN_PAGE_SIZE, offset)
+      .all<{ code: string }>();
+    const rows = res.results || [];
+    // Belt and braces: the SQL predicate mirrors isStoredInviteHash,
+    // but never hash-compare a stored-hash row as legacy plaintext.
+    const legacy = rows.filter((row) => !isStoredInviteHash(row.code));
+    const ids = await Promise.all(legacy.map((row) => inviteId(row.code)));
+    const index = ids.indexOf(opaqueInviteId);
+    if (index >= 0) return legacy[index].code;
+    if (rows.length < LEGACY_INVITE_SCAN_PAGE_SIZE) return null;
+  }
+}
+
 // Deletes by the exact stored value (SHA-256 hash for new rows,
 // plaintext for not-yet-migrated legacy rows) as returned by
 // listInvites; callers never hold the plaintext after creation.

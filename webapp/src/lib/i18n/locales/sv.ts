@@ -1,6 +1,6 @@
 // Complete Swedish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const sv: Record<string, string> = {
-  "txt_csv_formula_warning": "CSV bevarar lösenord och TOTP-hemligheter exakt så att återimport inte ändrar dem; andra formelliknande celler får ett tabbprefix. Kalkylprogram kan ändå köra lösenords-/TOTP-värden som börjar med =, +, - eller @ som formler, och CSV kan inte innehålla passkeys, lösenordshistorik eller bilagor. Importera i en lösenordshanterare eller välj krypterad JSON; öppna inte filen som ett kalkylblad.",
+  "txt_csv_formula_warning": "CSV bevarar lösenord och TOTP-hemligheter exakt så att återimport inte ändrar dem; andra formelliknande celler får ett tabbprefix. Kalkylprogram kan ändå köra lösenords-/TOTP-värden som börjar med =, +, - eller @ som formler. Passkeys och lösenordshistorik finns bara i Bitkeys tilläggskolumn och importeras inte av andra lösenordshanterare; bilagor och tomma mappar exporteras inte. Importera i en lösenordshanterare eller välj krypterad JSON; öppna inte filen som ett kalkylblad.",
   "txt_kdf_settings": "Nyckelhärledning (KDF)",
   "txt_offline_unlock_opt_in": "Aktivera offlineupplåsning på den här enheten",
   "txt_offline_unlock_opt_in_help": "Av som standard. Sparar en lösenordskrypterad valvnyckel lokalt. Stulna webbläsardata möjliggör lösenordsgissning offline. Aktivera bara på betrodda enheter och logga in igen. Offline-upplåsningen går ut 30 dagar efter senaste online-inloggning.",

@@ -810,7 +810,9 @@ function cloneWithoutDecodedFields(value: unknown): Record<string, unknown> | nu
   if (!isRecord(value)) return null;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (/^dec[A-Z]/.test(key)) continue;
+    // deep117840 B1: variant spellings (DecName, dec_name,
+    // dec-name) are decrypted-field markers too, not just decName.
+    if (/^[Dd]ec(?:[A-Z]|[_-])/.test(key)) continue;
     out[key] = cloneValue(item);
   }
   return out;

@@ -132,7 +132,7 @@ test('deep31440 A3/A4: connector ancestor click rule and prf stripping', async (
   });
   for (const connector of [main, mobile]) {
     const normalized = connector.normalizePublicKeyOptions(options, 'vault.example.test');
-    assert.deepEqual(normalized.extensions, { appid: 'https://vault.example.test' });
+    assert.deepEqual(normalized.extensions, {});
     const data = JSON.parse(connector.buildCredentialData({
       id: 'cred',
       rawId: Uint8Array.from([1, 2, 3]).buffer,
@@ -144,12 +144,12 @@ test('deep31440 A3/A4: connector ancestor click rule and prf stripping', async (
         signature: Uint8Array.from([6]).buffer,
       },
     }));
-    assert.deepEqual(data.extensions, { appid: false });
+    assert.deepEqual(data.extensions, {});
   }
   // Fallback connector is an IIFE: pin both allowlist sites in source
   // (deep115440 batch11: appid-only, superseding the prf delete).
   const fallback = read('webapp/public/webauthn-fallback-connector.js');
-  assert.equal(fallback.match(/"appid" in (copy\.|extensionResults)/g)?.length, 2);
+  assert.doesNotMatch(fallback, /"appid" in/);
 });
 
 test('deep31440 A5: UpdateKeySet failures share one message', async () => {

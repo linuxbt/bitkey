@@ -69,6 +69,10 @@ function looksLikeWrappedUserKey(value: string): boolean {
 // of the right length as an "RSA public key". Probe it for real:
 // SPKI import must succeed and the modulus must be exactly 2048 or
 // 4096 bits — the sizes the web vault and official clients produce.
+// deep117840 G1: the exponent must be 65537 (JWK e "AQAB", the only
+// exponent the web vault and official clients generate) and the
+// modulus must be odd (a real RSA modulus is a product of two odd
+// primes; an even one is fabricated key material).
 // Write-side only; a stored key re-sent unchanged is not re-judged.
 async function isValidRsaPublicKeySpki(publicKey: string): Promise<boolean> {
   if (!/^(?:[A-Za-z0-9+/]{392}|[A-Za-z0-9+/]{734}==)$/.test(publicKey)) return false;
@@ -81,9 +85,10 @@ async function isValidRsaPublicKeySpki(publicKey: string): Promise<boolean> {
     const imported = await crypto.subtle.importKey(
       'spki', bytes, { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['encrypt']);
     const jwk = await crypto.subtle.exportKey('jwk', imported) as JsonWebKey;
-    if (jwk.kty !== 'RSA' || typeof jwk.n !== 'string') return false;
+    if (jwk.kty !== 'RSA' || typeof jwk.n !== 'string' || jwk.e !== 'AQAB') return false;
     const modulus = base64UrlDecodeBytes(jwk.n);
     if (modulus.length !== 256 && modulus.length !== 512) return false;
+    if ((modulus[modulus.length - 1] & 1) === 0) return false;
     // Exact bit length: top byte must carry the highest bit.
     let topBits = 0;
     for (let top = modulus[0]; top > 0; top >>= 1) topBits += 1;

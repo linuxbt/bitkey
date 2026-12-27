@@ -67,7 +67,7 @@ test('emits the exact assertion shape consumed by official Bitwarden clients', (
     id: 'credential-id',
     rawId: 'AQID',
     type: 'public-key',
-    extensions: { appid: false },
+    extensions: {},
     response: {
       authenticatorData: 'BAU',
       clientDataJson: 'Bgc',

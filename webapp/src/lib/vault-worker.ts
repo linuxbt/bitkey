@@ -5,6 +5,22 @@ type WorkerSuccess<T> = { id: number; ok: true; result: T };
 type WorkerFailure = { id: number; ok: false; error: string };
 type WorkerResponse<T> = WorkerSuccess<T> | WorkerFailure;
 
+// deep117840 E4: lock/logout terminates the decrypt worker so no
+// decrypted material or key copies linger in it past the lock.
+// In-flight jobs reject with this error; callers must treat it as
+// "session ended", not as a decrypt failure (no main-thread
+// fallback with the captured keys, no error toast).
+export class VaultWorkerTerminatedError extends Error {
+  constructor() {
+    super('Decrypt worker terminated');
+    this.name = 'VaultWorkerTerminatedError';
+  }
+}
+
+export function isVaultWorkerTerminatedError(error: unknown): boolean {
+  return error instanceof VaultWorkerTerminatedError;
+}
+
 let worker: Worker | null = null;
 let nextJobId = 1;
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
@@ -64,6 +80,19 @@ function postJob<T>(payload: { kind: 'vault-core'; payload: DecryptVaultCoreArgs
     });
     instance.postMessage({ id, ...payload });
   });
+}
+
+export function terminateVaultWorker(): void {
+  const instance = worker;
+  worker = null;
+  if (instance) {
+    try { instance.terminate(); } catch { /* already gone */ }
+  }
+  // Reject in-flight jobs now instead of stranding them until
+  // their timeouts; their wrappers clear the timers.
+  const stranded = [...pending.values()];
+  pending.clear();
+  for (const job of stranded) job.reject(new VaultWorkerTerminatedError());
 }
 
 export function decryptVaultCoreInWorker(args: DecryptVaultCoreArgs): Promise<DecryptVaultCoreResult> {

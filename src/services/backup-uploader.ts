@@ -1415,6 +1415,15 @@ export interface PruneRemoteBackupArchivesResult {
   retainedArchiveNames: string[];
   /** Excess archives whose delete failed; they remain and count as retained. */
   failedArchiveNames: string[];
+  /** Registered archives (per archiveAttachmentRefs) absent from the
+   * destination listing and not pruned by this run. The caller
+   * unregisters only duplicate copies among them (deep117840 C1);
+   * a missing countable archive stays registered, fail-closed. */
+  missingRegisteredNames: string[];
+  /** Every non-directory name in the destination listing this run
+   * judged, so the caller can confirm a duplicate is really gone
+   * before unregistering it. */
+  listedArchiveNames: string[];
   archivePruneError: string | null;
   deletedAttachmentBlobNames: string[];
   /** Blob listings/deletes that failed during the orphan scan. */
@@ -1444,7 +1453,10 @@ export interface PruneRemoteBackupArchivesOptions {
   /** Archive names this instance registered (uploaded+verified). When
    * provided, prune only ever deletes registered archives: a forged
    * same-pattern file with a future timestamp cannot push real history
-   * into the excess set. Unregistered files are ignored entirely. */
+   * into the excess set. Unregistered files are ignored entirely.
+   * The caller passes the retention-countable set: a refs entry
+   * outside it is a duplicate copy, whose absence from the listing
+   * does not block orphan-blob cleanup (deep117840 C1). */
   registeredArchiveNames?: ReadonlySet<string>;
   /** Registration time (ms) per archive from the signed index; prune
    * ordering uses this / the file-name timestamp, never remote mtime. */
@@ -1678,14 +1690,24 @@ export async function pruneRemoteBackupArchives(
   // (eventual consistency, a masked 404, an unparseable href)
   // means the reference set is incomplete — its external blobs
   // would read as orphans and be deleted while the archive still
-  // needs them. Skip the scan and say so; manually deleted
-  // archives clear from the registry via onPruned, so this
-  // delays blob cleanup by one round at most.
+  // needs them. Skip the scan and say so.
+  // deep117840 C1: only a missing COUNTABLE archive (one in
+  // registeredArchiveNames) blocks the scan. A missing duplicate
+  // copy shares its representative's exact refs, so the reference
+  // set is still complete; it used to block orphan cleanup
+  // forever because onPruned kept every duplicate registered.
+  // The result carries the missing/listed sets so onPruned can
+  // unregister listing-confirmed-missing duplicates; a missing
+  // countable archive stays registered and fail-closed. Without
+  // registeredArchiveNames every missing archive blocks, as before.
   const listedNames = new Set(listing.items.filter((item) => !item.isDirectory).map((item) => item.name));
   const missingRegisteredNames = refs
     ? [...refs.keys()].filter((name) => !listedNames.has(name) && !prunedArchiveNames.includes(name))
     : [];
-  if (refs && missingRegisteredNames.length === 0 && unregisteredArchiveNames.length === 0 && stillRetained.every((item) => refs.has(item.name))) {
+  const blockingMissingNames = options.registeredArchiveNames
+    ? missingRegisteredNames.filter((name) => options.registeredArchiveNames!.has(name))
+    : missingRegisteredNames;
+  if (refs && blockingMissingNames.length === 0 && unregisteredArchiveNames.length === 0 && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
     for (const item of stillRetained) {
       for (const blobName of refs.get(item.name) || []) {
@@ -1722,14 +1744,14 @@ export async function pruneRemoteBackupArchives(
       attachmentPruneError = pruneErrorMessage(error, 'Remote attachment blob cleanup failed');
       console.warn('Remote attachment blob prune failed', { error: attachmentPruneError });
     }
-  } else if (refs && missingRegisteredNames.length > 0) {
-    const sample = missingRegisteredNames.slice(0, 3)
+  } else if (refs && blockingMissingNames.length > 0) {
+    const sample = blockingMissingNames.slice(0, 3)
       .map((name) => name.slice(0, 128)).join(', ');
     attachmentPruneFailedCount = Math.max(1, attachmentPruneFailedCount);
     attachmentPruneError =
-      `Attachment blob cleanup skipped: ${missingRegisteredNames.length} registered archive(s) `
+      `Attachment blob cleanup skipped: ${blockingMissingNames.length} registered archive(s) `
       + `were missing from the destination listing, so blob references may be incomplete (${sample}`
-      + `${missingRegisteredNames.length > 3 ? ', …' : ''})`;
+      + `${blockingMissingNames.length > 3 ? ', …' : ''})`;
     console.warn('Remote attachment blob prune skipped: registered archive(s) missing from listing', {
       error: attachmentPruneError,
     });
@@ -1756,6 +1778,8 @@ export async function pruneRemoteBackupArchives(
     prunedArchiveNames,
     retainedArchiveNames: stillRetained.map((item) => item.name),
     failedArchiveNames,
+    missingRegisteredNames,
+    listedArchiveNames: [...listedNames],
     archivePruneError,
     deletedAttachmentBlobNames,
     attachmentPruneFailedCount,

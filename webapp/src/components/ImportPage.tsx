@@ -1026,10 +1026,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     const result = aggregate!;
     // deep1320: a folder spanning chunks rides in every chunk, so
     // the summed per-chunk folderCount double-counts it; report the
-    // distinct source folders instead.
+    // distinct source folders instead. deep117840 D3: count by
+    // source index, not by id/name — same-name source folders are
+    // distinct folders (the server creates each one), and folders
+    // with a blank name still count; name-based dedupe undercounted
+    // both, and skippedSourceFolders is already index-based.
     result.folderCount = options.folderMode === 'original'
-      ? Math.max(0, new Set((working.folders || []).map((folder: any) => String(folder?.id || folder?.name || '').trim()).filter(Boolean)).size
-        - skippedSourceFolders.size)
+      ? Math.max(0, (working.folders || []).length - skippedSourceFolders.size)
       : 0;
     // Distinct source folders skipped, not the per-chunk sum.
     result.skippedFolderCount = options.folderMode === 'original'

@@ -7,7 +7,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, safeWriteAuditEventSampled, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
-import { clearAuditLogsWithStatus } from '../services/storage-admin-repo';
+import { clearAuditLogsWithStatus, findLegacyInviteStoredCode } from '../services/storage-admin-repo';
 import { unregisterPushWithRetryAudit } from './devices';
 import { LIMITS } from '../config/limits';
 import {
@@ -477,8 +477,12 @@ export async function handleAdminDeleteInvite(
   // in URLs/logs). deep2520: resolve the target BEFORE proof, so a
   // stale/wrong id does not burn a one-time step-up code.
   // deep31440: stored-hash rows are keyed by that hash, so try the
-  // primary key directly first; only legacy plaintext rows need
-  // the paged hash scan (stored-hash rows are skipped there).
+  // primary key directly first; only legacy plaintext rows need a
+  // hash scan. deep117840 H1: that scan selects non-hash rows in
+  // SQL (EXISTS probe first, so no legacy rows means an immediate
+  // 404) instead of paging the whole table through listInvites
+  // before proof. Resolution stays before proof, so a stale/wrong
+  // id still does not burn a one-time step-up code.
   let target: Invite | undefined;
   const direct = await env.DB
     .prepare('SELECT code FROM invites WHERE code = ? LIMIT 1')
@@ -487,15 +491,9 @@ export async function handleAdminDeleteInvite(
     .catch(() => null);
   if (direct) {
     target = { code: direct.code } as Invite;
-  }
-  for (let offset = 0; !target; offset += 500) {
-    const page = await storage.listInvites(true, 500, offset);
-    if (!page.length) break;
-    const legacy = page.filter((invite) => !isStoredInviteHash(invite.code));
-    const ids = await Promise.all(legacy.map((invite) => inviteId(invite.code)));
-    const index = ids.indexOf(code);
-    if (index >= 0) target = legacy[index];
-    if (page.length < 500) break;
+  } else {
+    const legacyCode = await findLegacyInviteStoredCode(env.DB, code);
+    if (legacyCode !== null) target = { code: legacyCode } as Invite;
   }
   if (!target) {
     return errorResponse('Invite not found', 404);

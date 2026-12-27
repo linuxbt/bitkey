@@ -271,7 +271,9 @@ function stripDecryptedCacheFields<T>(value: T): T {
   const source = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(source)) {
-    if (/^dec[A-Z]/.test(key) || key === 'shareUrl') continue;
+    // deep117840 B1: variant spellings (DecName, dec_name,
+    // dec-name) are decrypted-field markers too, not just decName.
+    if (/^[Dd]ec(?:[A-Z]|[_-])/.test(key) || key === 'shareUrl') continue;
     out[key] = stripDecryptedCacheFields(item);
   }
   return out as T;
