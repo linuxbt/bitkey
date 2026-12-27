@@ -3718,12 +3718,59 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
     // unleased (caught below as a 409, nothing deleted).
     releaseLease.assertLeaseHeld();
     await deleteRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    // deep122640 C1: a manually deleted registered archive stayed
+    // in the signed attachment index forever — retention counted
+    // a missing countable archive and orphan-blob cleanup stayed
+    // fail-closed behind it. Unregister it now, still under the
+    // lease and only after the remote delete is confirmed gone
+    // (deleteRemoteBackupFile stats after deleting). Only a
+    // top-level canonical archive name can be registered, and
+    // only an authenticated index is rewritten: an unauthenticated
+    // or corrupt index is never overwritten from here (the next
+    // backup run rebuilds it), and the delete still reports
+    // success with an indexWarning instead of inviting a re-run.
+    let indexWarning: string | null = null;
+    let indexUnregistered = false;
+    if (!path.includes('/') && /^bitkey_backup_.+\.zip$/i.test(path)) {
+      try {
+        const session = createRemoteBackupTransferSession(
+          destination, env.BACKUP_ALLOWED_HOSTS);
+        const index = await loadRemoteAttachmentIndex(
+          session, env, backupDestinationBindingIdentity(destination));
+        if (index.archives.has(path) || index.archiveRegisteredAt.has(path)) {
+          if (!index.authenticated) {
+            indexWarning = 'Archive deleted, but the remote attachment index '
+              + 'is not authenticated, so its registration was left in place; '
+              + 'the next backup run rebuilds the index.';
+          } else {
+            index.archives.delete(path);
+            index.archiveRegisteredAt.delete(path);
+            releaseLease.assertLeaseHeld();
+            await saveRemoteAttachmentIndex(
+              session, index, env, backupDestinationBindingIdentity(destination));
+            indexUnregistered = true;
+          }
+        }
+      } catch (error) {
+        indexWarning = 'Archive deleted, but its remote attachment index '
+          + 'registration could not be removed: '
+          + (error instanceof Error ? error.message : String(error));
+      }
+    }
     // deep19440: the archive is already deleted; audit best-effort.
     await writeAuditLogBestEffort('Remote backup delete', storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,
+      indexUnregistered,
+      ...(indexWarning ? { indexWarning } : {}),
     }, request);
-    return attachRotatedRecoveryCode(jsonResponse({ object: 'backup-remote-delete', deleted: true, path }), stepUpResult);
+    return attachRotatedRecoveryCode(jsonResponse({
+      object: 'backup-remote-delete',
+      deleted: true,
+      path,
+      indexUnregistered,
+      ...(indexWarning ? { indexWarning } : {}),
+    }), stepUpResult);
   } catch (error) {
     return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409), stepUpResult);
   } finally {

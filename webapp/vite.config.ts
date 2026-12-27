@@ -1364,6 +1364,34 @@ export default defineConfig(({ mode }) => {
           '**/*[Ss]sh-key*.{json,txt}',
           '**/*[Ss]sh_key*.{json,txt}',
           '**/*[Ss]shkey*.{json,txt}',
+          // deep122640 F3: mirror the .gitignore sensitive-stem
+          // document/data-extension matrix (pdf/docx/xlsx/xls/
+          // jsonl/ndjson), service-account/firebase-adminsdk
+          // config shapes, and wrangler*.toml.old backups.
+          // Data extensions only; no frontend asset is denied.
+          '**/*[Ss]eed-phrase*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Mm]nemonic*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Pp]rivate-key*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*api-key*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Mm]aster-password*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Kk]eystore*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Ww]allet*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Kk]eypair*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Ss]sh-key*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*seed_phrase*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*seedPhrase*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*private_key*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*ssh_key*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*sshkey*.{pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*privateKey*.{xlsx,xls}',
+          '**/*apiKey*.{xlsx,xls}',
+          '**/*masterPassword*.{xlsx,xls}',
+          '**/*master_password*.{xlsx,xls}',
+          '**/*api_key*.{xlsx,xls}',
+          '**/*[Ss]ervice-account*.{yaml,yml,txt,toml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*service_account*.{yaml,yml,txt,toml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Ff]irebase-adminsdk*.{txt,yaml,yml,toml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/wrangler*.toml.old',
         ],
       },
       proxy: {

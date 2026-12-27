@@ -987,8 +987,15 @@ export function foreignPackageManagerProblems(presentFiles) {
     'remove the other package manager lockfile/config)');
 }
 function rejectForeignPackageManagerFiles() {
+  // deep122640 F2: only ENOENT means absent. Any other lstat error
+  // (permissions, I/O) must fail the gate, not read as "not present"
+  // and wave a foreign lockfile/config through.
   const present = FOREIGN_PACKAGE_MANAGER_FILES.filter((name) => {
-    try { lstatSync(path.join(ROOT, name)); return true; } catch { return false; }
+    try { lstatSync(path.join(ROOT, name)); return true; } catch (error) {
+      if (error && error.code === 'ENOENT') return false;
+      fail(`${name}: could not check for foreign package-manager file (${error?.code || error?.message || error}); failing closed`);
+      return true;
+    }
   });
   for (const problem of foreignPackageManagerProblems(present)) fail(problem);
   return present.length > 0;
@@ -1035,9 +1042,21 @@ function rejectNestedManifests() {
   const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.wrangler']);
   const found = [];
   let entries = 0;
+  let unreadable = false;
   const walk = (dir, rel) => {
     let dirents;
-    try { dirents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try {
+      dirents = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      // deep122640 F2: only ENOENT (a directory that vanished
+      // mid-walk) may be skipped. An unreadable directory could
+      // hide a nested manifest, so anything else fails closed
+      // instead of silently narrowing the scan.
+      if (error && error.code === 'ENOENT') return;
+      unreadable = true;
+      fail(`nested manifest scan: could not read ${rel || '.'} (${error?.code || error?.message || error}); failing closed`);
+      return;
+    }
     for (const dirent of dirents) {
       entries += 1;
       if (entries > 20000) return;
@@ -1052,6 +1071,7 @@ function rejectNestedManifests() {
     }
   };
   walk(ROOT, '');
+  if (unreadable) return true;
   if (entries > 20000) {
     fail('nested manifest scan: tree too large to scan exhaustively (failing closed)');
     return true;
@@ -1064,7 +1084,13 @@ function rejectNestedManifests() {
 function rejectShrinkwrap() {
   // deep5760: npm ci prefers npm-shrinkwrap.json over the validated
   // package-lock.json; its mere presence bypasses this gate.
-  try { lstatSync(path.join(ROOT, 'npm-shrinkwrap.json')); } catch { return false; }
+  // deep122640 F2: only ENOENT means absent; any other error
+  // fails closed (see rejectForeignPackageManagerFiles).
+  try { lstatSync(path.join(ROOT, 'npm-shrinkwrap.json')); } catch (error) {
+    if (error && error.code === 'ENOENT') return false;
+    fail(`npm-shrinkwrap.json: could not check for shrinkwrap (${error?.code || error?.message || error}); failing closed`);
+    return true;
+  }
   fail('npm-shrinkwrap.json: present (npm ci would prefer it over the validated package-lock.json; remove it)');
   return true;
 }
@@ -1890,6 +1916,112 @@ const MUST_IGNORE = [
   'nested/ssh-key.txt',
   'my-ssh_key.txt',
   'sshkey.txt',
+  // deep122640 F3: sensitive-stem document/data-extension
+  // matrix + service-account/firebase-adminsdk config shapes +
+  // wrangler*.toml.old. Mirrored in .gitignore and vite fs.deny.
+  'seed-phrase.pdf',
+  'seed-phrase.docx',
+  'seed-phrase.xlsx',
+  'seed-phrase.xls',
+  'seed-phrase.jsonl',
+  'seed-phrase.ndjson',
+  'mnemonic.pdf',
+  'mnemonic.docx',
+  'mnemonic.xlsx',
+  'mnemonic.xls',
+  'mnemonic.jsonl',
+  'mnemonic.ndjson',
+  'private-key.pdf',
+  'private-key.docx',
+  'private-key.xlsx',
+  'private-key.xls',
+  'private-key.jsonl',
+  'private-key.ndjson',
+  'api-key.pdf',
+  'api-key.docx',
+  'api-key.xlsx',
+  'api-key.xls',
+  'api-key.jsonl',
+  'api-key.ndjson',
+  'master-password.pdf',
+  'master-password.docx',
+  'master-password.xlsx',
+  'master-password.xls',
+  'master-password.jsonl',
+  'master-password.ndjson',
+  'keystore.pdf',
+  'keystore.docx',
+  'keystore.xlsx',
+  'keystore.xls',
+  'keystore.jsonl',
+  'keystore.ndjson',
+  'wallet.pdf',
+  'wallet.docx',
+  'wallet.xlsx',
+  'wallet.xls',
+  'wallet.jsonl',
+  'wallet.ndjson',
+  'keypair.pdf',
+  'keypair.docx',
+  'keypair.xlsx',
+  'keypair.xls',
+  'keypair.jsonl',
+  'keypair.ndjson',
+  'ssh-key.pdf',
+  'ssh-key.docx',
+  'ssh-key.xlsx',
+  'ssh-key.xls',
+  'ssh-key.jsonl',
+  'ssh-key.ndjson',
+  'nested/seed-phrase.pdf',
+  'nested/my-wallet.xlsx',
+  'src/keystore.ndjson',
+  'seed_phrase.pdf',
+  'nested/seed_phrase.xlsx',
+  'seedPhrase.pdf',
+  'nested/seedPhrase.xlsx',
+  'private_key.pdf',
+  'nested/private_key.xlsx',
+  'ssh_key.pdf',
+  'nested/ssh_key.xlsx',
+  'sshkey.pdf',
+  'nested/sshkey.xlsx',
+  'privateKey.xlsx',
+  'privateKey.xls',
+  'apiKey.xlsx',
+  'apiKey.xls',
+  'masterPassword.xlsx',
+  'masterPassword.xls',
+  'master_password.xlsx',
+  'master_password.xls',
+  'api_key.xlsx',
+  'api_key.xls',
+  'service-account.yaml',
+  'service-account.yml',
+  'service-account.txt',
+  'service-account.toml',
+  'service-account.pdf',
+  'service-account.docx',
+  'service-account.xlsx',
+  'service-account.xls',
+  'service-account.jsonl',
+  'service-account.ndjson',
+  'nested/service_account.yaml',
+  'service_account.txt',
+  'firebase-adminsdk.txt',
+  'firebase-adminsdk.yaml',
+  'firebase-adminsdk.yml',
+  'firebase-adminsdk.toml',
+  'firebase-adminsdk.pdf',
+  'firebase-adminsdk.docx',
+  'firebase-adminsdk.xlsx',
+  'firebase-adminsdk.xls',
+  'firebase-adminsdk.jsonl',
+  'firebase-adminsdk.ndjson',
+  'nested/firebase-adminsdk-abc123.txt',
+  'wrangler.toml.old',
+  'wrangler.kv.toml.old',
+  'nested/wrangler.prod.toml.old',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1950,6 +2082,11 @@ const MUST_NOT_IGNORE = [
   'webapp/src/lib/ssh-key-generator.ts',
   'src/services/wallet.ts',
   'scripts/keystore-check.ts',
+  // deep122640 F3: document-extension matrix must not swallow source.
+  'webapp/src/lib/seed-phrase-generator.ts',
+  'src/services/service-account.ts',
+  'scripts/firebase-adminsdk-check.ts',
+  'webapp/src/lib/mnemonic.ts',
   '.nvmrc',
   '.tool-versions',
   '.pnpmfile.cjs',
@@ -2015,6 +2152,40 @@ function checkTrackedIgnoredFiles() {
 // lines (comments stripped). Enough to compare the structural keys
 // below; this is a drift detector, not a TOML parser, and wrangler
 // itself remains the authority on config validity.
+/**
+ * Strip a trailing TOML comment from one line. deep122640 F1: the
+ * scan is quote-aware — a '#' inside a basic ("...") or literal
+ * ('...') string is value content, not a comment (the old scan cut
+ * `name = "a # b"` at the '#' and compared a truncated value, so
+ * drift after an in-string '#' was invisible). Backslash escapes
+ * are honored inside basic strings only (literal strings have
+ * none). A '#' outside any string starts a comment only at line
+ * start or after whitespace, as before. Multi-line strings are
+ * not special-cased: wrangler values here are single-line, and an
+ * unterminated quote simply keeps the rest of the line as value,
+ * which the comparison then sees verbatim. Exported for tests.
+ */
+export function stripTomlComment(rawLine) {
+  let quote = null; // '"' basic string, "'" literal string
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i];
+    if (quote === '"') {
+      if (ch === '\\') i += 1; // escaped char cannot close the string
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '#' && (i === 0 || /\s/.test(rawLine[i - 1]))) {
+      return rawLine.slice(0, i);
+    }
+  }
+  return rawLine;
+}
+
 function parseTomlSurface(text) {
   const sections = new Map(); // header -> array of block maps
   // deep3240: duplicate [section] headers / duplicate keys are
@@ -2027,13 +2198,7 @@ function parseTomlSurface(text) {
   let current = {};
   sections.set('', [current]);
   for (const rawLine of String(text).split('\n')) {
-    // Strip a trailing comment: '#' at line start or after
-    // whitespace, found by scan instead of a trailing regex.
-    let commentAt = -1;
-    for (let i = 0; i < rawLine.length; i += 1) {
-      if (rawLine[i] === '#' && (i === 0 || /\s/.test(rawLine[i - 1]))) { commentAt = i; break; }
-    }
-    const line = (commentAt >= 0 ? rawLine.slice(0, commentAt) : rawLine).trim();
+    const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
     const header = /^(\[\[?[^\]]+\]?\]?)$/.exec(line);
     if (header && line.startsWith('[')) {

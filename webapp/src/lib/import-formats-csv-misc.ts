@@ -3,6 +3,7 @@ import {
   addFolder,
   cardBrand,
   convertToNoteIfNeeded,
+  isCountableImportValue,
   isDeletedOrArchivedImportItem,
   makeLoginCipher,
   nameFromUrl,
@@ -523,14 +524,25 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
       // logins for the same site: promote the first non-empty one when
       // username is blank, preserve the rest as custom fields instead
       // of silently dropping them.
-      const usernames = [row.username, row.username2, row.username3]
-        .map((u) => txt(u)).filter(Boolean);
-      login.username = val(usernames[0]);
-      for (const [i, extra] of usernames.slice(1).entries()) {
-        if (extra !== usernames[0]) processKvp(cipher, `username${i + 2}`, extra, false);
+      // deep122640 batch2: keep each alternate under its own
+      // column name (filtering first mislabeled username3 as
+      // username2 when username was blank).
+      const usernameColumns = (['username', 'username2', 'username3'] as const)
+        .map((column) => [column, txt(row[column])] as const)
+        .filter(([, value]) => !!value);
+      login.username = val(usernameColumns[0]?.[1]);
+      for (const [column, extra] of usernameColumns.slice(1)) {
+        if (extra !== usernameColumns[0][1]) processKvp(cipher, column, extra, false);
       }
       login.password = secretVal(row.password);
       login.totp = val(row.otpUrl || row.otpSecret || row.totp);
+      // deep122640 batch2: distinct次选 TOTP alias values are
+      // preserved hidden instead of losing to the first spelling.
+      for (const column of ['otpUrl', 'otpSecret', 'totp'] as const) {
+        if (txt(row[column]) && txt(row[column]) !== txt(login.totp)) {
+          processKvp(cipher, column, row[column], true);
+        }
+      }
       const uri = normalizeUri(row.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
@@ -602,7 +614,7 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
       count = value.filter((entry) => entry && typeof entry === 'object' && Object.keys(entry as object).length > 0).length;
     } else if (value && typeof value === 'object' && Object.keys(value as object).length > 0) {
       count = 1;
-    } else if (/^[A-Z][A-Z0-9_]*$/.test(section) && txt(value) !== '') {
+    } else if (/^[A-Z][A-Z0-9_]*$/.test(section) && isCountableImportValue(value)) {
       // A section-shaped key carrying a scalar instead of a list is
       // malformed section data, not metadata: count it, don't drop it.
       count = 1;
@@ -619,7 +631,7 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
   if (auth !== undefined && auth !== null && !Array.isArray(auth)) {
     const hasContent = typeof auth === 'object'
       ? Object.keys(auth as object).length > 0
-      : txt(auth) !== '';
+      : isCountableImportValue(auth);
     if (hasContent) {
       skipImportItem(result);
       noteUnsupported(result, 'AUTHENTIFIANT (not a list; entries not imported)');
@@ -648,8 +660,18 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
       // TOTP secret/URL and category were silently dropped: carry the
       // secret into login.totp and the category into a folder.
       login.totp = val(row.otpSecret ?? row.otpUrl ?? row.otp ?? row.totp);
+      // deep122640 batch2: distinct次选 alias values preserved.
+      for (const column of ['otpSecret', 'otpUrl', 'otp', 'totp'] as const) {
+        if (txt(row[column]) && txt(row[column]) !== txt(login.totp)) {
+          processKvp(cipher, column, String(row[column]), true);
+        }
+      }
       const uri = normalizeUri(String(row.domain ?? row.url ?? ''));
       login.uris = uri ? [{ uri, match: null }] : null;
+      if (txt(row.domain) && txt(row.url)
+        && normalizeUri(String(row.url)) !== uri) {
+        processKvp(cipher, 'url', String(row.url), false);
+      }
       cipher.notes = val(row.note);
       // deep120240 batchC L2: unmapped AUTHENTIFIANT keys are
       // preserved as custom fields instead of vanishing.
@@ -700,6 +722,21 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
   // by the UUID KeePass records in Meta (name alone could be a user
   // folder). DeletedObjects/history are counted by the dispatcher.
   const recycleBinUuid = txt(doc.querySelector('KeePassFile > Meta > RecycleBinUUID')?.textContent);
+  // deep122640 batch2: extra top-level content (elements beside
+  // Meta/Root, or beside Group/DeletedObjects inside Root) was
+  // ignored silently; count and name each non-empty one. Known
+  // Meta bookkeeping (Generator, dates, ...) is not charged.
+  const countExtraTopLevel = (parent: Element | null, known: string[], label: string) => {
+    if (!parent) return;
+    for (const child of Array.from(parent.children)) {
+      if (known.includes(child.tagName)) continue;
+      if (!txt(child.textContent) && !child.children.length) continue;
+      noteUnsupported(result, `KeePass ${label} element "${child.tagName}" (not imported)`);
+    }
+  };
+  countExtraTopLevel(doc.querySelector('KeePassFile'), ['Meta', 'Root'], 'top-level');
+  countExtraTopLevel(doc.querySelector('KeePassFile > Root'),
+    ['Group', 'DeletedObjects'], 'Root');
 
   // deep115440 batch8: direct children only, by tag name. The old
   // querySelectorAll descendant scan re-walked the whole subtree
@@ -739,7 +776,9 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
     // deep120240 batchC L6: group-level CustomData has no item to
     // land on; count and name it instead of dropping it silently.
     for (const customData of qd(group, 'CustomData')) {
-      const count = qd(customData, 'String')
+      // deep122640 batch2: KeePassXC writes CustomData entries
+      // as <Item> as well as <String>; both shapes count.
+      const count = [...qd(customData, 'String'), ...qd(customData, 'Item')]
         .filter((str) => (qd(str, 'Value')[0]?.textContent ?? '') !== '').length;
       if (count) {
         noteUnsupported(result, 'KeePass group CustomData (not imported)', count);
@@ -800,14 +839,19 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       }
       for (const customData of qd(entry, 'CustomData')) {
         let preserved = 0;
-        for (const s of qd(customData, 'String')) {
+        // deep122640 batch2: <Item> shape (KeePassXC) beside
+        // <String>, and ProtectInMemory/Protected values stay
+        // hidden custom fields instead of rendering in plaintext.
+        for (const s of [...qd(customData, 'String'), ...qd(customData, 'Item')]) {
           const key = txt(qd(s, 'Key')[0]?.textContent);
-          const rawValue = qd(s, 'Value')[0]?.textContent ?? '';
+          const valueNode = qd(s, 'Value')[0];
+          const rawValue = valueNode?.textContent ?? '';
           if (!rawValue) continue;
-          processKvp(cipher, key || 'CustomData', rawValue, false);
-          preserved += 1;
+          const hidden = ['True', 'true', '1'].includes(valueNode?.getAttribute('ProtectInMemory') || '')
+            || ['True', 'true', '1'].includes(valueNode?.getAttribute('Protected') || '');
+          if (processKvp(cipher, key || 'CustomData', rawValue, hidden)) preserved += 1;
         }
-        if (preserved) noteUnsupported(result, 'KeePass CustomData (preserved as custom fields)');
+        if (preserved) noteUnsupported(result, 'KeePass CustomData (preserved as custom fields)', preserved);
       }
       if (qd(entry, 'AutoType').length) {
         noteUnsupported(result, 'KeePass AutoType (not imported)');
@@ -839,5 +883,14 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
   }
 
   walk(rootGroup, true, '');
+  // deep122640 batch2: additional Root-level groups were never
+  // walked; import them as named folders instead of dropping
+  // their entries silently.
+  const rootElement = doc.querySelector('KeePassFile > Root');
+  if (rootElement) {
+    for (const extraGroup of qd(rootElement, 'Group')) {
+      if (extraGroup !== rootGroup) walk(extraGroup, false, '');
+    }
+  }
   return result;
 }

@@ -565,6 +565,14 @@ async function mapCipherPlainOnce(
       ? await Promise.all(
           cipher.login.uris.map(async (uri, index) => ({
             uri: await decryptMaybe(uri?.uri ?? null, keyParts.enc, keyParts.mac, localFailures, `login.uris[${index}].uri`),
+            // deep122640 batch2: uriChecksum rides in the
+            // plaintext JSON too (the encrypted export kept it;
+            // dropping it here reset URI verification on
+            // re-import).
+            uriChecksum: await decryptMaybe(
+              (uri as { uriChecksum?: unknown })?.uriChecksum ?? null,
+              keyParts.enc, keyParts.mac, localFailures,
+              `login.uris[${index}].uriChecksum`),
             match: (uri as { match?: unknown })?.match ?? null,
           }))
         )
@@ -870,6 +878,9 @@ function buildBitwardenCsvFields(item: Record<string, unknown>, type: number): s
     appendFieldLine(lines, 'nodewardenType', sourceLabel);
     appendKnownRecordFieldLines(lines, sourceLabel, item[sourceLabel]);
   }
+  for (const field of unknownCsvExportFields(item, type)) {
+    appendFieldLine(lines, field.name, field.value);
+  }
   return lines.join('\n');
 }
 
@@ -880,17 +891,20 @@ function buildBitwardenCsvFields(item: Record<string, unknown>, type: number): s
 // custom field named e.g. nodewardenType stays a custom field.
 function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: number): string {
   const fieldsRaw = Array.isArray(item.fields) ? item.fields : [];
-  const fields = fieldsRaw
-    .filter((field) => isRecord(field))
-    .map((field) => {
-      const row = field as Record<string, unknown>;
-      return {
-        name: row.name == null ? null : csvText(row.name),
-        value: row.value == null ? null : csvText(row.value),
-        type: normalizeNumber(row.type, 0),
-        linkedId: row.linkedId == null ? null : normalizeNumber(row.linkedId, 0),
-      };
-    });
+  const fields = [
+    ...fieldsRaw
+      .filter((field) => isRecord(field))
+      .map((field) => {
+        const row = field as Record<string, unknown>;
+        return {
+          name: row.name == null ? null : csvText(row.name),
+          value: row.value == null ? null : csvText(row.value),
+          type: normalizeNumber(row.type, 0),
+          linkedId: row.linkedId == null ? null : normalizeNumber(row.linkedId, 0),
+        };
+      }),
+    ...unknownCsvExportFields(item, type),
+  ];
   let object: Record<string, unknown> | null = null;
   if (type !== 1 && type !== 2) {
     const sourceLabel = sourceTypeLabel(type);
@@ -916,12 +930,8 @@ function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: nu
   let login: Record<string, unknown> | null = null;
   if (type === 1 && isRecord(item.login)) {
     const rawLogin = item.login as Record<string, unknown>;
-    const uriMatches = (Array.isArray(rawLogin.uris) ? rawLogin.uris : [])
-      .filter((uri) => isRecord(uri) && csvText(uri.uri).trim())
-      .map((uri) => {
-        const match = (uri as Record<string, unknown>).match;
-        return typeof match === 'number' && Number.isFinite(match) ? match : null;
-      });
+    const uriMatches = bitwardenCsvLoginUriEntries(rawLogin)
+      .map((entry) => entry.match);
     login = {
       autofillOnPageLoad: typeof rawLogin.autofillOnPageLoad === 'boolean' ? rawLogin.autofillOnPageLoad : null,
       passwordRevisionDate: typeof rawLogin.passwordRevisionDate === 'string' ? rawLogin.passwordRevisionDate : null,
@@ -983,11 +993,87 @@ function buildFolderNameById(foldersRaw: unknown): Map<string, string> {
   return out;
 }
 
+// deep122640 batch2: the CSV login_uri cell carries the legacy
+// single-URI field too when it is distinct from every uris entry
+// (it was dropped from CSV even though JSON kept it), and the
+// extension-JSON uriMatches list aligns with this same entry
+// list (legacy entry match = null) so pairing cannot shift.
+function bitwardenCsvLoginUriEntries(
+  login: Record<string, unknown> | null
+): Array<{ uri: string; match: number | null }> {
+  const entries = (Array.isArray(login?.uris) ? login.uris : [])
+    .filter((uri) => isRecord(uri) && csvText(uri.uri).trim())
+    .map((uri) => {
+      const match = (uri as Record<string, unknown>).match;
+      return {
+        uri: csvText((uri as Record<string, unknown>).uri).trim(),
+        match: typeof match === 'number' && Number.isFinite(match) ? match : null,
+      };
+    });
+  const legacyUri = csvText(login?.uri).trim();
+  if (legacyUri && !entries.some((entry) => entry.uri === legacyUri)) {
+    entries.push({ uri: legacyUri, match: null });
+  }
+  return entries;
+}
+
 function buildBitwardenCsvLoginUri(login: Record<string, unknown> | null): string {
-  const uris = Array.isArray(login?.uris) ? login.uris : [];
-  return buildSingleRowCsvString(uris
-    .map((uri) => (isRecord(uri) ? csvText(uri.uri).trim() : ''))
-    .filter(Boolean));
+  return buildSingleRowCsvString(
+    bitwardenCsvLoginUriEntries(login).map((entry) => entry.uri));
+}
+
+// deep122640 batch2: keys on the export document that no CSV
+// column or extension field expresses (unknown item/login/typed
+// keys from a variant document) are preserved as custom fields
+// instead of being silently dropped from the CSV. The normal
+// plaintext document carries only known keys, so ordinary
+// exports are unchanged.
+const CSV_KNOWN_ITEM_KEYS = new Set([
+  'id', 'type', 'name', 'notes', 'favorite', 'reprompt', 'folderId',
+  'creationDate', 'revisionDate', 'deletedDate', 'archivedDate',
+  'collectionIds', 'fields', 'login', 'card', 'identity',
+  'secureNote', 'passwordHistory', 'sshKey', 'bankAccount',
+  'driversLicense', 'passport', 'key', 'data', 'attachments',
+  'organizationId',
+]);
+const CSV_KNOWN_LOGIN_KEYS = new Set([
+  'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials',
+  'autofillOnPageLoad', 'httpAuthenticationEnabled',
+  'passwordRevisionDate',
+]);
+
+function unknownCsvExportFields(
+  item: Record<string, unknown>, type: number
+): Array<{ name: string; value: string; type: number; linkedId: null }> {
+  const out: Array<{ name: string; value: string; type: number; linkedId: null }> = [];
+  const push = (name: string, value: unknown) => {
+    if (value === null || value === undefined || value === '') return;
+    const text = typeof value === 'string' ? value
+      : typeof value === 'number' || typeof value === 'boolean' ? String(value)
+        : JSON.stringify(value);
+    if (!text) return;
+    const hidden = /password|secret|token|private[\s_-]?key|totp/i.test(name);
+    out.push({ name, value: text, type: hidden ? 1 : 0, linkedId: null });
+  };
+  for (const [key, value] of Object.entries(item)) {
+    if (!CSV_KNOWN_ITEM_KEYS.has(key)) push(key, value);
+  }
+  if (isRecord(item.login)) {
+    for (const [key, value] of Object.entries(item.login)) {
+      if (!CSV_KNOWN_LOGIN_KEYS.has(key)) push(`login.${key}`, value);
+    }
+  }
+  if (type !== 1 && type !== 2) {
+    const sourceLabel = sourceTypeLabel(type);
+    const raw = item[sourceLabel];
+    const known = BITWARDEN_CSV_OBJECT_FIELDS[sourceLabel];
+    if (isRecord(raw) && known) {
+      for (const [key, value] of Object.entries(raw)) {
+        if (!known.includes(key)) push(`${sourceLabel}.${key}`, value);
+      }
+    }
+  }
+  return out;
 }
 
 function buildBitwardenCsvRows(bitwardenJsonDoc: Record<string, unknown>): string[][] {

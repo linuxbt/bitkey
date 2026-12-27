@@ -97,7 +97,9 @@ jobs:
       # gate on level=error). Quality-only findings stay advisory in the
       # Security tab. Results suppressed in source (// codeql[<rule-id>],
       # registered in .github/codeql-exclusions.yml) carry SARIF
-      # suppressions[] and do not trip the gate; an alert dismissed only in
+      # suppressions[] and do not trip the gate while the suppression
+      # stands (deep122640 F6: a suppression with status "rejected"
+      # does not skip the gate); an alert dismissed only in
       # the GitHub UI must be converted to a source suppression, otherwise
       # it will (deliberately) fail here. Runs after the dismiss step so
       # dismissal still happens on a failing run.
@@ -119,7 +121,12 @@ jobs:
                   rules = run.get("tool", {}).get("driver", {}).get("rules", [])
                   by_id = {r.get("id"): r for r in rules}
                   for result in run.get("results", []):
-                      if result.get("suppressions"):
+                      # deep122640 F6: a suppression only skips the gate
+                      # while it stands — status "rejected" means the
+                      # suppression was refused, so the result gates
+                      # again. Absent status defaults to accepted.
+                      if any(isinstance(s, dict) and s.get("status") != "rejected"
+                             for s in result.get("suppressions") or []):
                           continue
                       # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
                       rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")

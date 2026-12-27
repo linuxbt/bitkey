@@ -1307,14 +1307,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         setImportSummary(summary);
       } else {
         const payload = parseImportPayloadBySource(options.source, text);
-        // Attachment bytes inside a 1pux/ProtonPass zip bundle are
-        // counted on top of the references found in the text payload;
-        // take the larger count so one attachment is not double-counted
-        // when both its reference and its file entry are present.
-        payload.droppedAttachmentCount = Math.max(
-          payload.droppedAttachmentCount || 0,
-          zipDroppedAttachmentCount
-        );
+        // deep122640 batch2: attachment references in the text
+        // payload and attachment files in the zip bundle are
+        // counted separately and added; the old Math.max
+        // undercounted whenever both sets were non-empty and
+        // only partly overlapping.
+        payload.droppedAttachmentCount =
+          (payload.droppedAttachmentCount || 0) + zipDroppedAttachmentCount;
         if (zipIgnoredEntryCount > 0) {
           payload.unsupportedSectionCount =
             (payload.unsupportedSectionCount || 0) + zipIgnoredEntryCount;

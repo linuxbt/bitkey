@@ -47,7 +47,8 @@ test('deep3240: cipher folder-move budget, type gating, empty attachment name', 
   assert.match(imp, /Cipher favorite must be a boolean/);
   assert.match(imp, /createdAt: importedCreatedAt \?\? now/);
   const actions = read('webapp/src/hooks/useVaultSendActions.ts');
-  assert.match(actions, /hasBitwardenCsvFormulaRisk\(doc\)/);
+  // deep122640 batch2: CSV warning is unconditional now.
+  assert.doesNotMatch(actions, /hasBitwardenCsvFormulaRisk\(doc\)/);
   assert.match(actions, /txt_csv_formula_warning/);
 });
 

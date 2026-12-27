@@ -107,8 +107,13 @@ test('passkeys, history and attachments that cannot be carried are counted, not 
 
   const chrome = parseImportPayloadBySource('chrome',
     'name,url,username,password,passkey,password_history\nSite,https://x.test,alice,pw,cred,oldpw\n');
-  assert.equal(chrome.droppedPasskeyCount, 1);
-  assert.equal(chrome.droppedHistoryCount, 1);
+  // deep122640 batch2: Chrome CSV preserves unmapped columns as
+  // custom fields, so these values are kept, not dropped; counting
+  // them as dropped double-reported the same data.
+  assert.equal(chrome.droppedPasskeyCount ?? 0, 0);
+  assert.equal(chrome.droppedHistoryCount ?? 0, 0);
+  assert.ok(fieldsOf(chrome.ciphers[0]).some((f) => f.name === 'passkey' && f.value === 'cred'));
+  assert.ok(fieldsOf(chrome.ciphers[0]).some((f) => f.name === 'password_history' && f.value === 'oldpw'));
 
   const clean = parseImportPayloadBySource('chrome',
     'name,url,username,password,note\nSite,https://x.test,alice,pw,hi\n');

@@ -241,10 +241,22 @@ function countSourceDroppedPasskeysAndHistory(
       return { passkeys: 0, history: 0, deletedObjects: 0 };
     }
   }
-  // CSV sources: a passkey/history column with values cannot be carried,
-  // except parsers that import unmapped columns as custom fields
-  // (Buttercup/Myki/Netwrix/KeePassX), where the value is preserved.
-  if (['buttercup_csv', 'myki_csv', 'netwrix_csv', 'keepassx_csv'].includes(source)) {
+  // CSV sources: a passkey/history column with values cannot be
+  // carried natively, except parsers that import unmapped columns
+  // as custom fields, where the value is preserved and counting
+  // it as dropped would double-report. deep122640 batch2: that
+  // exemption now covers every CSV parser with an unmapped-column
+  // preservation path (preserveUnmappedColumns or an equivalent
+  // loop), not only the original four.
+  if ([
+    'bitwarden_csv', 'onepassword_mac_csv', 'onepassword_win_csv',
+    'avira_csv', 'avast_csv', 'chrome', 'edge', 'brave', 'opera',
+    'vivaldi', 'firefox_csv', 'safari_csv', 'lastpass',
+    'dashlane_csv', 'keepass_csv', 'keepassx_csv', 'arc_csv',
+    'blackberry_csv', 'blur_csv', 'buttercup_csv', 'codebook_csv',
+    'encryptr_csv', 'meldium_csv', 'myki_csv', 'netwrix_csv',
+    'nordpass_csv', 'roboform_csv', 'zohovault_csv',
+  ].includes(source)) {
     return { passkeys: 0, history: 0, deletedObjects: 0 };
   }
   // deep43440 E6/E7: positional CSV sources (Keeper et al.) have no

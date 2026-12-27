@@ -15,7 +15,6 @@ import {
   buildPasswordProtectedBitwardenJsonString,
   buildPlainBitwardenJsonString,
   encryptZipBytesWithPassword,
-  hasBitwardenCsvFormulaRisk,
 } from '@/lib/export-formats';
 import { base64ToBytes, decryptBwFileData, decryptStr, unwrapXaesKey } from '@/lib/crypto';
 import { decryptSingleCipher } from '@/lib/decrypt-cipher';
@@ -1450,7 +1449,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           folderRelationships: mode === 'original' ? payload.folderRelationships : [],
           idempotencyKey: options.idempotencyKey,
         };
-        if (mode === 'none') {
+        if (mode === 'none' || mode === 'original') {
+          // deep122640 batch2: in original mode the folder
+          // relationship carries the filing; leaving the source
+          // vault's folderId on the cipher made the server count
+          // a skipped relationship (and could duplicate the
+          // folder) for every filed item.
           for (const raw of nextPayload.ciphers) (raw as Record<string, unknown>).folderId = null;
         } else if (mode === 'target' && targetFolderId) {
           for (const raw of nextPayload.ciphers) (raw as Record<string, unknown>).folderId = targetFolderId;
@@ -1783,11 +1787,13 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           };
         } else if (format === 'bitwarden_csv') {
           const doc = await getPlainJsonDoc();
-          // deep3240: warn (never escape — re-import must stay exact)
-          // when a secret cell could execute as a spreadsheet formula.
-          if (hasBitwardenCsvFormulaRisk(doc)) {
-            onNotify('warning', t('txt_csv_formula_warning'));
-          }
+          // deep122640 batch2: the CSV warning is unconditional.
+          // It also covers what CSV never carries (attachments,
+          // empty folders, passkeys/history outside the extension
+          // column), which the formula-risk condition hid on
+          // ordinary vaults. Warn, never escape — re-import must
+          // stay exact (deep3240).
+          onNotify('warning', t('txt_csv_formula_warning'));
           result = {
             fileName: buildExportFileName(format),
             mimeType: 'text/csv;charset=utf-8',

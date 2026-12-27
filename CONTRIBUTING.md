@@ -27,8 +27,8 @@ above and as CI does: it is dependency-free (plain Node), so it can gate
 the install instead of running after dependency code already executed.
 `--lockfile-registry` is its only network mode (it fetches
 `registry.npmjs.org` metadata and fails closed); `--lockfile`,
-`--domains`, `--gitignore` and `--templates-only` are offline, and the
-bare full run includes the registry mode.
+`--domains`, `--gitignore`, `--config-drift` and `--templates-only`
+are offline, and the bare full run includes the registry mode.
 
 ## Before Opening an Issue
 

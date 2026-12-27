@@ -476,7 +476,7 @@ const INSTANCE_CLEANUP_TABLES = [
 export async function deleteUserById(
   db: D1Database,
   id: string,
-  options: { requireAdminContinuity?: boolean } = {}
+  options: { requireAdminContinuity?: boolean; forbidAdminTarget?: boolean } = {}
 ): Promise<boolean> {
   // Admin self-delete guard, evaluated inside every statement: rows
   // only go if the instance is left either empty (single-user wipe)
@@ -484,11 +484,21 @@ export async function deleteUserById(
   // removal between the handler's check and this batch therefore
   // cannot orphan the instance without an administrator, and a
   // refused delete cannot strip the account's child rows either.
-  const guard = options.requireAdminContinuity
+  // deep122640 H2: forbidAdminTarget is the same shape for
+  // deleting ANOTHER user — every child statement and the users
+  // DELETE carry it, so a target promoted to admin after the
+  // handler's fresh read keeps its account and child rows whole.
+  const guard = (options.requireAdminContinuity
     ? ' AND (NOT EXISTS (SELECT 1 FROM users WHERE id <> ?) ' +
       "OR EXISTS (SELECT 1 FROM users WHERE id <> ? AND role = 'admin' AND status = 'active'))"
-    : '';
-  const guardBinds = options.requireAdminContinuity ? [id, id] : [];
+    : '')
+    + (options.forbidAdminTarget
+      ? " AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'admin')"
+      : '');
+  const guardBinds = [
+    ...(options.requireAdminContinuity ? [id, id] : []),
+    ...(options.forbidAdminTarget ? [id] : []),
+  ];
 
   const candidateTables = [
     ...new Set([

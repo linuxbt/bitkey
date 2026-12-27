@@ -73,10 +73,10 @@
         "description": "One-time first-administrator setup key you choose yourself. Set as a Cloudflare Secret (not plain Text) before first registration; it can be deleted after the first admin account is created"
       },
       "WEBAUTHN_ALLOWED_ORIGINS": {
-        "description": "Alternative to WEBAUTHN_RP_ID for Web Vault Passkeys (set this OR WEBAUTHN_RP_ID, not both): exact HTTPS origin(s), comma-separated, no trailing slash (e.g. https://vault.example.com). Set as a Cloudflare Secret"
+        "description": "For Web Vault Passkeys: set either this or WEBAUTHN_RP_ID, or both (with both set, the accepted origins are the union of this list and https://<WEBAUTHN_RP_ID>, and the RP ID comes from WEBAUTHN_RP_ID): exact HTTPS origin(s), comma-separated, no trailing slash (e.g. https://vault.example.com). Set as a Cloudflare Secret"
       },
       "WEBAUTHN_RP_ID": {
-        "description": "Recommended for Web Vault Passkeys (set this OR WEBAUTHN_ALLOWED_ORIGINS, not both): full hostname only, no scheme (e.g. vault.example.com, not a parent domain). Set as a Cloudflare Secret"
+        "description": "Recommended for Web Vault Passkeys: set either this or WEBAUTHN_ALLOWED_ORIGINS, or both (with both set, the RP ID comes from this value and the accepted origins are the union of https://<this hostname> and WEBAUTHN_ALLOWED_ORIGINS): full hostname only, no scheme (e.g. vault.example.com, not a parent domain). Set as a Cloudflare Secret"
       },
       "BACKUP_ALLOWED_HOSTS": {
         "description": "Remote backup only — do not set otherwise. Set as a Cloudflare Secret (not plain Text). Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"

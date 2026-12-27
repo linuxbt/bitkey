@@ -385,11 +385,23 @@ function auditPruneGuardSql(guard?: AuditPruneConfigGuard): { sql: string; binds
     : { sql: ' AND EXISTS (SELECT 1 FROM config WHERE key = ? AND value = ?)', binds: [guard.key, guard.value] };
 }
 
-export async function pruneAuditLogs(
+export interface PruneAuditLogsResult {
+  pruned: number;
+  /**
+   * deep122640 H1: the per-call batch cap stopped the prune
+   * while the last batch was still full, so rows past the
+   * retention limit may remain — callers must not report the
+   * retention as fully applied; the next sweep/save drains
+   * more. Same contract as ClearAuditLogsResult.truncated.
+   */
+  truncated: boolean;
+}
+
+export async function pruneAuditLogsWithStatus(
   db: D1Database,
   beforeIso: string,
   guard?: AuditPruneConfigGuard
-): Promise<number> {
+): Promise<PruneAuditLogsResult> {
   const { sql, binds } = auditPruneGuardSql(guard);
   let total = 0;
   for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
@@ -399,16 +411,26 @@ export async function pruneAuditLogs(
       .run();
     const changes = Number(result.meta.changes ?? 0);
     total += changes;
-    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) {
+      return { pruned: total, truncated: false };
+    }
   }
-  return total;
+  return { pruned: total, truncated: true };
 }
 
-export async function pruneAuditLogsToMax(
+export async function pruneAuditLogs(
+  db: D1Database,
+  beforeIso: string,
+  guard?: AuditPruneConfigGuard
+): Promise<number> {
+  return (await pruneAuditLogsWithStatus(db, beforeIso, guard)).pruned;
+}
+
+export async function pruneAuditLogsToMaxWithStatus(
   db: D1Database,
   maxEntries: number,
   guard?: AuditPruneConfigGuard
-): Promise<number> {
+): Promise<PruneAuditLogsResult> {
   const { sql, binds } = auditPruneGuardSql(guard);
   const limit = Math.max(1, Math.floor(maxEntries));
   let total = 0;
@@ -426,9 +448,19 @@ export async function pruneAuditLogsToMax(
       .run();
     const changes = Number(result.meta.changes ?? 0);
     total += changes;
-    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) {
+      return { pruned: total, truncated: false };
+    }
   }
-  return total;
+  return { pruned: total, truncated: true };
+}
+
+export async function pruneAuditLogsToMax(
+  db: D1Database,
+  maxEntries: number,
+  guard?: AuditPruneConfigGuard
+): Promise<number> {
+  return (await pruneAuditLogsToMaxWithStatus(db, maxEntries, guard)).pruned;
 }
 
 export interface ClearAuditLogsResult {

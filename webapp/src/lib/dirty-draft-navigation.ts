@@ -19,6 +19,16 @@
  * hashchange is reverted synchronously and replayed only after the
  * discard confirmation. Pure in-page anchors (`#main`, the skip
  * link) and invite-style `#?invite=` hashes are not routes and pass.
+ *
+ * deep122640 E1: a trusted back/forward (popstate) across a pathname
+ * change unmounted the editor the same way, but the old popstate
+ * handler only synced lastUrl. It now mirrors the hashchange guard:
+ * restore the dirty page's URL with pushState, dispatch popstate so
+ * the router re-reads it, and replay the destination only after the
+ * discard confirmation. Hash-only popstates stay with hashchange
+ * (which fires right after) so the user is never asked twice, and
+ * synthetic popstates (the router's own programmatic navigation)
+ * still pass straight through.
  */
 
 // The route the app would render for a URL: a `#/...` hash wins
@@ -141,19 +151,48 @@ export function installDirtyDraftLinkGuard(
     // A synthetic popstate is the router's own programmatic
     // navigation (already decided by app code: lock, logout, a
     // confirmed discard) — always sync. A trusted popstate is
-    // back/forward: sync only across a pathname change, and let
-    // the following hashchange guard a hash-only route change.
+    // back/forward.
     if (!event.isTrusted) {
       lastUrl = window.location.href;
       return;
     }
+    let previous: URL;
+    let next: URL;
     try {
-      if (new URL(window.location.href).pathname !== new URL(lastUrl).pathname) {
-        lastUrl = window.location.href;
-      }
+      previous = new URL(lastUrl);
+      next = new URL(window.location.href);
     } catch {
       lastUrl = window.location.href;
+      return;
     }
+    if (next.pathname === previous.pathname) {
+      // Hash/search-only: leave lastUrl alone so the hashchange
+      // that follows a hash-route change still guards it (and a
+      // search-only change never unmounts the editor).
+      return;
+    }
+    if (!isDirty()) {
+      lastUrl = window.location.href;
+      return;
+    }
+    // deep122640 E1: back/forward across a pathname change would
+    // unmount the dirty editor and silently drop the draft. The
+    // browser has already moved, so push the dirty page's URL back
+    // (this truncates the forward entry; the destination survives
+    // in the closure below) and dispatch popstate so the router
+    // re-reads the restored URL. Only popstate is dispatched: a
+    // hashchange the browser queued for the original navigation
+    // then sees the restored URL, matches lastUrl, and does not
+    // ask a second time. Confirming replays the destination.
+    const destination = `${next.pathname}${next.search}${next.hash}`;
+    applyingOwnUrl = true;
+    try {
+      window.history.pushState(null, '', lastUrl);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    } finally {
+      applyingOwnUrl = false;
+    }
+    requestDiscard(() => applyUrl(destination, false));
   };
 
   document.addEventListener('click', onClick, true);

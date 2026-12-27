@@ -304,7 +304,11 @@ jobs:
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               by_id = {r.get("id"): r for r in rules}
               for result in run.get("results", []):
-                  if result.get("suppressions"):
+                  # deep122640 F6: only a standing suppression skips
+                  # the gate; status "rejected" gates again (absent
+                  # status defaults to accepted).
+                  if any(isinstance(s, dict) and s.get("status") != "rejected"
+                         for s in result.get("suppressions") or []):
                       continue
                   # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
                   rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
@@ -435,7 +439,11 @@ jobs:
           for run in sarif.get("runs", []):
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               for result in run.get("results", []):
-                  if result.get("suppressions"):
+                  # deep122640 F6: only a standing suppression skips
+                  # the gate; status "rejected" gates again (absent
+                  # status defaults to accepted).
+                  if any(isinstance(s, dict) and s.get("status") != "rejected"
+                         for s in result.get("suppressions") or []):
                       continue
                   # deep3240: rule.id/ruleIndex fallback (see CodeQL gate).
                   rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")

@@ -74,6 +74,7 @@ import { clearWebsiteIconCache } from '@/lib/website-icon-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
 import { decryptSendsInWorker, decryptVaultCoreInWorker, isVaultWorkerTerminatedError, terminateVaultWorker } from '@/lib/vault-worker';
+import { terminateKdfWorker } from '@/lib/kdf';
 import {
   DEMO_CIPHERS,
   DEMO_ADMIN_INVITES,
@@ -1171,6 +1172,7 @@ export default function App() {
     // deep117840 E4: kill the decrypt worker even if there is no
     // session left to lock — nothing decrypted outlives the lock.
     terminateVaultWorker();
+    terminateKdfWorker(); // deep122640 E2: same for the KDF worker
     const currentSession = sessionRef.current;
     if (!currentSession) return;
     bumpLockGeneration();
@@ -1222,6 +1224,7 @@ export default function App() {
 
   function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
     terminateVaultWorker(); // deep117840 E4, as in lockCurrentSession
+    terminateKdfWorker(); // deep122640 E2, as in lockCurrentSession
     bumpLockGeneration();
     void clearCopiedClipboardNow();
     clearAuthFormState();

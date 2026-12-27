@@ -672,19 +672,35 @@ export function parseCsvRows(raw: string): string[][] {
   return parseCsvCellRows(raw).filter((r) => r.some((c) => txt(c)));
 }
 
-export function processKvp(cipher: Record<string, unknown>, key: string, value: string, hidden = false): void {
+// deep122640 batch2: returns whether a field was actually added,
+// so preserved-counts do not charge for an exact duplicate that
+// dedupe swallowed (the value is already on the item).
+export function processKvp(cipher: Record<string, unknown>, key: string, value: string, hidden = false): boolean {
   const k = txt(key) || 'field';
   const secret = hidden || isSecretFieldName(k);
   const v = secret ? String(value ?? '') : txt(value);
-  if (!v) return;
+  if (!v) return false;
   const fields = Array.isArray(cipher.fields) ? (cipher.fields as Array<Record<string, unknown>>) : [];
-  if (fields.some((field) => txt(field.name) === k && field.value === v)) return;
+  if (fields.some((field) => txt(field.name) === k && field.value === v)) return false;
   // Long or multiline values stay custom fields, keeping their hidden
   // type. Downgrading them into the (plaintext-rendered) notes exposed
   // secrets such as private keys and recovery codes outside the masked
   // field UI, and notes have no larger server cap than field values.
   fields.push({ type: secret ? 1 : 0, name: k, value: v, linkedId: null });
   cipher.fields = fields;
+  return true;
+}
+
+// deep122640 batch2: scalar false/0 (and empty string/null) in an
+// unknown section is bookkeeping, not dropped user content;
+// section counters must not charge for it. Non-empty strings,
+// non-zero numbers, true, and non-empty arrays/objects count.
+export function isCountableImportValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === false || value === 0) return false;
+  if (typeof value === 'string') return txt(value) !== '';
+  if (Array.isArray(value)) return value.some((entry) => isCountableImportValue(entry));
+  if (typeof value === 'object') return Object.keys(value as object).length > 0;
+  return true;
 }
 
 // deep120240 batchC L2: columns a CSV parser does not map are
@@ -695,10 +711,12 @@ export function preserveUnmappedColumns(
   cipher: Record<string, unknown>,
   row: Record<string, string>,
   mapped: ReadonlySet<string>
-): void {
+): number {
+  let preserved = 0;
   for (const [key, value] of Object.entries(row)) {
-    if (!mapped.has(key)) processKvp(cipher, key, value, false);
+    if (!mapped.has(key) && processKvp(cipher, key, value, false)) preserved += 1;
   }
+  return preserved;
 }
 
 // Keys that are bookkeeping, not user data: preserving them as
@@ -715,6 +733,11 @@ const UNKNOWN_JSON_METADATA_KEYS = new Set([
   'file_attachments', 'attachedfiles', 'attached_files',
   'passkeys', 'passkey', 'fido2credentials', 'passwordhistory',
   'passwordhistories', 'previouspasswords', 'oldpasswords',
+  // deep122640 batch2: the dispatcher's dropped-passkey counter
+  // also matches these alias spellings; preserving them here as
+  // custom fields would double-report the same credentials.
+  'passkeycredentials', 'fidocredentials', 'webauthncredentials',
+  'webauthncredential',
 ]);
 
 // deep120240 batchC L2: JSON keys a parser does not map are
@@ -745,8 +768,9 @@ export function preserveUnknownJsonKeys(
     if (!text) continue;
     const hidden = isSecretFieldName(key)
       || (typeof value === 'object' && /password|secret|token|private[\s_-]?key/i.test(text));
-    processKvp(cipher, prefix ? `${prefix}.${key}` : key, text, hidden);
-    preserved += 1;
+    if (processKvp(cipher, prefix ? `${prefix}.${key}` : key, text, hidden)) {
+      preserved += 1;
+    }
   }
   return preserved;
 }

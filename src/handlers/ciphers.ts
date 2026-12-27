@@ -3907,8 +3907,15 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   // deep117840: snake_case folder_id was silently ignored, so the
   // client believed the item moved while it stayed put (fail-open).
   // Reject it outright instead of folding it into effect.
-  if (Object.prototype.hasOwnProperty.call(body, 'folder_id')) {
-    return errorResponse('Unsupported field: folder_id', 400);
+  // deep122640 B2: every separator variant of folderId/favorite
+  // (folder-id, FOLDER_ID, fav_orite, ...) takes the same 400,
+  // before any budget or proof is spent.
+  const partialVariant = Object.keys(body).find((key) =>
+    (key.includes('-') || key.includes('_'))
+    && (normalizedCipherFieldKey(key) === 'folderid'
+      || normalizedCipherFieldKey(key) === 'favorite'));
+  if (partialVariant) {
+    return errorResponse(`Unsupported field: ${partialVariant}`, 400);
   }
   if (body.favorite !== undefined && typeof body.favorite !== 'boolean') {
     return errorResponse('favorite must be a boolean', 400);
@@ -4127,15 +4134,23 @@ async function bulkCipherBudgetGate(
 // and duplicates carry no meaning; parseBulkIds trims/dedups
 // both), otherwise the request is a 400 before any budget or
 // proof is spent. Ids alone still fails the ids check above it.
+// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
+// take the same same-set check.
 function bulkIdsAliasConflict(
   body: unknown, ids: string[], maxIds: number
 ): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
-  const alias = parseBulkIds((body as Record<string, unknown>).Ids, maxIds);
-  if (!alias || alias.length !== ids.length) return true;
+  const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
-  return alias.some((id) => !idSet.has(id));
+  for (const key of Object.keys(record)) {
+    const isVariant = (key.includes('-') || key.includes('_'))
+      && normalizedCipherFieldKey(key) === 'ids';
+    if (key !== 'Ids' && !isVariant) continue;
+    const alias = parseBulkIds(record[key], maxIds);
+    if (!alias || alias.length !== ids.length) return true;
+    if (alias.some((id) => !idSet.has(id))) return true;
+  }
+  return false;
 }
 
 // POST/PUT /api/ciphers/move - Bulk move to folder

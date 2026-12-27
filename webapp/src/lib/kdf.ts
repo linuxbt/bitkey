@@ -10,6 +10,23 @@ import { requireWebCrypto, toBufferSource } from './crypto';
 // and the page stays responsive. Fallbacks keep login working everywhere:
 // worker -> main-thread WASM -> noble pure JS. Same parameters and output
 // on every path (verified byte-identical).
+// deep122640 E2: lock/logout terminates the KDF worker so no
+// password material or derived-key work lingers in it past the
+// lock. In-flight jobs reject with this error; deriveMasterKey
+// must treat it as "session ended", not as a worker failure —
+// falling back to the main thread would keep deriving with the
+// captured password after the lock.
+export class KdfWorkerTerminatedError extends Error {
+  constructor() {
+    super('KDF worker terminated');
+    this.name = 'KdfWorkerTerminatedError';
+  }
+}
+
+export function isKdfWorkerTerminatedError(error: unknown): boolean {
+  return error instanceof KdfWorkerTerminatedError;
+}
+
 let kdfWorker: Worker | null = null;
 let kdfWorkerBroken = false;
 let nextJobId = 1;
@@ -101,12 +118,32 @@ export function warmUpKdf(): void {
   if (warmedUp) return;
   warmedUp = true;
   const tiny: KdfConfig = { kdfType: 1, kdfIterations: 1, kdfMemory: 1, kdfParallelism: 1 };
-  deriveInWorker('warmup', new Uint8Array(16), tiny).catch(() => {
+  deriveInWorker('warmup', new Uint8Array(16), tiny).catch((error) => {
+    // Locked/logged out mid-warmup: do not fall back to the main
+    // thread behind the lock screen.
+    if (isKdfWorkerTerminatedError(error)) return;
     argon2idWasm({
       password: 'warmup', salt: new Uint8Array(16), parallelism: 1,
       iterations: 1, memorySize: 1024, hashLength: 32, outputType: 'binary',
     }).catch(() => undefined);
   });
+}
+
+// deep122640 E2: terminate the worker (if any) and reject every
+// in-flight job with KdfWorkerTerminatedError instead of stranding
+// them until their timeouts. This is not a worker failure: the
+// broken flag stays clear so the next login respawns a fresh
+// worker, and warmedUp resets so a later warmUpKdf() re-warms it.
+export function terminateKdfWorker(): void {
+  const instance = kdfWorker;
+  kdfWorker = null;
+  warmedUp = false;
+  if (instance) {
+    try { instance.terminate(); } catch { /* already gone */ }
+  }
+  const stranded = [...pending.values()];
+  pending.clear();
+  for (const job of stranded) job.reject(new KdfWorkerTerminatedError());
 }
 
 export async function deriveMasterKey(email: string, password: string, kdf: KdfConfig): Promise<Uint8Array> {
@@ -119,7 +156,10 @@ export async function deriveMasterKey(email: string, password: string, kdf: KdfC
     const result = await deriveInWorker(password, hashedSalt, kdf);
     console.info(`[kdf] worker-wasm ${Math.round(performance.now() - started)}ms`);
     return result;
-  } catch {
+  } catch (error) {
+    // deep122640 E2: terminated by lock/logout — never fall back
+    // to deriving on the main thread with the captured password.
+    if (isKdfWorkerTerminatedError(error)) throw error;
     // Worker unavailable (old browser, CSP): main-thread WASM next.
   }
   try {

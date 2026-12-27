@@ -307,14 +307,21 @@ function attachmentAliasedValue(
 
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict).
+// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
+// take the same same-set check, before proof is spent.
 function bulkIdsAliasConflict(
   body: Record<string, unknown>, ids: string[], maxIds: number
 ): boolean {
-  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
-  const alias = parseBulkIds(body.Ids, maxIds);
-  if (!alias || alias.length !== ids.length) return true;
   const idSet = new Set(ids);
-  return alias.some((id) => !idSet.has(id));
+  for (const key of Object.keys(body)) {
+    const isVariant = (key.includes('-') || key.includes('_'))
+      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
+    if (key !== 'Ids' && !isVariant) continue;
+    const alias = parseBulkIds(body[key], maxIds);
+    if (!alias || alias.length !== ids.length) return true;
+    if (alias.some((id) => !idSet.has(id))) return true;
+  }
+  return false;
 }
 
 // POST /api/ciphers/{cipherId}/attachment/v2

@@ -152,6 +152,14 @@ const ALLOWED_METADATA_KEYS = new Set([
   'twoFactorProvider',
   'passedByRememberToken',
   'rememberTokenPending',
+  // deep122640 H1: retention-save prune outcome actually
+  // emitted (count + batch-cap truncation flag); 'truncated'
+  // also covers the audit-clear metadata that already sent it.
+  'pruned',
+  'truncated',
+  // deep122640 C1: manual remote-backup delete index outcome.
+  'indexUnregistered',
+  'indexWarning',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -185,6 +193,9 @@ const BOOLEAN_METADATA_KEYS = new Set([
   // these names does not trip the sensitive-key drop.
   'passedByRememberToken',
   'rememberTokenPending',
+  // deep122640 H1/C1: boolean-enforced outcome flags.
+  'truncated',
+  'indexUnregistered',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
@@ -379,7 +390,19 @@ async function readAuditLogSettings(
   }
 }
 
-export async function saveAuditLogSettings(storage: StorageService, settings: AuditLogSettings): Promise<AuditLogSettings> {
+export interface AuditRetentionPruneResult {
+  pruned: number;
+  truncated: boolean;
+}
+
+export interface SaveAuditLogSettingsResult extends AuditLogSettings {
+  pruned: number;
+  truncated: boolean;
+}
+
+export async function saveAuditLogSettings(
+  storage: StorageService, settings: AuditLogSettings
+): Promise<SaveAuditLogSettingsResult> {
   const normalized = normalizeAuditLogSettings(settings);
   const serialized = JSON.stringify(normalized);
   await storage.setConfigValue(AUDIT_LOG_SETTINGS_KEY, serialized);
@@ -389,15 +412,19 @@ export async function saveAuditLogSettings(storage: StorageService, settings: Au
   // settings keep. The prune DELETEs themselves re-check the
   // stored value is still exactly ours — the newer save prunes
   // with its own settings.
-  await applyAuditLogRetention(storage, normalized, serialized);
-  return normalized;
+  // deep122640 H1: the prune outcome rides back to the caller —
+  // a batch-capped (truncated) prune must not read as retention
+  // fully applied.
+  const { pruned, truncated } = await applyAuditLogRetention(
+    storage, normalized, serialized);
+  return { ...normalized, pruned, truncated };
 }
 
 export async function applyAuditLogRetention(
   storage: StorageService,
   settings?: AuditLogSettings,
   expectedConfigValue?: string | null
-): Promise<void> {
+): Promise<AuditRetentionPruneResult> {
   // Sweep / after-write path: read settings and the raw value they
   // came from together, then guard every prune batch on it, so a
   // save landing mid-prune stops the remaining batches.
@@ -410,13 +437,21 @@ export async function applyAuditLogRetention(
     }
     : await readAuditLogSettings(storage);
   const guard = { key: AUDIT_LOG_SETTINGS_KEY, value: current.raw };
+  let pruned = 0;
+  let truncated = false;
   if (current.settings.retentionDays) {
     const before = new Date(Date.now() - current.settings.retentionDays * 24 * 60 * 60 * 1000).toISOString();
-    await storage.pruneAuditLogs(before, guard);
+    const result = await storage.pruneAuditLogsWithStatus(before, guard);
+    pruned += result.pruned;
+    truncated = truncated || result.truncated;
   }
   if (current.settings.maxEntries) {
-    await storage.pruneAuditLogsToMax(current.settings.maxEntries, guard);
+    const result = await storage.pruneAuditLogsToMaxWithStatus(
+      current.settings.maxEntries, guard);
+    pruned += result.pruned;
+    truncated = truncated || result.truncated;
   }
+  return { pruned, truncated };
 }
 
 async function maybePruneAuditLogs(storage: StorageService): Promise<void> {

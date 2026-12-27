@@ -410,13 +410,21 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict); a differing PascalCase
 // list was silently ignored and the batch deleted the other set.
+// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
+// take the same same-set check, before proof is spent.
 function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
-  const alias = parseBulkIds((body as Record<string, unknown>).Ids, 20000);
-  if (!alias || alias.length !== ids.length) return true;
+  const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
-  return alias.some((id) => !idSet.has(id));
+  for (const key of Object.keys(record)) {
+    const isVariant = (key.includes('-') || key.includes('_'))
+      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
+    if (key !== 'Ids' && !isVariant) continue;
+    const alias = parseBulkIds(record[key], 20000);
+    if (!alias || alias.length !== ids.length) return true;
+    if (alias.some((id) => !idSet.has(id))) return true;
+  }
+  return false;
 }
 
 // POST /api/folders/delete

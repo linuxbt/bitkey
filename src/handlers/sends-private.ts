@@ -36,6 +36,7 @@ import {
   parseStoredSendDateMs,
   invalidSendTextHidden,
   isSendDeletionDue,
+  isValidSendFileId,
   purgeExpiredSend,
   purgeExpiredSendsForUser,
   sanitizeSendData,
@@ -79,12 +80,32 @@ const SEND_SNAKE_PROTECTION_FIELDS = [
 // fields (max-access-count, MAX_ACCESS_COUNT, pass-word,
 // master-password-hash, ...) take the same rejection; canonical
 // camel/Pascal spellings carry no separator and never match.
+// deep122640 B1: the same silent-ignore hole covered every other
+// known top-level Send field — a separator variant of disabled /
+// emails / notes / name / key / type / text / file / fileLength /
+// fileName (dis-abled, e_mails, file_length, ...) was dropped
+// while the client believed it took effect. All known fields are
+// in the variant set now; canonical spellings stay honored.
 const SEND_PROTECTION_FIELD_NORMALIZED = new Set([
   'maxAccessCount', 'expirationDate', 'deletionDate', 'hideEmail',
   'authType', 'password', 'passwordHash', 'passwordHashB64',
   'masterPasswordHash', 'currentTotpToken', 'totpToken',
   'recoveryCode',
+  'disabled', 'emails', 'notes', 'name', 'key', 'type', 'text',
+  'file', 'fileLength', 'fileName',
 ].map((field) => field.replace(/[-_]/g, '').toLowerCase()));
+
+// deep122640 B1: nested payload fields get the same rule —
+// text.hid-den / file.file_name / file.i_d / file.si-ze /
+// file.size_name were silently dropped by sanitizeSendData
+// (which keeps only camel/Pascal), so e.g. a hidden flag or a
+// file rename the client sent never took effect.
+const SEND_NESTED_VARIANT_FIELDS: ReadonlyArray<
+  readonly [string, ReadonlySet<string>]
+> = [
+  ['text', new Set(['hidden'])],
+  ['file', new Set(['filename', 'id', 'size', 'sizename'])],
+];
 
 function snakeProtectionFieldError(body: unknown): Response | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
@@ -93,11 +114,25 @@ function snakeProtectionFieldError(body: unknown): Response | null {
       return errorResponse(`Unsupported field: ${field}`, 400);
     }
   }
-  for (const key of Object.keys(body as Record<string, unknown>)) {
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
     if ((!key.includes('-') && !key.includes('_'))
       || !SEND_PROTECTION_FIELD_NORMALIZED.has(
         key.replace(/[-_]/g, '').toLowerCase())) continue;
     return errorResponse(`Unsupported field: ${key}`, 400);
+  }
+  for (const [container, fields] of SEND_NESTED_VARIANT_FIELDS) {
+    for (const spelling of [
+      container, container.charAt(0).toUpperCase() + container.slice(1),
+    ]) {
+      const inner = record[spelling];
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue;
+      for (const key of Object.keys(inner as Record<string, unknown>)) {
+        if ((!key.includes('-') && !key.includes('_'))
+          || !fields.has(key.replace(/[-_]/g, '').toLowerCase())) continue;
+        return errorResponse(`Unsupported field: ${container}.${key}`, 400);
+      }
+    }
   }
   return null;
 }
@@ -278,6 +313,62 @@ function conflictingTopLevelSendFileName(body: unknown, nestedFileName: unknown)
   return typeof topLevel.value !== 'string'
     || typeof nestedFileName !== 'string'
     || topLevel.value.trim() !== nestedFileName.trim();
+}
+
+// deep122640 B3: a file Send update only ever renames — the
+// stored id/size/sizeName are preserved verbatim. An update
+// carrying a DIFFERENT file.id/size/sizeName was silently
+// ignored and reported as success, so the client believed the
+// file identity/size had changed. Mismatches are a 400 now.
+// Echoes stay accepted: size as a numeric string equal to the
+// stored size, and sizeName either verbatim or recomputed from
+// the stored size (the response layer recomputes it, so a
+// legacy row's stored string and the wire echo can differ).
+function sendFileStoredFieldMismatch(
+  incoming: Record<string, unknown> | null,
+  stored: Record<string, unknown>
+): string | null {
+  if (!incoming) return null;
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(incoming, key);
+  const storedHas = (key: string) => Object.prototype.hasOwnProperty.call(stored, key);
+  // The response layer renders an invalid stored id as ''.
+  if (has('id') && incoming.id !== stored.id
+    && !(incoming.id === '' && !isValidSendFileId(stored.id))) {
+    return 'file.id';
+  }
+  const storedSize = typeof stored.size === 'number'
+    ? stored.size
+    : typeof stored.size === 'string' && /^[+-]?\d+$/.test(stored.size.trim())
+      ? Number(stored.size.trim())
+      : null;
+  // The response layer clamps size to a non-negative integer
+  // string and recomputes sizeName from that clamped value;
+  // echoing either wire form of a legacy row stays accepted.
+  const wireSize = storedSize !== null && Number.isFinite(storedSize)
+    ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(storedSize)))
+    : 0;
+  if (has('size')) {
+    const raw = incoming.size;
+    const size = typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[+-]?\d+$/.test(raw.trim())
+        ? Number(raw.trim())
+        : null;
+    if (size === null
+      || (size !== storedSize && !(storedHas('size') && size === wireSize))) {
+      return 'file.size';
+    }
+  }
+  if (has('sizeName')) {
+    const recomputed = storedHas('size') || storedHas('sizeName')
+      ? formatSize(wireSize)
+      : null;
+    if (incoming.sizeName !== stored.sizeName
+      && incoming.sizeName !== recomputed) {
+      return 'file.sizeName';
+    }
+  }
+  return null;
 }
 
 function textRawPresent(body: unknown): boolean {
@@ -1432,6 +1523,14 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
         && conflictingTopLevelSendFileName(body, incoming?.fileName)) {
         return errorResponse('Conflicting values for fileName', 400);
       }
+      // deep122640 B3: id/size/sizeName are server-preserved on
+      // update; a differing value must fail loudly, not vanish.
+      const storedFieldMismatch = sendFileStoredFieldMismatch(
+        incoming, storedFileData);
+      if (storedFieldMismatch) {
+        return errorResponse(
+          `Conflicting values for ${storedFieldMismatch}`, 400);
+      }
       const nextFileName = typeof incoming?.fileName === 'string'
         ? incoming.fileName.trim() : '';
       if (!nextFileName) {
@@ -1723,13 +1822,21 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict); a differing PascalCase
 // list was silently ignored and the batch deleted the other set.
+// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
+// take the same same-set check, before proof is spent.
 function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-  if (!Object.prototype.hasOwnProperty.call(body, 'Ids')) return false;
-  const alias = parseBulkIds((body as Record<string, unknown>).Ids);
-  if (!alias || alias.length !== ids.length) return true;
+  const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
-  return alias.some((id) => !idSet.has(id));
+  for (const key of Object.keys(record)) {
+    const isVariant = (key.includes('-') || key.includes('_'))
+      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
+    if (key !== 'Ids' && !isVariant) continue;
+    const alias = parseBulkIds(record[key]);
+    if (!alias || alias.length !== ids.length) return true;
+    if (alias.some((id) => !idSet.has(id))) return true;
+  }
+  return false;
 }
 
 export async function handleBulkDeleteSends(request: Request, env: Env, userId: string): Promise<Response> {

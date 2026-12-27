@@ -50,6 +50,9 @@ import {
   markInviteUsed as markStoredInviteUsed,
   pruneAuditLogs as pruneStoredAuditLogs,
   pruneAuditLogsToMax as pruneStoredAuditLogsToMax,
+  pruneAuditLogsWithStatus as pruneStoredAuditLogsWithStatus,
+  pruneAuditLogsToMaxWithStatus as pruneStoredAuditLogsToMaxWithStatus,
+  type PruneAuditLogsResult,
   revertInviteUsed as revertStoredInviteUsed,
 } from './storage-admin-repo';
 import {
@@ -836,7 +839,10 @@ export class StorageService {
     return createInvitedStoredUser(this.db, this.safeBind.bind(this), user, inviteCode, this.accountEncryptionKey);
   }
 
-  async deleteUserById(id: string, options: { requireAdminContinuity?: boolean } = {}): Promise<boolean> {
+  async deleteUserById(
+    id: string,
+    options: { requireAdminContinuity?: boolean; forbidAdminTarget?: boolean } = {}
+  ): Promise<boolean> {
     return deleteStoredUserById(this.db, id, options);
   }
 
@@ -901,6 +907,20 @@ export class StorageService {
 
   async pruneAuditLogsToMax(maxEntries: number, guard?: AuditPruneConfigGuard): Promise<number> {
     return pruneStoredAuditLogsToMax(this.db, maxEntries, guard);
+  }
+
+  // deep122640 H1: status forms surface the batch-cap
+  // truncation the count-only forms cannot express.
+  async pruneAuditLogsWithStatus(
+    beforeIso: string, guard?: AuditPruneConfigGuard
+  ): Promise<PruneAuditLogsResult> {
+    return pruneStoredAuditLogsWithStatus(this.db, beforeIso, guard);
+  }
+
+  async pruneAuditLogsToMaxWithStatus(
+    maxEntries: number, guard?: AuditPruneConfigGuard
+  ): Promise<PruneAuditLogsResult> {
+    return pruneStoredAuditLogsToMaxWithStatus(this.db, maxEntries, guard);
   }
 
   async clearAuditLogs(): Promise<number> {

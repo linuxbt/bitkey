@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, noteUnsupportedSection, preserveUnmappedColumns, preserveUnknownJsonKeys, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, isCountableImportValue, noteUnsupportedSection, preserveUnmappedColumns, preserveUnknownJsonKeys, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -345,15 +345,58 @@ function typedCsvCipher(
 // silently dropped. Preserve any present value as a custom field
 // (secret-typed for password/TOTP) instead of losing it.
 function preserveCsvLoginColumns(cipher: Record<string, unknown>, row: Record<string, string>): void {
+  // deep122640 batch2 D-M1: both alias spellings are preserved
+  // under their own column names; the old `a || b` pick silently
+  // dropped the次选 value when both columns were filled.
   const columns: Array<[string, string | undefined, boolean]> = [
-    ['login_uri', row.login_uri || row.uri, false],
-    ['login_username', row.login_username || row.username, false],
-    ['login_password', row.login_password || row.password, true],
-    ['login_totp', row.login_totp || row.totp, true],
+    ['login_uri', row.login_uri, false],
+    ['uri', row.uri, false],
+    ['login_username', row.login_username, false],
+    ['username', row.username, false],
+    ['login_password', row.login_password, true],
+    ['password', row.password, true],
+    ['login_totp', row.login_totp, true],
+    ['totp', row.totp, true],
   ];
   for (const [label, value, secret] of columns) {
     if (value && (secret ? value.length > 0 : txt(value))) {
       processKvp(cipher, label, value, secret);
+    }
+  }
+}
+
+// deep122640 batch2 D-M1: columns parseBitwardenCsv consumes in
+// every branch. Anything else (collections, organization, a
+// hand-added column, ...) is preserved as a custom field instead
+// of being silently dropped.
+const BITWARDEN_CSV_MAPPED_COLUMNS = new Set([
+  'folder', 'favorite', 'type', 'name', 'notes', 'fields', 'reprompt',
+  'login_uri', 'uri', 'login_username', 'username',
+  'login_password', 'password', 'login_totp', 'totp',
+  'archived_date', 'deleted_date', 'nodewarden_type',
+  'nodewarden_data_json',
+]);
+
+// deep122640 batch2 D-M1: the次选 alias value (username beside a
+// different login_username, totp beside login_totp, uri beside
+// login_uri) is preserved as a custom field under its own column
+// name instead of losing to the primary spelling.
+function preserveBitwardenCsvAliasSeconds(
+  cipher: Record<string, unknown>, row: Record<string, string>
+): void {
+  if (txt(row.username) && txt(row.username) !== txt(row.login_username)) {
+    processKvp(cipher, 'username', row.username, false);
+  }
+  if (txt(row.totp) && txt(row.totp) !== txt(row.login_totp)) {
+    processKvp(cipher, 'totp', row.totp, true);
+  }
+  if (txt(row.uri) && txt(row.login_uri)) {
+    // Both columns filled: URIs only in the次选 column survive as
+    // fields. (With login_uri empty the uri column already landed
+    // in login.uris natively.)
+    const primary = new Set(parseSerializedUris(row.login_uri));
+    for (const uri of parseSerializedUris(row.uri)) {
+      if (!primary.has(uri)) processKvp(cipher, 'uri', uri, false);
     }
   }
 }
@@ -526,6 +569,8 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         // A type this vault cannot represent is skipped and counted,
         // not silently downgraded to a note.
         skipImportItem(result);
+        noteUnsupportedSection(result,
+          `Bitwarden CSV nodewarden_type "${txt(row.nodewarden_type) || '(blank)'}" (not imported)`);
         continue;
       }
       const exactFields = nodeWardenData.fields.map((field) => ({ ...field }));
@@ -541,6 +586,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
             + nodeWardenData.fido2Credentials.length;
         }
         preserveCsvLoginColumns(cipher, row);
+        preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
         continue;
@@ -571,6 +617,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
             + nodeWardenData.fido2Credentials.length;
         }
         preserveCsvLoginColumns(cipher, row);
+        preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
         continue;
@@ -590,7 +637,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       // deep37440: pair uriMatches by ORIGINAL position (duplicates
       // kept), then dedupe the pairs — deduping the URI list first
       // shifted later matches onto the wrong URI.
-      const uris = parseSerializedUriList(row.login_uri || row.uri || '', true);
+      const uris = parseSerializedUriList(txt(row.login_uri) ? row.login_uri : row.uri || '', true);
       // Login settings + per-URI match types ride in the extension
       // JSON (no CSV columns exist for them); restore both.
       const csvLogin = nodeWardenData.login;
@@ -620,6 +667,8 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       login.fido2Credentials = nodeWardenData.fido2Credentials.length
         ? nodeWardenData.fido2Credentials.slice(0, 50) : null;
       applyCsvPasswordHistory(result, cipher, nodeWardenData);
+      preserveBitwardenCsvAliasSeconds(cipher, row);
+      preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
       const idx = result.ciphers.push(attachState(cipher)) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -636,6 +685,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       );
       applyBitwardenCustomFields(cipher, fieldLines.slice(0, legacy.metadataStart));
       preserveCsvLoginColumns(cipher, row);
+      preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -658,6 +708,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       };
       applyBitwardenCustomFields(cipher, fieldLines);
       preserveCsvLoginColumns(cipher, row);
+      preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -673,8 +724,18 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     setLoginPassword(cipher, 'login_password', row.login_password);
     setLoginPassword(cipher, 'password', row.password);
     login.totp = val(row.login_totp, val(row.totp));
-    const uris = parseSerializedUris(row.login_uri || row.uri || '');
+    const uris = parseSerializedUris(txt(row.login_uri) ? row.login_uri : row.uri || '');
     login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
+    if (type !== 'login') {
+      // deep122640 batch2 D-M1: an unrecognized type value used to
+      // import as a plain login with the type silently discarded.
+      // Keep the login data, preserve the type, and count+name it.
+      processKvp(cipher, 'type', txt(row.type), false);
+      noteUnsupportedSection(result,
+        `Bitwarden CSV type "${txt(row.type)}" (imported as a login, type preserved as a custom field)`);
+    }
+    preserveBitwardenCsvAliasSeconds(cipher, row);
+    preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
     const idx = result.ciphers.push(cipher) - 1;
     addFolder(result, row.folder, idx);
   }
@@ -710,12 +771,37 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
-    cipher.name = val(row.name, '--');
+    // deep122640 batch2: alias columns (title/url/username/note/
+    // totp) fill an empty primary slot; a distinct次选 value is
+    // preserved as a custom field instead of only riding unmapped
+    // while the native slot stayed empty.
+    cipher.name = val(row.name, val(row.title, '--'));
+    if (txt(row.name) && txt(row.title) && txt(row.title) !== txt(row.name)) {
+      processKvp(cipher, 'title', row.title, false);
+    }
     const login = cipher.login as Record<string, unknown>;
-    login.uris = normalizeUri(row.web || '') ? [{ uri: normalizeUri(row.web || ''), match: null }] : null;
+    const uri = normalizeUri(row.web || row.url || '');
+    login.uris = uri ? [{ uri, match: null }] : null;
+    if (txt(row.web) && txt(row.url) && normalizeUri(row.url) !== uri) {
+      processKvp(cipher, 'url', row.url, false);
+    }
     login.password = secretVal(row.password);
-    login.username = val(row.login);
-    preserveUnmappedColumns(cipher, row, new Set(['name', 'web', 'login', 'password']));
+    login.username = val(row.login, val(row.username));
+    if (txt(row.login) && txt(row.username) && txt(row.username) !== txt(row.login)) {
+      processKvp(cipher, 'username', row.username, false);
+    }
+    cipher.notes = val(row.note, val(row.notes));
+    if (txt(row.note) && txt(row.notes) && txt(row.notes) !== txt(row.note)) {
+      processKvp(cipher, 'notes', row.notes, false);
+    }
+    login.totp = val(row.totp, val(row.otp));
+    if (txt(row.totp) && txt(row.otp) && txt(row.otp) !== txt(row.totp)) {
+      processKvp(cipher, 'otp', row.otp, true);
+    }
+    preserveUnmappedColumns(cipher, row, new Set([
+      'name', 'title', 'web', 'url', 'login', 'username', 'password',
+      'note', 'notes', 'totp', 'otp',
+    ]));
     result.ciphers.push(cipher);
   }
   return result;
@@ -742,7 +828,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
         && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length;
     } else if (value && typeof value === 'object') {
       count = Object.keys(value).length > 0 ? 1 : 0;
-    } else if (txt(value) !== '') count = 1;
+    } else if (isCountableImportValue(value)) count = 1;
     if (count > 0) noteUnsupportedSection(result, section, count);
   }
   const sectionList = (name: 'logins' | 'notes' | 'cards'): any[] => {
@@ -819,6 +905,24 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
       passwordHistory: null,
       sshKey: null,
     };
+    // deep122640 batch2: an expirationDate that does not parse
+    // into month/year (or carries extra keys) keeps its original
+    // value as a custom field instead of vanishing behind the
+    // mapped-key exclusion.
+    const expiry = entry?.expirationDate;
+    if (expiry != null && expiry !== '') {
+      const expiryRecord = isPlainImportRecord(expiry) ? expiry : null;
+      const monthOk = !!validCardMonth(expiryRecord?.month);
+      const yearOk = !!txt(expiryRecord?.year);
+      const extraKeys = expiryRecord
+        ? Object.keys(expiryRecord).filter((key) => !['month', 'year'].includes(key)
+            && isCountableImportValue(expiryRecord[key]))
+        : [];
+      if (!expiryRecord || !monthOk || !yearOk || extraKeys.length) {
+        processKvp(cardCipher, 'expirationDate',
+          typeof expiry === 'string' ? expiry : JSON.stringify(expiry), false);
+      }
+    }
     preserveUnknownJsonKeys(cardCipher, entry,
       new Set(['custName', 'note', 'holderName', 'cardNumber', 'cvv', 'expirationDate']));
     result.ciphers.push(cardCipher);

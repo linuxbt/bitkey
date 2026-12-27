@@ -5,6 +5,7 @@ import {
   isPlainImportRecord,
   noteUnsupportedSection,
   cardBrand,
+  isCountableImportValue,
   isDeletedOrArchivedImportItem,
   makeLoginCipher,
   normalizeUri,
@@ -140,6 +141,15 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
     return result;
   }
   const parsed = parsedRaw as { folders?: unknown; items?: unknown };
+  // deep122640 batch2: unknown top-level sections counted+named.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['folders', 'items'].includes(section)
+      || ['version', 'exportedat', 'createdat', 'updatedat'].includes(section.toLowerCase())) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => isCountableImportValue(entry)).length
+      : isCountableImportValue(value) ? 1 : 0;
+    if (count > 0) noteUnsupportedSection(result, `Enpass ${section} (not imported)`, count);
+  }
   if (parsed.folders != null && !Array.isArray(parsed.folders)) {
     noteUnsupportedSection(result, 'Enpass folders (not a list; folders not imported)');
   }
@@ -168,6 +178,15 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       noteUnsupportedSection(result, 'Enpass item fields (not a list; fields not imported)');
     }
     const fields = Array.isArray(item?.fields) ? item.fields : [];
+    // deep122640 batch2: structured field values JSON-encode
+    // instead of String()-ing into "[object Object]".
+    const fieldText = (field: any): string => {
+      const raw = field?.value;
+      if (typeof raw === 'string') return raw;
+      if (raw === null || raw === undefined) return '';
+      if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+      return JSON.stringify(raw);
+    };
 
     if (templateType.startsWith('creditcard.')) {
       cipher.type = 3;
@@ -182,12 +201,18 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       };
       for (const field of fields) {
         const t = txt(field?.type);
-        const v = txt(field?.value);
-        if (!v || t === 'section') continue;
+        const v = txt(fieldText(field));
+        if (!v) continue;
+        if (t === 'section') {
+          // deep122640 batch2: a section header carrying a value
+          // is preserved, not dropped with the header.
+          processKvp(cipher, txt(field?.label) || 'section', fieldText(field), false);
+          continue;
+        }
         // deep120240 batchC L6: ccType (card brand/type) was
         // discarded; preserve it as a custom field.
         if (t === 'ccType') {
-          processKvp(cipher, txt(field?.label) || 'type', typeof field?.value === 'string' ? field.value : v, false);
+          processKvp(cipher, txt(field?.label) || 'type', fieldText(field), false);
           continue;
         }
         if (t === 'ccName' && !txt(card.cardholderName)) card.cardholderName = v;
@@ -201,10 +226,10 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
             card.expMonth = m[1];
             card.expYear = m[2].length === 2 ? `20${m[2]}` : m[2];
           } else {
-            processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
+            processKvp(cipher, txt(field?.label), fieldText(field), Number(field?.sensitive || 0) === 1);
           }
         } else {
-          processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
+          processKvp(cipher, txt(field?.label), fieldText(field), Number(field?.sensitive || 0) === 1);
         }
       }
       cipher.card = card;
@@ -217,8 +242,11 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       const urls: string[] = [];
       for (const field of fields) {
         const t = txt(field?.type);
-        const v = txt(field?.value);
-        if (t === 'section') continue;
+        const v = txt(fieldText(field));
+        if (t === 'section') {
+          if (v) processKvp(cipher, txt(field?.label) || 'section', fieldText(field), false);
+          continue;
+        }
         if (t === 'password') {
           setLoginPassword(cipher, txt(field?.label) || 'password', field?.value);
         }
@@ -234,7 +262,7 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
           const n = normalizeUri(cleaned) || cleaned;
           urls.push(n);
         } else {
-          processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
+          processKvp(cipher, txt(field?.label), fieldText(field), Number(field?.sensitive || 0) === 1);
         }
       }
       login.uris = urls.length ? urls.map((u) => ({ uri: u, match: null })) : null;
@@ -251,13 +279,19 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
           `Enpass template type "${templateType}" (fields preserved as custom fields)`);
       }
       for (const field of fields) {
-        const v = txt(field?.value);
-        if ((typeof field?.value !== 'string' || field.value.length === 0) && !v) continue;
-        if (txt(field?.type) === 'section') continue;
-        processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
+        if (!fieldText(field)) continue;
+        if (txt(field?.type) === 'section') {
+          processKvp(cipher, txt(field?.label) || 'section', fieldText(field), false);
+          continue;
+        }
+        processKvp(cipher, txt(field?.label), fieldText(field), Number(field?.sensitive || 0) === 1);
       }
     }
 
+    // deep122640 batch2: unmapped item keys preserved as fields.
+    preserveUnknownJsonKeys(cipher, item, new Set([
+      'title', 'favorite', 'note', 'template_type', 'fields', 'folders',
+    ]));
     const idx = result.ciphers.push(cipher) - 1;
     // An Enpass item can sit in several folders; only the first can
     // become its folder here. The rest (and folder ids with no known
@@ -311,7 +345,12 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
           noteUnsupported(result, 'Keeper CSV custom fields without a value (not imported)');
           continue;
         }
-        if (!k) continue;
+        if (!k) {
+          // deep122640 batch2: a value under an empty label is
+          // preserved (masked, unlabelled) instead of dropped.
+          if (txt(row[i + 1])) processKvp(cipher, 'Keeper custom field', row[i + 1] ?? '', true);
+          continue;
+        }
         if (k === 'TFC:Keeper') {
           // deep43440 E6: duplicate TOTP slot -> hidden custom field.
           const login = cipher.login as Record<string, unknown>;
@@ -338,6 +377,15 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
     return result;
   }
   const parsed = parsedRaw as { records?: unknown };
+  // deep122640 batch2: unknown top-level sections counted+named.
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (section === 'records'
+      || ['version', 'exportedat', 'createdat', 'updatedat'].includes(section.toLowerCase())) continue;
+    const count = Array.isArray(value)
+      ? value.filter((entry) => isCountableImportValue(entry)).length
+      : isCountableImportValue(value) ? 1 : 0;
+    if (count > 0) noteUnsupported(result, `Keeper ${section} (not imported)`, count);
+  }
   if (parsed.records != null && !Array.isArray(parsed.records)) {
     skipImportItem(result);
     noteUnsupported(result, 'Keeper records (not a list; entries not imported)');
@@ -417,8 +465,21 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
     if (login && cf['TFC:Keeper']) login.totp = val(cf['TFC:Keeper']);
     for (const key of Object.keys(cf)) {
       if (key === 'TFC:Keeper' && login) continue;
-      processKvp(cipher, key, String(cf[key] ?? ''), key === 'TFC:Keeper');
+      // deep122640 batch2: structured custom-field values
+      // JSON-encode instead of "[object Object]".
+      const cfValue = cf[key];
+      processKvp(cipher, key,
+        typeof cfValue === 'string' ? cfValue
+          : cfValue === null || cfValue === undefined ? ''
+            : typeof cfValue === 'object' ? JSON.stringify(cfValue)
+              : String(cfValue),
+        key === 'TFC:Keeper');
     }
+    // deep122640 batch2: unmapped record keys preserved as fields.
+    preserveUnknownJsonKeys(cipher, record, new Set([
+      'title', 'notes', 'type', 'login', 'password', 'login_url',
+      'fields', 'custom', 'custom_fields', 'folders',
+    ]));
 
     const fieldValues = (field: any): unknown[] => {
       const raw = field?.value;
@@ -629,11 +690,15 @@ function processProtonExtraFields(
     }
     const t = txt(extra?.type);
     const rawContent = extra?.data?.content;
-    const fieldValue = t === 'totp'
-      ? val(extra?.data?.totpUri) || (typeof rawContent === 'string' ? rawContent : val(rawContent))
-      : typeof rawContent === 'string' ? rawContent
-        : typeof rawContent === 'number' || typeof rawContent === 'boolean' ? String(rawContent)
+    // deep122640 batch2: structured extra-field content
+    // JSON-encodes instead of "[object Object]".
+    const contentText = typeof rawContent === 'string' ? rawContent
+      : typeof rawContent === 'number' || typeof rawContent === 'boolean' ? String(rawContent)
+        : rawContent && typeof rawContent === 'object' ? JSON.stringify(rawContent)
           : val(rawContent);
+    const fieldValue = t === 'totp'
+      ? val(extra?.data?.totpUri) || contentText
+      : contentText;
     processKvp(cipher, txt(extra?.fieldName), fieldValue || '', t !== 'text');
   }
 }
@@ -659,7 +724,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length
       : value && typeof value === 'object'
         ? (Object.keys(value).length > 0 ? 1 : 0)
-        : txt(value) !== '' ? 1 : 0;
+        : isCountableImportValue(value) ? 1 : 0;
     if (count > 0) noteUnsupportedSection(result, `Proton Pass ${section} (not imported)`, count);
   }
   if (parsed.vaults != null && !isPlainImportRecord(parsed.vaults)) {
@@ -677,7 +742,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
     // L2: vault keys past name/items have no item to land on.
     for (const [key, value] of Object.entries(vault)) {
       if (['name', 'items', 'id'].includes(key)) continue;
-      if (value == null || (typeof value !== 'object' && txt(value) === '')) continue;
+      if (!isCountableImportValue(value)) continue;
       if (Array.isArray(value) && !value.length) continue;
       if (isPlainImportRecord(value) && !Object.keys(value).length) continue;
       noteUnsupportedSection(result, `Proton Pass vault field "${key}" (not imported)`);
@@ -796,6 +861,29 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           postalCode: val(content?.zipOrPostalCode),
           country: val(content?.countryOrRegion),
         };
+        // deep122640 batch2: fullName beside explicit name parts
+        // is the次选 alias; a distinct value is preserved. A
+        // mapped identity key carrying a structured value is
+        // JSON-preserved instead of "[object Object]".
+        for (const [slot, slotValue] of Object.entries(
+          cipher.identity as Record<string, unknown>)) {
+          if (slotValue === '[object Object]') {
+            (cipher.identity as Record<string, unknown>)[slot] = null;
+          }
+        }
+        const composedProtonName = [
+          content?.firstName, content?.middleName, content?.lastName,
+        ].map((part) => txt(part)).filter(Boolean).join(' ');
+        if (txt(content?.fullName) && txt(content.fullName) !== composedProtonName
+          && (txt(content?.firstName) || txt(content?.lastName))) {
+          processKvp(cipher, 'fullName', String(content.fullName), false);
+        }
+        for (const [key, value] of Object.entries(content)) {
+          if (value && typeof value === 'object' && !Array.isArray(value)
+            && key !== 'extraSections') {
+            processKvp(cipher, key, JSON.stringify(value), false);
+          }
+        }
         for (const key of Object.keys(content || {})) {
           if (
             [
@@ -824,7 +912,13 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           if (key === 'extraSections') continue; // handled by processProtonExtraFields
           if (Array.isArray(content[key])) {
             for (const extra of content[key]) {
-              processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
+              const extraContent = extra?.data?.content;
+              processKvp(cipher, txt(extra?.fieldName),
+                typeof extraContent === 'string' ? extraContent
+                  : extraContent && typeof extraContent === 'object'
+                    ? JSON.stringify(extraContent)
+                    : txt(extraContent),
+                txt(extra?.type) === 'hidden');
             }
             continue;
           }

@@ -337,6 +337,10 @@ export async function handleAdminUpdateAuditLogSettings(
   const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord, stepUpResult, request);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep122640 H1: settings carries the immediate prune outcome
+  // ({pruned, truncated}) into both the audit metadata and the
+  // response — a batch-capped prune must not read as retention
+  // fully applied.
   const settings = await saveAuditLogSettings(storage, normalizeAuditLogSettings(body));
   await writeAuditLog(storage, actorUser.id, 'admin.audit.settings.update', 'auditLog', null, { ...settings }, request);
   return attachRotatedRecoveryCode(jsonResponse({
@@ -710,7 +714,11 @@ export async function handleAdminDeleteUser(
     }
   }
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  let target = await storage.getUserById(targetUserId);
+  // deep122640 H2: target reads anchor to the primary — a lagging
+  // replica could miss a just-promoted admin (or a just-deleted
+  // row) and let the delete act on stale role state.
+  let target = await storage.getUserById(
+    targetUserId, { primaryConsistent: true });
   if (!target) return errorResponse('User not found', 404);
   // deep1320: an admin cannot delete another admin (self-delete
   // keeps its existing continuity rules).
@@ -724,7 +732,8 @@ export async function handleAdminDeleteUser(
   // deep2520: re-read the target after proof; blob capture and the
   // audit email must describe the row as it stands now, and a
   // concurrent delete/promotion must not be acted on stale.
-  const freshTarget = await storage.getUserById(targetUserId);
+  const freshTarget = await storage.getUserById(
+    targetUserId, { primaryConsistent: true });
   if (!freshTarget) {
     return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
   }
@@ -796,8 +805,21 @@ export async function handleAdminDeleteUser(
   // would log the account out even if the guard below refuses.
   const deleted = await storage.deleteUserById(target.id, {
     requireAdminContinuity: isSelfDelete,
+    // deep122640 H2: the role guard rides inside the delete
+    // batch itself, so a promotion landing after the fresh
+    // read above still cannot be deleted by another admin.
+    forbidAdminTarget: !isSelfDelete,
   });
   if (!deleted) {
+    if (!isSelfDelete) {
+      const current = await storage.getUserById(
+        target.id, { primaryConsistent: true });
+      if (current?.role === 'admin') {
+        return attachRotatedRecoveryCode(errorResponse(
+          'Administrators cannot delete another administrator', 409
+        ), stepUpResult);
+      }
+    }
     return attachRotatedRecoveryCode(errorResponse(
       isSelfDelete
         ? 'Self-deletion refused: the instance would be left without an administrator'
