@@ -1502,6 +1502,7 @@ const sv: Record<string, string> = {
   "txt_clear_logs_failed": "Misslyckades med att rensa loggar",
   "txt_logs_cleared": "Loggar rensade",
   "txt_logs_clear_truncated": "Loggarna rensades delvis; vissa poster finns kvar. Rensa igen för att ta bort resten.",
+  "txt_log_retention_prune_truncated": "Logginställningar sparade, men gamla poster rensades bara delvis; vissa finns kvar. Spara igen för att rensa fler.",
   "txt_search": "Sök",
   "txt_target": "Mål",
   "txt_time": "Tid",

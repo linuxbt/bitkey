@@ -13,9 +13,11 @@ import {
   normalizeUri,
   parseCsv,
   parseCsvRows,
+  noteNonStringUrlValue,
   preserveAdditionalGroupings,
   preserveUnknownJsonKeys,
   processKvp,
+  safeImportStringify,
   secretVal,
   setLoginPassword,
   skipImportItem,
@@ -621,13 +623,13 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
               const extra = Object.fromEntries(Object.entries(record)
                 .filter(([key, value]) => !['url', 'uri'].includes(key)
                   && isCountableImportValue(value)));
-              if (Object.keys(extra).length) garbage.push(JSON.stringify(extra));
+              if (Object.keys(extra).length) garbage.push(safeImportStringify(extra) || '');
               else if (!txt(record.url ?? record.uri) && isCountableImportValue(record)) {
-                garbage.push(JSON.stringify(record));
+                garbage.push(safeImportStringify(record) || '');
               }
             } else if (entry !== null && entry !== undefined
               && typeof entry !== 'string' && isCountableImportValue(entry)) {
-              garbage.push(JSON.stringify(entry));
+              garbage.push(safeImportStringify(entry) || '');
             }
           }
         }
@@ -808,8 +810,9 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
     const login = cipher.login as Record<string, unknown>;
     login.username = val(c.username, val(c.email));
     login.password = secretVal(c.password);
-    const uri = normalizeUri(txt(c.url));
+    const uri = normalizeUri(c.url);
     login.uris = uri ? [{ uri, match: null }] : null;
+    noteNonStringUrlValue(result, cipher, 'url', c.url);
     // deep122640 batch2: otp also arrives as a bare string.
     login.totp = val(isPlainImportRecord(c.otp) ? c.otp.secret
       : typeof c.otp === 'string' ? c.otp : null);
@@ -839,7 +842,7 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
         : rawValue === null || rawValue === undefined
           ? ''
           : typeof rawValue === 'object'
-            ? JSON.stringify(rawValue)
+            ? safeImportStringify(rawValue) || ''
             : String(rawValue);
       if (!value) continue;
       if (t === 'text' || t === 'password' || !t) {
@@ -858,9 +861,9 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
     preserveUnknownJsonKeys(cipher, c, new Set([
       'label', 'username', 'email', 'password', 'url', 'otp',
       'description', 'custom_fields', 'tags',
-    ]));
+    ]), '', result);
     if (isPlainImportRecord(c.otp)) {
-      preserveUnknownJsonKeys(cipher, c.otp, new Set(['secret']), 'otp');
+      preserveUnknownJsonKeys(cipher, c.otp, new Set(['secret']), 'otp', result);
     }
     const idx = result.ciphers.push(cipher) - 1;
     // Passman items carry several tags but only one folder here: the
@@ -929,11 +932,12 @@ export function parsePasskyJson(textRaw: string): CiphersImportPayload {
     const login = cipher.login as Record<string, unknown>;
     login.username = val(p.username);
     login.password = secretVal(p.password);
-    const uri = normalizeUri(String(p.website || ''));
+    const uri = normalizeUri(p.website);
     login.uris = uri ? [{ uri, match: null }] : null;
+    noteNonStringUrlValue(result, cipher, 'website', p.website);
     cipher.notes = val(p.message);
     preserveUnknownJsonKeys(cipher, p,
-      new Set(['website', 'username', 'password', 'message']));
+      new Set(['website', 'username', 'password', 'message']), '', result);
     result.ciphers.push(cipher);
   }
   return result;
@@ -1005,7 +1009,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
     };
     const preservePsonoUnknown = (target: Record<string, unknown>) => {
       preserveUnknownJsonKeys(target, item,
-        new Set(['type', ...(PSONO_MAPPED_BY_TYPE[type] || [])]));
+        new Set(['type', ...(PSONO_MAPPED_BY_TYPE[type] || [])]), '', result);
     };
     if (type === 'website_password') {
       cipher.name = val(item.website_password_title, '--');
@@ -1013,8 +1017,9 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       const login = cipher.login as Record<string, unknown>;
       login.username = val(item.website_password_username);
       login.password = secretVal(item.website_password_password);
-      const uri = normalizeUri(item.website_password_url || '');
+      const uri = normalizeUri(item.website_password_url);
       login.uris = uri ? [{ uri, match: null }] : null;
+      noteNonStringUrlValue(result, cipher, 'website_password_url', item.website_password_url);
       preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
@@ -1043,8 +1048,9 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
     if (type === 'bookmark') {
       cipher.name = val(item.bookmark_title, '--');
       cipher.notes = val(item.bookmark_notes);
-      const uri = normalizeUri(item.bookmark_url || '');
+      const uri = normalizeUri(item.bookmark_url);
       (cipher.login as Record<string, unknown>).uris = uri ? [{ uri, match: null }] : null;
+      noteNonStringUrlValue(result, cipher, 'bookmark_url', item.bookmark_url);
       preservePsonoUnknown(cipher);
       const idx = result.ciphers.push(cipher) - 1;
       if (folderName) addFolder(result, folderName, idx);
@@ -1072,31 +1078,64 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
         // Accept the array-of-{key,value}, object-map and
         // KEY=value-text shapes and preserve each variable as a
         // hidden custom field.
-        const vars = item.environment_variables_variables
-          ?? item.environment_variables
-          ?? item.variables;
+        // deep125040 D3: every alias source is read, not just
+        // the first present one — a second alias carrying
+        // different variables was shadowed and dropped (all
+        // three spellings are in the mapped set). Identical
+        // repeats dedupe in processKvp; distinct values survive
+        // as hidden fields.
+        const varSources = [
+          item.environment_variables_variables,
+          item.environment_variables,
+          item.variables,
+        ].filter((source) => source !== null && source !== undefined);
         const putVar = (key: unknown, value: unknown) => {
           const name = txt(key);
           if (!name || value === null || value === undefined) return;
-          processKvp(secure, name, typeof value === 'string' ? value : JSON.stringify(value), true);
-        };
-        if (Array.isArray(vars)) {
-          for (const entry of vars) {
-            if (entry && typeof entry === 'object') {
-              putVar(entry.key ?? entry.name ?? entry.variable, entry.value ?? entry.val);
-            } else if (typeof entry === 'string') {
-              const eq = entry.indexOf('=');
-              if (eq > 0) putVar(entry.slice(0, eq), entry.slice(eq + 1));
-              else if (txt(entry)) processKvp(secure, 'environment variable', entry, true);
-            }
+          const text = typeof value === 'string' ? value : safeImportStringify(value);
+          if (text === null) {
+            noteUnsupported(result,
+              'Psono environment variable (too deeply nested; not imported)');
+            return;
           }
-        } else if (vars && typeof vars === 'object') {
-          for (const [key, value] of Object.entries(vars)) putVar(key, value);
-        } else if (typeof vars === 'string' && txt(vars)) {
-          for (const line of vars.split(/\r?\n/)) {
-            const eq = line.indexOf('=');
-            if (eq > 0) putVar(line.slice(0, eq), line.slice(eq + 1));
-            else if (txt(line)) processKvp(secure, 'environment variable', line, true);
+          processKvp(secure, name, text, true);
+        };
+        for (const vars of varSources) {
+          if (Array.isArray(vars)) {
+            for (const entry of vars) {
+              if (entry && typeof entry === 'object') {
+                // deep125040 D3: alias spellings inside an entry
+                // (key/name/variable, value/val) — distinct
+                // second values are preserved, not shadowed.
+                const names = [...new Set(
+                  [entry.key, entry.name, entry.variable].map((n) => txt(n)).filter(Boolean))];
+                const values = [entry.value, entry.val]
+                  .filter((v) => v !== null && v !== undefined);
+                if (names.length && values.length) {
+                  putVar(names[0], values[0]);
+                  for (const extraName of names.slice(1)) putVar(extraName, values[0]);
+                  for (const extraValue of values.slice(1)) {
+                    if (extraValue !== values[0]) putVar(names[0], extraValue);
+                  }
+                }
+              } else if (typeof entry === 'string') {
+                const eq = entry.indexOf('=');
+                if (eq > 0) putVar(entry.slice(0, eq), entry.slice(eq + 1));
+                else if (txt(entry)) processKvp(secure, 'environment variable', entry, true);
+              } else if (entry !== null && entry !== undefined && entry !== '') {
+                processKvp(secure, 'environment variable', String(entry), true);
+              }
+            }
+          } else if (vars && typeof vars === 'object') {
+            for (const [key, value] of Object.entries(vars)) putVar(key, value);
+          } else if (typeof vars === 'string' && txt(vars)) {
+            for (const line of vars.split(/\r?\n/)) {
+              const eq = line.indexOf('=');
+              if (eq > 0) putVar(line.slice(0, eq), line.slice(eq + 1));
+              else if (txt(line)) processKvp(secure, 'environment variable', line, true);
+            }
+          } else if (vars !== '') {
+            processKvp(secure, 'environment variable', String(vars), true);
           }
         }
       }
@@ -1110,7 +1149,12 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       `Psono entry type "${type || '(blank)'}" (not imported)`);
   }
 
-  function walkFolders(folders: any[], parent: string | null) {
+  function walkFolders(folders: any[], parent: string | null, depth = 0) {
+    // deep125040 D1: same 100-level cap as KeePass XML groups —
+    // a folder tree nested thousands deep overflowed the stack.
+    if (depth > 100) {
+      throw new Error('Psono folders are nested too deeply (over 100 levels); no items were imported from this file.');
+    }
     for (const f of folders || []) {
       if (!f || typeof f !== 'object' || Array.isArray(f)) {
         skipImportItem(result);
@@ -1138,7 +1182,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
       if (f.folders != null && !Array.isArray(f.folders)) {
         noteUnsupported(result, 'Psono subfolders (not a list; folders not imported)');
       }
-      if (Array.isArray(f.folders)) walkFolders(f.folders, name);
+      if (Array.isArray(f.folders)) walkFolders(f.folders, name, depth + 1);
     }
   }
 
@@ -1259,10 +1303,12 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
       }
       login.password = secretVal(ids.password);
       login.totp = val(ids.totp);
-      const uri = normalizeUri(item?.login_url || ids.url || '');
+      const uri = normalizeUri(txt(item?.login_url) ? item.login_url : ids.url);
       login.uris = uri ? [{ uri, match: null }] : null;
+      noteNonStringUrlValue(result, base as Record<string, unknown>, 'login_url', item?.login_url);
+      noteNonStringUrlValue(result, base as Record<string, unknown>, 'url', ids.url);
       if (txt(item?.login_url) && txt(ids.url)
-        && normalizeUri(String(ids.url)) !== normalizeUri(String(item.login_url))) {
+        && normalizeUri(ids.url) !== normalizeUri(item.login_url)) {
         processKvp(base as Record<string, unknown>, 'url', String(ids.url), false);
       }
       // Card identifiers riding on a login item have no native
@@ -1283,13 +1329,66 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
       if (txt(ids.totp)) processKvp(base as Record<string, unknown>, 'totp', String(ids.totp), true);
       const cardUrl = txt(item?.login_url) || txt(ids.url);
       if (cardUrl) processKvp(base as Record<string, unknown>, 'url', cardUrl, false);
+      noteNonStringUrlValue(result, base as Record<string, unknown>, 'login_url', item?.login_url);
+      noteNonStringUrlValue(result, base as Record<string, unknown>, 'url', ids.url);
       if (txt(item?.login_url) && txt(ids.url)
-        && normalizeUri(String(ids.url)) !== normalizeUri(String(item.login_url))) {
+        && normalizeUri(ids.url) !== normalizeUri(item.login_url)) {
         processKvp(base as Record<string, unknown>, 'url', String(ids.url), false);
       }
     }
     if (expiryRaw && (!isCard || !expiryMonth)) {
       processKvp(base as Record<string, unknown>, 'expiry', expiryRaw, false);
+    }
+    // deep125040 D3: expiry alias spellings past the first
+    // present one (expirationDate beside a different expiry,
+    // expiryMonth beside expMonth, ...) were shadowed — all are
+    // in the mapped set below. Distinct second values survive
+    // as custom fields under their own spelling; a separate
+    // month/year that disagrees with the combined expiry does
+    // too.
+    {
+      const expiryAliases = ['expiry', 'expirationDate', 'expiryDate', 'expDate', 'validThru', 'valid_thru']
+        .map((key) => [key, txt(ids[key])] as [string, string])
+        .filter(([, value]) => !!value);
+      for (const [key, value] of expiryAliases.slice(1)) {
+        if (value !== expiryAliases[0][1]) {
+          processKvp(base as Record<string, unknown>, key, value, false);
+        }
+      }
+      const monthAliases = ['expMonth', 'expiryMonth']
+        .map((key) => [key, txt(ids[key])] as [string, string])
+        .filter(([, value]) => !!value);
+      for (const [key, value] of monthAliases.slice(1)) {
+        if (validCardMonth(value) !== validCardMonth(monthAliases[0][1])) {
+          processKvp(base as Record<string, unknown>, key, value, false);
+        }
+      }
+      if (isCard && expiryMonth && separateMonth && separateMonth !== expiryMonth
+        && monthAliases.length) {
+        processKvp(base as Record<string, unknown>, monthAliases[0][0],
+          monthAliases[0][1], false);
+      }
+      const yearAliases = ['expYear', 'expiryYear']
+        .map((key) => [key, txt(ids[key])] as [string, string])
+        .filter(([, value]) => !!value);
+      const normYear = (value: string) => (value.length === 2 ? `20${value}` : value);
+      for (const [key, value] of yearAliases.slice(1)) {
+        if (normYear(value) !== normYear(yearAliases[0][1])) {
+          processKvp(base as Record<string, unknown>, key, value, false);
+        }
+      }
+      if (isCard && expiryYear && separateYear && normYear(separateYear) !== expiryYear
+        && yearAliases.length) {
+        processKvp(base as Record<string, unknown>, yearAliases[0][0],
+          yearAliases[0][1], false);
+      }
+      // A non-card item has no native expiry slot for the
+      // separate month/year either; preserve them.
+      if (!isCard) {
+        for (const [key, value] of [...monthAliases, ...yearAliases]) {
+          processKvp(base as Record<string, unknown>, key, value, false);
+        }
+      }
     }
     if (ids.custom_fields != null && !Array.isArray(ids.custom_fields)) {
       noteUnsupported(result, 'PasswordBoss custom_fields (not a list; fields not imported)');
@@ -1300,14 +1399,14 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
     // deep120240 batchC L2: unmapped item/identifier keys are
     // preserved as custom fields instead of vanishing.
     preserveUnknownJsonKeys(base as Record<string, unknown>, item,
-      new Set(['name', 'type', 'identifiers', 'login_url', 'folder']));
+      new Set(['name', 'type', 'identifiers', 'login_url', 'folder']), '', result);
     preserveUnknownJsonKeys(base as Record<string, unknown>, ids, new Set([
       'notes', 'username', 'email', 'password', 'totp', 'url',
       'cardNumber', 'nameOnCard', 'security_code', 'custom_fields',
       'expiry', 'expirationDate', 'expiryDate', 'expDate',
       'validThru', 'valid_thru', 'expMonth', 'expiryMonth',
       'expYear', 'expiryYear',
-    ]));
+    ]), '', result);
     // deep122640 batch2: an unrecognized item type imported as a
     // login with the type discarded; preserve + count it.
     const itemType = txt(item?.type);

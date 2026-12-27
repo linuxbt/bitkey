@@ -208,21 +208,28 @@ export function resolveParentChannel(request, connectorOrigin, allowedOrigins = 
   throw new Error('Untrusted parent.');
 }
 
-// deep31440: the claimed parent= is just a query parameter — any
-// site can frame this connector claiming to be the desktop app, an
-// extension, or this origin, and the auto-execute below would fire
-// an authenticator prompt on a page the user never chose. The real
-// ancestors cannot be forged: when any of them is a cross-origin
-// http(s) page, the ceremony runs only on a click of the connector
-// button (and a parent 'start' message cannot trigger it either).
-// Desktop (bw-desktop-file:/file:), extension, same-origin and
-// top-level flows have no such ancestor and are unchanged; a file:
-// parent was already click-only.
+// deep31440/deep125040 E4: the claimed parent= is just a query
+// parameter — any site can frame this connector claiming to be the
+// desktop app, an extension, or this origin, and the auto-execute
+// below would fire an authenticator prompt on a page the user never
+// chose. The real ancestors cannot be forged, so auto-execute is
+// kept only when every ancestor is on the allowlist: this origin,
+// an official extension origin, or the desktop app origin. Any
+// other ancestor — cross-origin http(s), an unknown extension, or
+// an opaque origin serialized as "null" (sandboxed/file: frames) —
+// makes the ceremony click-only (and a parent 'start' message
+// cannot trigger it either). Top-level (no ancestors), same-origin
+// web vault, official extension and bw-desktop-file: desktop flows
+// are unchanged; a file: parent was already click-only.
 export function ancestorRequiresClick(ancestorOrigins, connectorOrigin) {
   if (!ancestorOrigins) return false;
+  const ownOrigin = normalizeAllowedOrigin(connectorOrigin);
   for (let index = 0; index < ancestorOrigins.length; index += 1) {
     const origin = normalizeAllowedOrigin(ancestorOrigins[index]);
-    if (origin && origin !== connectorOrigin && (origin.startsWith('https://') || origin.startsWith('http://'))) return true;
+    if (origin && (origin === ownOrigin
+      || origin === OFFICIAL_DESKTOP_ORIGIN
+      || OFFICIAL_EXTENSION_ORIGINS.includes(origin))) continue;
+    return true;
   }
   return false;
 }

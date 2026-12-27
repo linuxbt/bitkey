@@ -78,33 +78,43 @@ const SEND_SNAKE_PROTECTION_FIELDS = [
 
 // deep120240 batchB: separator variants of the protection/proof
 // fields (max-access-count, MAX_ACCESS_COUNT, pass-word,
-// master-password-hash, ...) take the same rejection; canonical
-// camel/Pascal spellings carry no separator and never match.
+// master-password-hash, ...) take the same rejection.
 // deep122640 B1: the same silent-ignore hole covered every other
 // known top-level Send field — a separator variant of disabled /
 // emails / notes / name / key / type / text / file / fileLength /
 // fileName (dis-abled, e_mails, file_length, ...) was dropped
 // while the client believed it took effect. All known fields are
 // in the variant set now; canonical spellings stay honored.
-const SEND_PROTECTION_FIELD_NORMALIZED = new Set([
+// deep125040: case variants (DISABLED, PASSWORD, NAME, TEXT, ...)
+// are the same hole — normalized name equal to a known field's
+// and not its canonical camel/Pascal spelling. Unlike cipher
+// fields there is no echo exemption: presence is a 400.
+const SEND_KNOWN_FIELDS = [
   'maxAccessCount', 'expirationDate', 'deletionDate', 'hideEmail',
   'authType', 'password', 'passwordHash', 'passwordHashB64',
   'masterPasswordHash', 'currentTotpToken', 'totpToken',
   'recoveryCode',
   'disabled', 'emails', 'notes', 'name', 'key', 'type', 'text',
   'file', 'fileLength', 'fileName',
-].map((field) => field.replace(/[-_]/g, '').toLowerCase()));
+] as const;
+const SEND_PROTECTION_FIELD_NORMALIZED = new Set(
+  SEND_KNOWN_FIELDS.map(
+    (field) => field.replace(/[-_]/g, '').toLowerCase()));
+const SEND_KNOWN_FIELD_CANONICAL = new Set(
+  SEND_KNOWN_FIELDS.flatMap((field) => [
+    field, field.charAt(0).toUpperCase() + field.slice(1)]));
 
-// deep122640 B1: nested payload fields get the same rule —
-// text.hid-den / file.file_name / file.i_d / file.si-ze /
-// file.size_name were silently dropped by sanitizeSendData
-// (which keeps only camel/Pascal), so e.g. a hidden flag or a
-// file rename the client sent never took effect.
+// deep122640 B1 + deep125040: nested payload fields get the same
+// rule — text.hid-den / text.HIDDEN / file.file_name /
+// file.FILENAME / file.i_d / file.si-ze / file.size_name were
+// silently dropped by sanitizeSendData (which keeps only
+// camel/Pascal), so e.g. a hidden flag or a file rename the
+// client sent never took effect.
 const SEND_NESTED_VARIANT_FIELDS: ReadonlyArray<
-  readonly [string, ReadonlySet<string>]
+  readonly [string, readonly string[]]
 > = [
-  ['text', new Set(['hidden'])],
-  ['file', new Set(['filename', 'id', 'size', 'sizename'])],
+  ['text', ['text', 'hidden']],
+  ['file', ['fileName', 'id', 'size', 'sizeName']],
 ];
 
 function snakeProtectionFieldError(body: unknown): Response | null {
@@ -116,20 +126,25 @@ function snakeProtectionFieldError(body: unknown): Response | null {
   }
   const record = body as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if ((!key.includes('-') && !key.includes('_'))
+    if (SEND_KNOWN_FIELD_CANONICAL.has(key)
       || !SEND_PROTECTION_FIELD_NORMALIZED.has(
         key.replace(/[-_]/g, '').toLowerCase())) continue;
     return errorResponse(`Unsupported field: ${key}`, 400);
   }
   for (const [container, fields] of SEND_NESTED_VARIANT_FIELDS) {
+    const normalizedFields = new Set(fields.map(
+      (field) => field.replace(/[-_]/g, '').toLowerCase()));
+    const canonicalFields = new Set(fields.flatMap((field) => [
+      field, field.charAt(0).toUpperCase() + field.slice(1)]));
     for (const spelling of [
       container, container.charAt(0).toUpperCase() + container.slice(1),
     ]) {
       const inner = record[spelling];
       if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue;
       for (const key of Object.keys(inner as Record<string, unknown>)) {
-        if ((!key.includes('-') && !key.includes('_'))
-          || !fields.has(key.replace(/[-_]/g, '').toLowerCase())) continue;
+        if (canonicalFields.has(key)
+          || !normalizedFields.has(
+            key.replace(/[-_]/g, '').toLowerCase())) continue;
         return errorResponse(`Unsupported field: ${container}.${key}`, 400);
       }
     }
@@ -1822,16 +1837,16 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict); a differing PascalCase
 // list was silently ignored and the batch deleted the other set.
-// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
-// take the same same-set check, before proof is spent.
+// deep122640 B2 + deep125040: separator/case variants of ids
+// (i_ds, i-ds, I_DS, IDS, ...) take the same same-set check,
+// before proof is spent.
 function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
   for (const key of Object.keys(record)) {
-    const isVariant = (key.includes('-') || key.includes('_'))
-      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
-    if (key !== 'Ids' && !isVariant) continue;
+    if (key === 'ids'
+      || key.replace(/[-_]/g, '').toLowerCase() !== 'ids') continue;
     const alias = parseBulkIds(record[key]);
     if (!alias || alias.length !== ids.length) return true;
     if (alias.some((id) => !idSet.has(id))) return true;

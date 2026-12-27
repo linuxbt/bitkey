@@ -17,6 +17,10 @@ const queryClient = new QueryClient({
 
 const root = document.getElementById('root')!;
 root.setAttribute('translate', 'no');
+// deep125040 E1: spellcheck inherits from the root, so no field in
+// the vault (secrets included) is sent to the browser's spellcheck
+// service unless a field explicitly opts back in (none does).
+root.setAttribute('spellcheck', 'false');
 
 function renderApp(): void {
   render(

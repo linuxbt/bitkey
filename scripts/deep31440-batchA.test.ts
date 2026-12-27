@@ -106,17 +106,24 @@ test('deep31440 A3/A4: connector ancestor click rule and prf stripping', async (
   assert.equal(main.ancestorRequiresClick(['https://evil.example.test'], origin), true);
   assert.equal(
     main.ancestorRequiresClick([origin, 'https://evil.example.test'], origin), true);
-  // Desktop / extension / same-origin / file / top-level unchanged.
+  // Desktop / official extension / same-origin / top-level unchanged.
   for (const ancestors of [
     [],
     [origin],
     ['chrome-extension://nngceckbapebfimnlniiiahkandclblb'],
-    ['moz-extension://abc'],
-    ['file://'],
-    ['null'],
     undefined,
   ]) {
     assert.equal(main.ancestorRequiresClick(ancestors, origin), false,
+      JSON.stringify(ancestors));
+  }
+  // deep125040: opaque/unknown ancestors (sandboxed "null", file:,
+  // non-official extension) are click-only.
+  for (const ancestors of [
+    ['moz-extension://abc'],
+    ['file://'],
+    ['null'],
+  ]) {
+    assert.equal(main.ancestorRequiresClick(ancestors, origin), true,
       JSON.stringify(ancestors));
   }
   // The click rule is wired into both auto-execute and 'start'.

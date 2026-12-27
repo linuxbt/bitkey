@@ -1562,6 +1562,7 @@ const en: Record<string, string> = {
   "txt_clear_logs_failed": "Failed to clear logs",
   "txt_logs_cleared": "Logs cleared",
   "txt_logs_clear_truncated": "Logs partially cleared; some entries remain. Clear again to remove the rest.",
+  "txt_log_retention_prune_truncated": "Log settings saved, but old entries were only partially pruned; some remain. Save again to prune more.",
   "txt_search": "Search",
   "txt_target": "Target",
   "txt_time": "Time",

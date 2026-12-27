@@ -1502,6 +1502,7 @@ const de: Record<string, string> = {
   "txt_clear_logs_failed": "Fehler beim Löschen der Protokolle",
   "txt_logs_cleared": "Protokolle gelöscht",
   "txt_logs_clear_truncated": "Protokolle teilweise gelöscht; einige Einträge sind noch vorhanden. Bitte erneut löschen.",
+  "txt_log_retention_prune_truncated": "Protokolleinstellungen gespeichert, aber alte Einträge wurden nur teilweise entfernt; einige sind noch vorhanden. Bitte erneut speichern, um weitere zu entfernen.",
   "txt_search": "Suche",
   "txt_target": "Ziel",
   "txt_time": "Zeit",

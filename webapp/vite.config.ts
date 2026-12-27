@@ -737,8 +737,11 @@ const PUBLIC_CODE_ASSET_EXTENSIONS = new Set(['.html', '.js', '.md']);
 // added: apikey/authtoken/session/cookie/master/wallet/keypair.
 // master(?!card) keeps the shipped payment-logos mastercard.svg
 // publishable; no other current public/ segment contains a stem.
+// deep125040 F2: totp/qrcode/qr-code/encryption/jwt/bearer stems —
+// a TOTP QR image or JWT/bearer dump in public/ publishes verbatim.
+// No current public/ segment (incl. webauthn-*-connector) matches.
 const PUBLIC_SECRET_SHAPE_RE =
-  /(secret|credential|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault|apikey|authtoken|session|cookie|master(?!card)|wallet|keypair)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
+  /(secret|credential|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault|apikey|authtoken|session|cookie|master(?!card)|wallet|keypair|totp|qrcode|qr-code|encryption|jwt|bearer)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
 function assertNoSymlinkedBuildPaths(): void {
   const publicDir = path.resolve(rootDir, 'public');
   const walk = (dir: string, relPrefix = ''): void => {
@@ -1392,6 +1395,14 @@ export default defineConfig(({ mode }) => {
           '**/*service_account*.{yaml,yml,txt,toml,pdf,docx,xlsx,xls,jsonl,ndjson}',
           '**/*[Ff]irebase-adminsdk*.{txt,yaml,yml,toml,pdf,docx,xlsx,xls,jsonl,ndjson}',
           '**/wrangler*.toml.old',
+          // deep125040 F1: mirror the .gitignore key / two-factor /
+          // emergency-kit txt+pdf shapes.
+          '**/*-key.txt',
+          '**/apikey.txt',
+          '**/*two-factor*.txt',
+          '**/2fa*.txt',
+          '**/emergency-kit.txt',
+          '**/emergency-kit.pdf',
         ],
       },
       proxy: {

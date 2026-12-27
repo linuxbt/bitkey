@@ -13,6 +13,27 @@ export const RECOVERY_PASSPHRASE_MIN_LENGTH = 16;
 export const RECOVERY_PASSPHRASE_MAX_LENGTH = 1024;
 export const RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH = 4096;
 
+// deep125040: an exactly periodic passphrase ("Abcd123!Abcd123!",
+// truncated final repeat included) has only the period's guessing
+// cost however long it looks, yet it cleared the length / class
+// floors below. Creation only: this policy never runs on the
+// verification path, so an existing periodic passphrase keeps
+// working. Prefix-function scan keeps it linear: the smallest
+// period is length - pi[last], and some period <= length/2 exists
+// iff that smallest one qualifies. (Same local check as the Web
+// master/export password gates in password-security.ts.)
+function hasPeriodicPattern(value: string): boolean {
+  if (value.length < 2) return false;
+  const pi = new Array<number>(value.length).fill(0);
+  for (let i = 1; i < value.length; i += 1) {
+    let j = pi[i - 1];
+    while (j > 0 && value[i] !== value[j]) j = pi[j - 1];
+    if (value[i] === value[j]) j += 1;
+    pi[i] = j;
+  }
+  return value.length - pi[value.length - 1] <= value.length / 2;
+}
+
 /** Returns an error message, or null when the passphrase satisfies the policy. */
 export function validateRecoveryPassphrase(passphrase: string): string | null {
   if (typeof passphrase !== 'string') {
@@ -35,6 +56,7 @@ export function validateRecoveryPassphrase(passphrase: string): string | null {
   if (trimmed.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
     return `Recovery passphrase must be at least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`;
   }
+  if (hasPeriodicPattern(trimmed)) return 'Recovery passphrase must not be a repeated pattern';
   if (!/[A-Z]/.test(trimmed)) return 'Recovery passphrase must contain an uppercase letter';
   if (!/[a-z]/.test(trimmed)) return 'Recovery passphrase must contain a lowercase letter';
   if (!/[0-9]/.test(trimmed)) return 'Recovery passphrase must contain a digit';

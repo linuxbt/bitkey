@@ -1502,6 +1502,7 @@ const es: Record<string, string> = {
   "txt_clear_logs_failed": "No se pudieron borrar los registros",
   "txt_logs_cleared": "Registros borrados",
   "txt_logs_clear_truncated": "Registros borrados parcialmente; aún quedan entradas. Vuelve a borrarlos para eliminar el resto.",
+  "txt_log_retention_prune_truncated": "Configuración de registros guardada, pero las entradas antiguas solo se eliminaron parcialmente; aún quedan algunas. Vuelve a guardar para eliminar más.",
   "txt_search": "Buscar",
   "txt_target": "Destino",
   "txt_time": "Hora",

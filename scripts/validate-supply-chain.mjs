@@ -2022,6 +2022,20 @@ const MUST_IGNORE = [
   'wrangler.toml.old',
   'wrangler.kv.toml.old',
   'nested/wrangler.prod.toml.old',
+  // deep125040 F1: key / two-factor / emergency-kit txt+pdf dumps.
+  // Mirrored in .gitignore and vite fs.deny.
+  'my-key.txt',
+  'nested/my-key.txt',
+  'apikey.txt',
+  'nested/apikey.txt',
+  'my-two-factor.txt',
+  'two-factor-codes.txt',
+  'nested/two-factor.txt',
+  '2fa.txt',
+  '2fa-codes.txt',
+  'emergency-kit.txt',
+  'emergency-kit.pdf',
+  'nested/emergency-kit.pdf',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -2091,6 +2105,11 @@ const MUST_NOT_IGNORE = [
   '.tool-versions',
   '.pnpmfile.cjs',
   'yarn.config.cjs',
+  // deep125040 F1: txt/pdf-only shapes must not swallow source.
+  'src/two-factor.ts',
+  'scripts/2fa-check.ts',
+  'webapp/src/lib/emergency-kit.ts',
+  'src/api-key.ts',
 ];
 
 function isIgnored(relPath) {

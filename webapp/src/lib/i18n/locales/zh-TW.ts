@@ -1555,6 +1555,7 @@ const zhTW: Record<string, string> = {
   "txt_clear_logs_failed": "清空日誌失敗",
   "txt_logs_cleared": "日誌已清空",
   "txt_logs_clear_truncated": "日誌僅部分清空，仍有條目殘留。請再次清空以刪除其餘條目。",
+  "txt_log_retention_prune_truncated": "日誌設定已儲存，但舊條目僅部分修剪，仍有殘留。請再次儲存以繼續修剪。",
   "txt_search": "搜尋",
   "txt_target": "目標",
   "txt_time": "時間",

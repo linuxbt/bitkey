@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, isCountableImportValue, noteUnsupportedSection, preserveUnmappedColumns, preserveUnknownJsonKeys, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, noteNonStringUrlValue, parseCsv, parseCsvRows, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, isCountableImportValue, noteUnsupportedSection, preserveUnmappedColumns, preserveUnknownJsonKeys, processKvp, safeImportStringify, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -462,6 +462,13 @@ export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.password);
     const uri = normalizeUri(raw);
     login.uris = uri ? [{ uri, match: null }] : null;
+    // deep125040 D3: hostname beside a different url was
+    // shadowed (both columns are mapped); preserve the second
+    // distinct value as a custom field.
+    if (txt(row.url) && txt(row.hostname)
+      && normalizeUri(row.hostname) !== normalizeUri(row.url)) {
+      processKvp(cipher, 'hostname', row.hostname, false);
+    }
     preserveUnmappedColumns(cipher, row, new Set(['url', 'hostname', 'username', 'password']));
     result.ciphers.push(cipher);
   }
@@ -469,9 +476,40 @@ export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parseSafariCsv(textRaw: string): CiphersImportPayload {
-  const rows = parseCsv(textRaw);
+  // deep125040 D3: Url and URL are both Safari spellings; a file
+  // carrying both columns was refused wholesale by parseCsv's
+  // case-insensitive duplicate-header check. Map headers by
+  // exact spelling here so both survive (the second distinct
+  // URL is preserved below); exact-duplicate columns keep their
+  // extra values as fields too.
+  const cellRows = parseCsvRows(textRaw);
+  const headers = (cellRows[0] || []).map((h, index) =>
+    txt(index === 0 ? h.replace(/^\uFEFF/, '') : h));
+  const rows: Array<{ row: Record<string, string>; extras: Array<[string, string]> }> = [];
+  for (let i = 1; i < cellRows.length; i++) {
+    const values = cellRows[i];
+    if (values.length > headers.length
+      && values.slice(headers.length).some((c) => c.length > 0)) {
+      throw new Error(`CSV row ${i + 1} has more columns than the header row`);
+    }
+    const row: Record<string, string> = {};
+    const extras: Array<[string, string]> = [];
+    for (let c = 0; c < headers.length; c++) {
+      const header = headers[c];
+      const value = values[c] ?? '';
+      if (!header) {
+        if (value.length > 0) {
+          throw new Error(`CSV row ${i + 1} has a value in a column with an empty header`);
+        }
+        continue;
+      }
+      if (header in row) extras.push([header, value]);
+      else row[header] = value;
+    }
+    rows.push({ row, extras });
+  }
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  for (const row of rows) {
+  for (const { row, extras } of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     if (isEmptyShellBrowserRow({
       name: row.Title, url: row.Url || row.URL, username: row.Username,
@@ -484,10 +522,21 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
     login.password = secretVal(row.Password);
     const uri = normalizeUri(row.Url || row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
+    // deep125040 D3: URL beside a different Url was shadowed
+    // (both columns are mapped); preserve the second distinct
+    // value as a custom field.
+    if (txt(row.Url) && txt(row.URL) && normalizeUri(row.URL) !== uri) {
+      processKvp(cipher, 'URL', row.URL, false);
+    }
     login.totp = val(row.OTPAuth);
     cipher.notes = val(row.Notes);
     preserveUnmappedColumns(cipher, row,
       new Set(['Title', 'Url', 'URL', 'Username', 'Password', 'Notes', 'OTPAuth']));
+    for (const [header, value] of extras) {
+      if (txt(value) && txt(value) !== txt(row[header])) {
+        processKvp(cipher, header, value, isSecretFieldName(header));
+      }
+    }
     result.ciphers.push(cipher);
   }
   return result;
@@ -849,12 +898,13 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     cipher.name = val(entry?.custName, '--');
     cipher.notes = val(entry?.note);
     const login = cipher.login as Record<string, unknown>;
-    const uri = normalizeUri(entry?.url || '');
+    const uri = normalizeUri(entry?.url);
     login.uris = uri ? [{ uri, match: null }] : null;
+    noteNonStringUrlValue(result, cipher, 'url', entry?.url);
     login.password = secretVal(entry?.pwd);
     login.username = val(entry?.loginName);
     preserveUnknownJsonKeys(cipher, entry,
-      new Set(['custName', 'note', 'url', 'pwd', 'loginName']));
+      new Set(['custName', 'note', 'url', 'pwd', 'loginName']), '', result);
     result.ciphers.push(cipher);
   }
   for (const value of sectionList('notes')) {
@@ -876,7 +926,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
       passwordHistory: null,
       sshKey: null,
     };
-    preserveUnknownJsonKeys(noteCipher, entry, new Set(['label', 'text']));
+    preserveUnknownJsonKeys(noteCipher, entry, new Set(['label', 'text']), '', result);
     result.ciphers.push(noteCipher);
   }
   for (const value of sectionList('cards')) {
@@ -920,11 +970,11 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
         : [];
       if (!expiryRecord || !monthOk || !yearOk || extraKeys.length) {
         processKvp(cardCipher, 'expirationDate',
-          typeof expiry === 'string' ? expiry : JSON.stringify(expiry), false);
+          typeof expiry === 'string' ? expiry : (safeImportStringify(expiry) || ''), false);
       }
     }
     preserveUnknownJsonKeys(cardCipher, entry,
-      new Set(['custName', 'note', 'holderName', 'cardNumber', 'cvv', 'expirationDate']));
+      new Set(['custName', 'note', 'holderName', 'cardNumber', 'cvv', 'expirationDate']), '', result);
     result.ciphers.push(cardCipher);
   }
   return result;

@@ -229,6 +229,14 @@ function safeLocalStorageSet(key: string, value: string): void {
   }
 }
 
+function safeLocalStorageRemove(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Storage unavailable: nothing persisted to remove.
+  }
+}
+
 function readThemePreference(): ThemePreference {
   if (typeof window === 'undefined') return 'system';
   const stored = String(safeLocalStorageGet(THEME_STORAGE_KEY) || '').trim();
@@ -1173,6 +1181,10 @@ export default function App() {
     // session left to lock — nothing decrypted outlives the lock.
     terminateVaultWorker();
     terminateKdfWorker(); // deep122640 E2: same for the KDF worker
+    // deep125040 E6: the shared last-activity stamp must not
+    // outlive the lock (it timestamps the user's last use on a
+    // shared machine); entering the unlocked app rewrites it.
+    safeLocalStorageRemove(LAST_ACTIVITY_STORAGE_KEY);
     const currentSession = sessionRef.current;
     if (!currentSession) return;
     bumpLockGeneration();
@@ -1225,6 +1237,7 @@ export default function App() {
   function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
     terminateVaultWorker(); // deep117840 E4, as in lockCurrentSession
     terminateKdfWorker(); // deep122640 E2, as in lockCurrentSession
+    safeLocalStorageRemove(LAST_ACTIVITY_STORAGE_KEY); // deep125040 E6, as in lock
     bumpLockGeneration();
     void clearCopiedClipboardNow();
     clearAuthFormState();

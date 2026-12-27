@@ -782,6 +782,16 @@ export async function getProfile(authedFetch: AuthedFetch): Promise<Profile> {
 // with no prompt. Pins written by older builds under an email slot
 // are found by scanning for a pin whose recorded profileId matches
 // and migrated to the id slot, so the upgrade does not re-open TOFU.
+// deep125040: the id itself comes from that same response, so a
+// server presenting a NEW id with its own anchor landed in a fresh
+// id slot and re-TOFU'd just as silently. When no pin matches the
+// presented id but this browser already holds any pin, that pin is
+// returned as the comparison anchor instead: the presented anchor
+// then goes through the change-confirmation flow (and a stripped
+// anchor is rejected) rather than being pinned on sight. A
+// legitimate account switch on this browser costs one confirmation;
+// once confirmed, the new account has its own slot and switching
+// back matches exactly with no prompt.
 const ACCOUNT_ANCHOR_PIN_PREFIX = 'bitkey.web.account-anchor-pin.v1:';
 
 // Pin failures are tagged so finalizeLogin can block the login (and
@@ -856,6 +866,9 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
     throw accountAnchorPinError('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
   }
   let migrated: AccountAnchorPin | null = null;
+  // deep125040: first pin recorded for a different account id, kept
+  // as the comparison anchor when nothing matches this account.
+  let foreign: AccountAnchorPin | null = null;
   for (const key of legacyKeys) {
     let legacyRaw: string | null = null;
     try {
@@ -874,7 +887,10 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
       }
       continue;
     }
-    if (pin.profileId !== profileId) continue;
+    if (pin.profileId !== profileId) {
+      if (!foreign) foreign = pin;
+      continue;
+    }
     if (migrated && (migrated.publicKey !== pin.publicKey || migrated.verifyingKey !== pin.verifyingKey)) {
       throw accountAnchorPinError('Conflicting pinned account signing keys were found in local storage; refusing to trust server-supplied account keys.');
     }
@@ -891,7 +907,13 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
     }
     return migrated;
   }
-  return null;
+  // No pin for this account, but the browser has pinned an anchor
+  // before: hand that pin back for comparison (never written to
+  // this account's slot, never deleted) so verifyProfileAccountKeys
+  // asks / rejects instead of silently TOFU-pinning a server that
+  // swapped both the account id and the anchor. Only a browser
+  // with no pin at all still TOFUs.
+  return foreign;
 }
 
 function writeAccountAnchorPin(pin: AccountAnchorPin): void {

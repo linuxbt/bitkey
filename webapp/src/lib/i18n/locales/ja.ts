@@ -1555,6 +1555,7 @@ const ja: Record<string, string> = {
   "txt_clear_logs_failed": "ログの消去に失敗しました",
   "txt_logs_cleared": "ログを消去しました",
   "txt_logs_clear_truncated": "ログは部分的に消去され、一部のエントリが残っています。残りを削除するにはもう一度消去してください。",
+  "txt_log_retention_prune_truncated": "ログ設定を保存しましたが、古いエントリは部分的にしか削除されず、一部が残っています。さらに削除するにはもう一度保存してください。",
   "txt_search": "検索",
   "txt_target": "対象",
   "txt_time": "日時",

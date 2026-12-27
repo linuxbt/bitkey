@@ -184,12 +184,14 @@ function isDecOrProofFieldKey(key: string): boolean {
     || (letter >= 'a' && letter <= 'z');
 }
 
-// deep120240 batchB: separator variants of known cipher fields
-// (folder-id, FOLDER_ID, secure-note, exp-month, ...) strip like
-// their snake spellings, mirroring isCipherVariantFieldKey in
-// handlers/ciphers.ts. Canonical camel/Pascal keys carry no
-// separator, so username/privateKey/fileName are never matched.
-const CIPHER_KNOWN_FIELD_NORMALIZED = new Set([
+// deep120240 batchB + deep125040: separator/case variants of
+// known cipher fields (folder-id, FOLDER_ID, FOLDERID,
+// secure-note, exp-month, ...) strip like their snake spellings,
+// mirroring isCipherVariantFieldKey in handlers/ciphers.ts:
+// normalized name equal to a known field's and not its canonical
+// camel/Pascal spelling, so username/privateKey/fileName and the
+// FIDO2 userName are never matched.
+const CIPHER_KNOWN_FIELD_NAMES = [
   'id', 'userId', 'type', 'name', 'notes', 'folderId', 'favorite',
   'reprompt', 'key', 'data', 'organizationId', 'collectionIds',
   'edit', 'viewPassword', 'organizationUseTotp', 'encryptedFor',
@@ -205,7 +207,8 @@ const CIPHER_KNOWN_FIELD_NORMALIZED = new Set([
   'httpAuthenticationEnabled', 'passwordRevisionDate',
   'uriChecksum', 'match', 'credentialId', 'keyType',
   'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId', 'rpName',
-  'userHandle', 'userDisplayName', 'cardholderName', 'brand',
+  'userHandle', 'userName', 'userDisplayName', 'counter',
+  'discoverable', 'cardholderName', 'brand',
   'number', 'expMonth', 'expYear', 'code', 'title', 'firstName',
   'middleName', 'lastName', 'address1', 'address2', 'address3',
   'city', 'state', 'postalCode', 'country', 'company', 'email',
@@ -219,10 +222,16 @@ const CIPHER_KNOWN_FIELD_NORMALIZED = new Set([
   'nationalIdentificationNumber', 'privateKey', 'publicKey',
   'keyFingerprint', 'fingerprint', 'value', 'linkedId',
   'lastUsedDate', 'fileName', 'fileSize', 'size', 'sizeName',
-].map((field) => field.replace(/[-_]/g, '').toLowerCase()));
+];
+const CIPHER_KNOWN_FIELD_NORMALIZED = new Set(
+  CIPHER_KNOWN_FIELD_NAMES.map(
+    (field) => field.replace(/[-_]/g, '').toLowerCase()));
+const CIPHER_KNOWN_FIELD_CANONICAL = new Set(
+  CIPHER_KNOWN_FIELD_NAMES.flatMap((field) => [
+    field, field.charAt(0).toUpperCase() + field.slice(1)]));
 
 function isCipherVariantFieldKey(key: string): boolean {
-  return (key.includes('-') || key.includes('_'))
+  return !CIPHER_KNOWN_FIELD_CANONICAL.has(key)
     && CIPHER_KNOWN_FIELD_NORMALIZED.has(
       key.replace(/[-_]/g, '').toLowerCase());
 }
@@ -239,6 +248,25 @@ function stripNestedSnakeAliases(value: unknown, depth = 0): void {
       || isCipherVariantFieldKey(key)) {
       delete record[key];
     } else {
+      // deep125040: the cross-canonical username/userName pair —
+      // userName/UserName inside login and username/Username
+      // inside a FIDO2 credential are variant spellings there,
+      // mirroring normalizeCipherLoginForStorage.
+      const inner = record[key];
+      if ((key === 'login' || key === 'Login')
+        && inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        delete (inner as Record<string, unknown>).userName;
+        delete (inner as Record<string, unknown>).UserName;
+      }
+      if ((key === 'fido2Credentials' || key === 'Fido2Credentials')
+        && Array.isArray(inner)) {
+        for (const entry of inner) {
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            delete (entry as Record<string, unknown>).username;
+            delete (entry as Record<string, unknown>).Username;
+          }
+        }
+      }
       stripNestedSnakeAliases(record[key], depth + 1);
     }
   }

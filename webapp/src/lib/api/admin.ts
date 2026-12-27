@@ -11,10 +11,27 @@ export async function listAdminUsers(authedFetch: AuthedFetch): Promise<AdminUse
 }
 
 export async function listAdminInvites(authedFetch: AuthedFetch): Promise<AdminInvite[]> {
-  const resp = await authedFetch('/api/admin/invites?includeInactive=true');
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_invites_failed')));
-  const body = await parseJson<ListResponse<AdminInvite>>(resp);
-  return body?.data || [];
+  // deep125040 F4: follow hasMore/continuationToken until the list
+  // is complete — the first page (500) is not the whole history.
+  // A non-advancing token or an absurd page count is surfaced as a
+  // load failure instead of silently returning a truncated list.
+  const invites: AdminInvite[] = [];
+  let offset = 0;
+  for (let page = 0; page < 100; page += 1) {
+    const resp = await authedFetch(`/api/admin/invites?includeInactive=true&limit=500&offset=${offset}`);
+    if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_invites_failed')));
+    const body = await parseJson<ListResponse<AdminInvite>>(resp);
+    const data = body?.data || [];
+    invites.push(...data);
+    if (!body?.hasMore && !body?.continuationToken) return invites;
+    const tokenOffset = body?.continuationToken ? Number(body.continuationToken) : NaN;
+    const nextOffset = Number.isInteger(tokenOffset) && tokenOffset > offset
+      ? tokenOffset
+      : offset + data.length;
+    if (!data.length || nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+  throw new Error(t('txt_admin_load_invites_failed'));
 }
 
 export async function createInvite(authedFetch: AuthedFetch, hours: number, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<AdminInvite | null> {
@@ -122,17 +139,26 @@ export async function getAuditLogSettings(authedFetch: AuthedFetch): Promise<Aud
   };
 }
 
-export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: AuditLogSettings, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<AuditLogSettings> {
+// deep125040 F3: the retention save also reports the immediate
+// prune outcome; keep it instead of dropping it on the floor.
+export type AuditLogSettingsSaveResult = AuditLogSettings & {
+  pruned?: number;
+  truncated?: boolean;
+};
+
+export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: AuditLogSettings, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<AuditLogSettingsSaveResult> {
   const resp = await authedFetch('/api/admin/logs/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...settings, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_save_audit_log_settings_failed')));
-  const body = await parseJson<AuditLogSettings & { object?: string }>(resp);
+  const body = await parseJson<AuditLogSettingsSaveResult & { object?: string }>(resp);
   return {
     retentionDays: body?.retentionDays ?? null,
     maxEntries: body?.maxEntries ?? null,
+    pruned: Number(body?.pruned || 0),
+    truncated: body?.truncated === true,
   };
 }
 

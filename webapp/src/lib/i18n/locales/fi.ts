@@ -1502,6 +1502,7 @@ const fi: Record<string, string> = {
   "txt_clear_logs_failed": "Lokien tyhjennys epäonnistui",
   "txt_logs_cleared": "Lokit tyhjennetty",
   "txt_logs_clear_truncated": "Lokit tyhjennettiin osittain; merkintöjä on vielä jäljellä. Tyhjennä uudelleen poistaaksesi loput.",
+  "txt_log_retention_prune_truncated": "Lokiasetukset tallennettu, mutta vanhat merkinnät poistettiin vain osittain; osa on vielä jäljellä. Tallenna uudelleen poistaaksesi lisää.",
   "txt_search": "Hae",
   "txt_target": "Kohde",
   "txt_time": "Aika",

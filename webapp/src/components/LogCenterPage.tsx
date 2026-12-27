@@ -8,7 +8,7 @@ import type { AuditLogCategory, AuditLogEntry, AuditLogLevel, AuditLogListResult
 interface LogCenterPageProps {
   onLoadLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadSettings: () => Promise<AuditLogSettings>;
-  onSaveSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings>;
+  onSaveSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings & { pruned?: number; truncated?: boolean }>;
   onClearLogs: (masterPassword: string, stepUpCode?: string) => Promise<number | { deleted: number; truncated?: boolean }>;
   stepUpRequired?: boolean;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
@@ -306,7 +306,13 @@ export default function LogCenterPage(props: LogCenterPageProps) {
       setRetentionMode(inferRetentionMode(next));
       setSettingsOpen(false);
       setClearConfirmOpen(false);
-      props.onNotify('success', t('txt_log_settings_saved'));
+      // deep125040 F3: a batch-capped retention prune must not read
+      // as fully applied — warn instead of plain success.
+      if (next.truncated) {
+        props.onNotify('warning', t('txt_log_retention_prune_truncated'));
+      } else {
+        props.onNotify('success', t('txt_log_settings_saved'));
+      }
       void load(0);
     } catch {
       props.onNotify('error', t('txt_log_settings_save_failed'));

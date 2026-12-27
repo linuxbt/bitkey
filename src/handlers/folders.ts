@@ -145,14 +145,15 @@ export async function handleGetFolder(_request: Request, env: Env, userId: strin
 // clients send either spelling); both spellings at once must agree,
 // never let one silently shadow the other.
 function readFolderName(body: Record<string, unknown>): { name: unknown; conflict: boolean } {
-  // deep120240 batchB: a separator variant of name (na-me, NAME_
-  // style spellings are not canonical) beside or instead of
-  // name/Name was silently ignored; only an identical echo is
-  // accepted, anything else conflicts like a differing Name.
+  // deep120240 batchB + deep125040: a separator/case variant of
+  // name (na-me, NAME, ...) beside or instead of name/Name was
+  // silently ignored (a rename that no-oped); only an identical
+  // echo is accepted, anything else conflicts like a differing
+  // Name, before any rename budget or proof is spent.
   const canonical = Object.prototype.hasOwnProperty.call(body, 'name')
     ? body.name : body.Name;
   for (const key of Object.keys(body)) {
-    if ((!key.includes('-') && !key.includes('_'))
+    if (key === 'name' || key === 'Name'
       || key.replace(/[-_]/g, '').toLowerCase() !== 'name') continue;
     const agree = body[key] === canonical
       || (typeof body[key] === 'string' && typeof canonical === 'string'
@@ -410,16 +411,16 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict); a differing PascalCase
 // list was silently ignored and the batch deleted the other set.
-// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
-// take the same same-set check, before proof is spent.
+// deep122640 B2 + deep125040: separator/case variants of ids
+// (i_ds, i-ds, I_DS, IDS, ...) take the same same-set check,
+// before proof is spent.
 function bulkIdsAliasConflict(body: unknown, ids: string[]): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
   for (const key of Object.keys(record)) {
-    const isVariant = (key.includes('-') || key.includes('_'))
-      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
-    if (key !== 'Ids' && !isVariant) continue;
+    if (key === 'ids'
+      || key.replace(/[-_]/g, '').toLowerCase() !== 'ids') continue;
     const alias = parseBulkIds(record[key], 20000);
     if (!alias || alias.length !== ids.length) return true;
     if (alias.some((id) => !idSet.has(id))) return true;

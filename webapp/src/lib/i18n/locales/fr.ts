@@ -1502,6 +1502,7 @@ const fr: Record<string, string> = {
   "txt_clear_logs_failed": "L'effacement des journaux a échoué",
   "txt_logs_cleared": "Journaux effacés",
   "txt_logs_clear_truncated": "Journaux partiellement effacés ; il reste des entrées. Effacez à nouveau pour supprimer le reste.",
+  "txt_log_retention_prune_truncated": "Paramètres de journal enregistrés, mais les anciennes entrées n'ont été que partiellement supprimées ; il en reste. Enregistrez à nouveau pour en supprimer davantage.",
   "txt_search": "Rechercher",
   "txt_target": "Cible",
   "txt_time": "Heure",

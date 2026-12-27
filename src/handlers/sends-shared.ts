@@ -383,8 +383,17 @@ export function sanitizeSendData(
   if (stored) {
     const aliasKeys = new Set(SEND_DATA_FIELDS[kind].map(
       (key) => key.charAt(0).toUpperCase() + key.slice(1)));
+    // deep125040: a separator/case variant of a known data field
+    // (hid-den, HIDDEN, FILENAME, ...) is never kept as a stored
+    // echo — the write paths refuse it outright, and this strip
+    // is the defense for any other caller. Truly unknown legacy
+    // fields keep their echo.
+    const knownNormalized = new Set(
+      [...SEND_DATA_FIELDS.text, ...SEND_DATA_FIELDS.file].map(
+        (key) => key.replace(/[-_]/g, '').toLowerCase()));
     for (const [key, value] of Object.entries(source)) {
       if (!(key in data) && key !== 'response' && !aliasKeys.has(key)
+        && !knownNormalized.has(key.replace(/[-_]/g, '').toLowerCase())
         && JSON.stringify(value) === JSON.stringify(stored[key])) {
         data[key] = value;
       }

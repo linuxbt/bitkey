@@ -8,12 +8,14 @@ import {
   makeLoginCipher,
   nameFromUrl,
   normalizeUri,
+  noteNonStringUrlValue,
   parseCsv,
   parseCsvRows,
   preserveAdditionalGroupings,
   preserveUnmappedColumns,
   preserveUnknownJsonKeys,
   processKvp,
+  safeImportStringify,
   secretVal,
   setLoginPassword,
   skipImportItem,
@@ -666,10 +668,12 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
           processKvp(cipher, column, String(row[column]), true);
         }
       }
-      const uri = normalizeUri(String(row.domain ?? row.url ?? ''));
+      const uri = normalizeUri(txt(row.domain) ? row.domain : row.url);
       login.uris = uri ? [{ uri, match: null }] : null;
+      noteNonStringUrlValue(result, cipher, 'domain', row.domain);
+      noteNonStringUrlValue(result, cipher, 'url', row.url);
       if (txt(row.domain) && txt(row.url)
-        && normalizeUri(String(row.url)) !== uri) {
+        && normalizeUri(row.url) !== uri) {
         processKvp(cipher, 'url', String(row.url), false);
       }
       cipher.notes = val(row.note);
@@ -679,7 +683,7 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
         'title', 'login', 'secondaryLogin', 'email', 'password',
         'otpSecret', 'otpUrl', 'otp', 'totp', 'domain', 'url',
         'note', 'category', 'collections',
-      ]));
+      ]), '', result);
       const idx = result.ciphers.push(cipher) - 1;
       // Category + every collection are groupings; only the first
       // can become the folder. The rest are preserved as custom
@@ -694,7 +698,7 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
       if (row.collections != null && !Array.isArray(row.collections)
         && typeof row.collections !== 'string') {
         noteUnsupported(result, 'Dashlane collections (not a list; grouping preserved as a field)');
-        processKvp(cipher, 'collections', JSON.stringify(row.collections), false);
+        processKvp(cipher, 'collections', safeImportStringify(row.collections) || '', false);
       }
       const groupings = [...new Set([
         txt(row.category),

@@ -279,7 +279,9 @@ function stripDecryptedCacheFields<T>(value: T): T {
   return out as T;
 }
 
-function sanitizeSnapshotForCache(snapshot: VaultCoreSnapshot): VaultCoreSnapshot {
+// deep125040 E2: exported so vault-sync's in-memory snapshot holds
+// the same sanitized copy as IndexedDB, not decrypted fields.
+export function sanitizeSnapshotForCache(snapshot: VaultCoreSnapshot): VaultCoreSnapshot {
   return {
     ciphers: stripDecryptedCacheFields(Array.isArray(snapshot.ciphers) ? snapshot.ciphers : []),
     folders: stripDecryptedCacheFields(Array.isArray(snapshot.folders) ? snapshot.folders : []),

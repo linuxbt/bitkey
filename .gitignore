@@ -1224,3 +1224,14 @@ tfplan
 *[Ff]irebase-adminsdk*.jsonl
 *[Ff]irebase-adminsdk*.ndjson
 wrangler*.toml.old
+
+# deep125040 F1: plainly-named key / two-factor / emergency-kit
+# dumps (data extensions only, so source such as two-factor.ts,
+# 2fa-check.ts and emergency-kit.ts stays committable). Mirrored in
+# validate-supply-chain.mjs MUST_IGNORE and vite fs.deny.
+*-key.txt
+apikey.txt
+*two-factor*.txt
+2fa*.txt
+emergency-kit.txt
+emergency-kit.pdf

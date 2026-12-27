@@ -5,7 +5,7 @@ import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
-import { isLowEntropyServerKey, knownDummyServerSecretName } from './config/known-dummy-secrets';
+import { anyServerSecretsShareBytes, isLowEntropyServerKey, knownDummyServerSecretName } from './config/known-dummy-secrets';
 import {
   RestoreQuiesceWriteBlockedError,
   gateD1WritesDuringRestoreQuiesce,
@@ -19,6 +19,7 @@ import { handlePublicRoute } from './router-public';
 import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR, VAULT_DATA_QUOTA_ERROR } from './services/storage-quota';
 
 let jwtLowDiversityWarned = false;
+let serverSecretsReuseWarned = false;
 
 function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   const secret = (env.JWT_SECRET || '').trim();
@@ -334,6 +335,23 @@ async function handleRequestInner(
       && isLowEntropyServerKey((env.JWT_SECRET || '').trim())) {
       jwtLowDiversityWarned = true;
       console.warn('JWT_SECRET has low character diversity; replace it with a strong random value (existing sessions will need to sign in again)');
+    }
+    // deep125040: first-admin setup refuses reused server secrets,
+    // but a later manual edit can still set e.g. ACCOUNT_ENCRYPTION_KEY
+    // equal to JWT_SECRET (same bytes in any encoding) and nothing
+    // said so at runtime. Warn once per isolate, never refuse:
+    // the instance keeps serving while the operator untangles it
+    // (rotating an encryption key needs its data re-sealed /
+    // re-encrypted, rotating JWT_SECRET signs everyone out).
+    if (!serverSecretsReuseWarned && anyServerSecretsShareBytes([
+      env.JWT_SECRET,
+      env.ACCOUNT_ENCRYPTION_KEY,
+      env.BACKUP_SETTINGS_ENCRYPTION_KEY,
+      env.BACKUP_ENCRYPTION_KEY,
+      env.ADMIN_SETUP_KEY,
+    ])) {
+      serverSecretsReuseWarned = true;
+      console.warn('Two or more server secrets (JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ENCRYPTION_KEY, ADMIN_SETUP_KEY) share the same value; give each an independent random value');
     }
 
     // Fail closed on the public example/dummy secret values: they pass

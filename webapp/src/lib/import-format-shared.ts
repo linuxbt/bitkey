@@ -4,6 +4,12 @@ export type CsvRow = Record<string, string>;
 
 export function txt(v: unknown): string {
   if (v === null || v === undefined) return '';
+  // deep125040 D5: a structured value (object/array) in a scalar
+  // slot is not text — String() turned it into "[object Object]"
+  // (or a comma-joined array) and that garbage imported as a
+  // name/username/URI. Callers that can preserve the structured
+  // value do so explicitly; txt itself yields nothing.
+  if (typeof v === 'object') return '';
   return String(v).trim();
 }
 
@@ -299,9 +305,21 @@ export function decodeImportTextBytes(bytes: Uint8Array): string {
   return text.replace(/^\uFEFF/, '');
 }
 
-export function normalizeUri(raw: string): string | null {
+export function normalizeUri(raw: unknown): string | null {
+  // deep125040 D5: a non-string URL value (object/array/number)
+  // is not a URI; never String() it into "[object Object]".
+  // Callers preserve/count it via preserveNonStringUrlValue.
+  if (typeof raw !== 'string') return null;
   const s = txt(raw);
   if (!s) return null;
+  // deep125040 D5: bare host:port (localhost:8080, [::1]:8080,
+  // myhost:8080/path) is a web address missing its scheme, not a
+  // "localhost:" scheme. Known non-web schemes with a numeric
+  // remainder (tel:123) keep their scheme.
+  const hostPort = s.match(/^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*):\d+(?:[/?#]|$)/);
+  if (hostPort && !['tel', 'sms', 'callto', 'fax'].includes(hostPort[1].toLowerCase())) {
+    return `http://${s}`;
+  }
   // Never truncate: a URI cut at 1000 chars silently points at a
   // different resource (signed URLs, deep links). Overlong URIs are
   // named by the oversized-field precheck and skipped by the server
@@ -384,20 +402,29 @@ export function isTotpFieldName(raw: unknown): boolean {
 }
 
 export function extractTotpValue(raw: unknown): string {
-  if (raw === null || raw === undefined) return '';
-  if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') return txt(raw);
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      const value = extractTotpValue(item);
+  // deep125040 D1: iterative DFS (same visit order as the old
+  // recursion: array entries in order, object keys in the
+  // priority order below) so adversarial nesting cannot overflow
+  // the call stack; a seen-set also breaks cycles.
+  const seen = new Set<object>();
+  const stack: unknown[] = [raw];
+  while (stack.length) {
+    const current = stack.pop();
+    if (current === null || current === undefined) continue;
+    if (typeof current === 'string' || typeof current === 'number' || typeof current === 'boolean') {
+      const value = txt(current);
       if (value) return value;
+      continue;
     }
-    return '';
-  }
-  if (typeof raw !== 'object') return '';
-  const obj = raw as Record<string, unknown>;
-  for (const key of ['totpUri', 'otpAuth', 'otpauth', 'uri', 'url', 'secret', 'totp', 'otp', 'value', 'code']) {
-    const value = extractTotpValue(obj[key]);
-    if (value) return value;
+    if (typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if (Array.isArray(current)) {
+      for (let i = current.length - 1; i >= 0; i--) stack.push(current[i]);
+      continue;
+    }
+    const obj = current as Record<string, unknown>;
+    const keys = ['totpUri', 'otpAuth', 'otpauth', 'uri', 'url', 'secret', 'totp', 'otp', 'value', 'code'];
+    for (let i = keys.length - 1; i >= 0; i--) stack.push(obj[keys[i]]);
   }
   return '';
 }
@@ -681,7 +708,15 @@ export function processKvp(cipher: Record<string, unknown>, key: string, value: 
   const v = secret ? String(value ?? '') : txt(value);
   if (!v) return false;
   const fields = Array.isArray(cipher.fields) ? (cipher.fields as Array<Record<string, unknown>>) : [];
-  if (fields.some((field) => txt(field.name) === k && field.value === v)) return false;
+  const duplicates = fields.filter((field) => txt(field.name) === k && field.value === v);
+  if (duplicates.length) {
+    // deep125040 D6: the same name+value first landed as a plain
+    // field and now arrives again as a secret (e.g. a second
+    // alias spelling flagged hidden); dedupe must not leave the
+    // secret copy rendered in plaintext — upgrade it to hidden.
+    if (secret) for (const field of duplicates) field.type = 1;
+    return false;
+  }
   // Long or multiline values stay custom fields, keeping their hidden
   // type. Downgrading them into the (plaintext-rendered) notes exposed
   // secrets such as private keys and recovery codes outside the masked
@@ -696,11 +731,78 @@ export function processKvp(cipher: Record<string, unknown>, key: string, value: 
 // section counters must not charge for it. Non-empty strings,
 // non-zero numbers, true, and non-empty arrays/objects count.
 export function isCountableImportValue(value: unknown): boolean {
-  if (value === null || value === undefined || value === false || value === 0) return false;
-  if (typeof value === 'string') return txt(value) !== '';
-  if (Array.isArray(value)) return value.some((entry) => isCountableImportValue(entry));
-  if (typeof value === 'object') return Object.keys(value as object).length > 0;
-  return true;
+  // deep125040 D1: iterative walk so deeply nested arrays cannot
+  // overflow the call stack; a seen-set breaks cycles. Object
+  // semantics unchanged: a non-empty object counts as-is.
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const current = stack.pop();
+    if (current === null || current === undefined || current === false || current === 0) continue;
+    if (typeof current === 'string') {
+      if (txt(current) !== '') return true;
+      continue;
+    }
+    if (Array.isArray(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const entry of current) stack.push(entry);
+      continue;
+    }
+    if (typeof current === 'object') {
+      if (Object.keys(current as object).length > 0) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+// deep125040 D1/D5: JSON.stringify throws (RangeError) on
+// adversarially deep nesting and TypeError on cycles; a value
+// that cannot be encoded must be counted as unsupported by the
+// caller, never crash the whole import.
+export function safeImportStringify(value: unknown): string | null {
+  try {
+    const text = JSON.stringify(value);
+    return typeof text === 'string' ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+// deep125040 D5: a URL slot carrying a non-string value (object,
+// array, number, boolean) cannot become a login URI and must not
+// String() into "[object Object]". Preserve it as a custom field
+// (JSON for structured values); returns false when there was
+// nothing to preserve or it could not be encoded, so the caller
+// can count it as unsupported instead. String/empty values are
+// the caller's normal path and return false here.
+export function preserveNonStringUrlValue(
+  cipher: Record<string, unknown>, label: string, value: unknown
+): boolean {
+  if (value === null || value === undefined || typeof value === 'string') return false;
+  if (typeof value === 'object') {
+    if (Array.isArray(value) ? !value.length : !Object.keys(value).length) return false;
+    const text = safeImportStringify(value);
+    if (!text) return false;
+    return processKvp(cipher, label, text, false);
+  }
+  return processKvp(cipher, label, String(value), false);
+}
+
+// deep125040 D5: preserveNonStringUrlValue plus the unsupported
+// count for a non-empty value that could not be encoded.
+export function noteNonStringUrlValue(
+  result: CiphersImportPayload,
+  cipher: Record<string, unknown>, label: string, value: unknown
+): void {
+  if (value === null || value === undefined || typeof value === 'string') return;
+  if (typeof value === 'object'
+    && (Array.isArray(value) ? !value.length : !Object.keys(value).length)) return;
+  if (!preserveNonStringUrlValue(cipher, label, value)) {
+    noteUnsupportedSection(result, `${label} (not a string; not imported)`);
+  }
 }
 
 // deep120240 batchC L2: columns a CSV parser does not map are
@@ -749,7 +851,8 @@ export function preserveUnknownJsonKeys(
   cipher: Record<string, unknown>,
   record: Record<string, unknown> | null | undefined,
   mapped: ReadonlySet<string>,
-  prefix = ''
+  prefix = '',
+  result?: CiphersImportPayload
 ): number {
   if (!record || typeof record !== 'object') return 0;
   let preserved = 0;
@@ -764,8 +867,17 @@ export function preserveUnknownJsonKeys(
       ? value
       : typeof value === 'number' || typeof value === 'boolean'
         ? String(value)
-        : JSON.stringify(value);
-    if (!text) continue;
+        : safeImportStringify(value);
+    if (!text) {
+      // deep125040 D1: an unencodable (too deeply nested /
+      // cyclic) unknown value is counted as unsupported instead
+      // of crashing the import or vanishing silently.
+      if (result) {
+        noteUnsupportedSection(result,
+          `deeply nested "${prefix ? `${prefix}.${key}` : key}" value (not imported)`);
+      }
+      continue;
+    }
     const hidden = isSecretFieldName(key)
       || (typeof value === 'object' && /password|secret|token|private[\s_-]?key/i.test(text));
     if (processKvp(cipher, prefix ? `${prefix}.${key}` : key, text, hidden)) {

@@ -1502,6 +1502,7 @@ const it: Record<string, string> = {
   "txt_clear_logs_failed": "Impossibile cancellare i registri",
   "txt_logs_cleared": "Registri cancellati",
   "txt_logs_clear_truncated": "Registri cancellati parzialmente; restano alcune voci. Cancella di nuovo per rimuovere il resto.",
+  "txt_log_retention_prune_truncated": "Impostazioni registri salvate, ma le voci vecchie sono state rimosse solo parzialmente; ne restano alcune. Salva di nuovo per rimuoverne altre.",
   "txt_search": "Cerca",
   "txt_target": "Destinazione (Target)",
   "txt_time": "Ora",

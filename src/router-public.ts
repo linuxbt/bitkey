@@ -215,6 +215,15 @@ export function normalizeIconHost(rawHost: string): string | null {
     ];
     if (DDNS_SUFFIXES.some((suffix) => canonical === suffix
       || canonical.endsWith(`.${suffix}`))) return null;
+    // deep125040 F5: tunnel-provider names point at a private/local
+    // service behind the tunnel, not a public website; never
+    // disclose them to third-party icon services either.
+    const TUNNEL_SUFFIXES = [
+      'ngrok.app', 'ngrok.io', 'ngrok-free.app',
+      'trycloudflare.com', 'loca.lt', 'serveo.net',
+    ];
+    if (TUNNEL_SUFFIXES.some((suffix) => canonical === suffix
+      || canonical.endsWith(`.${suffix}`))) return null;
     return /^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)
       ? canonical
       : null;

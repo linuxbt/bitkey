@@ -265,10 +265,10 @@ async function processAttachmentUpload(
 // create/metadata, so a differing second spelling lost without
 // a word. Both spellings must agree (trimmed); a PascalCase
 // value alone is the same field and is honored, like the
-// embedded cipher attachment metadata. Separator variants
-// (file_name, file-size, ...) are unsupported unless they echo
-// the canonical value exactly. Canonical fileName/key carry
-// no separator and are never matched as variants.
+// embedded cipher attachment metadata. Separator/case variants
+// (file_name, file-size, FILENAME, KEY, FILESIZE, ...) are
+// unsupported unless they echo the canonical value exactly.
+// Canonical camel/Pascal spellings are never matched as variants.
 function attachmentMetadataAliasError(
   body: Record<string, unknown>
 ): string | null {
@@ -287,7 +287,7 @@ function attachmentMetadataAliasError(
     const canonical = Object.prototype.hasOwnProperty.call(body, camel)
       ? body[camel] : body[pascal];
     for (const key of Object.keys(body)) {
-      if ((!key.includes('-') && !key.includes('_'))
+      if (key === camel || key === pascal
         || key.replace(/[-_]/g, '').toLowerCase()
           !== camel.replace(/[-_]/g, '').toLowerCase()) continue;
       if (!agree(body[key], canonical)) {
@@ -307,16 +307,16 @@ function attachmentAliasedValue(
 
 // deep120240 batchB: Ids beside ids must name the same set
 // (see ciphers bulkIdsAliasConflict).
-// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
-// take the same same-set check, before proof is spent.
+// deep122640 B2 + deep125040: separator/case variants of ids
+// (i_ds, i-ds, I_DS, IDS, ...) take the same same-set check,
+// before proof is spent.
 function bulkIdsAliasConflict(
   body: Record<string, unknown>, ids: string[], maxIds: number
 ): boolean {
   const idSet = new Set(ids);
   for (const key of Object.keys(body)) {
-    const isVariant = (key.includes('-') || key.includes('_'))
-      && key.replace(/[-_]/g, '').toLowerCase() === 'ids';
-    if (key !== 'Ids' && !isVariant) continue;
+    if (key === 'ids'
+      || key.replace(/[-_]/g, '').toLowerCase() !== 'ids') continue;
     const alias = parseBulkIds(body[key], maxIds);
     if (!alias || alias.length !== ids.length) return true;
     if (alias.some((id) => !idSet.has(id))) return true;

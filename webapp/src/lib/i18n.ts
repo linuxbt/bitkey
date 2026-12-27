@@ -115,6 +115,18 @@ export type I18nParams = Record<string, string | number | null | undefined>;
 
 let localeStorageSyncInstalled = false;
 
+// deep125040 E5: a public Send link (#/send/<id>/<key>, or the
+// path form before App scrubs it into the hash) is a one-shot
+// recipient page — reloading it for another tab's language change
+// can burn a view / drop the entered password. It keeps the old
+// language until the recipient navigates; /sends (the owner's
+// list) is not a Send link and still reloads.
+export function isPublicSendLocation(pathname: string, hash: string): boolean {
+  const hashPath = String(hash || '').startsWith('#') ? String(hash).slice(1) : '';
+  const effective = hashPath.startsWith('/') ? hashPath : String(pathname || '');
+  return /^\/send(?:\/|$)/i.test(effective);
+}
+
 export async function initI18n(): Promise<void> {
   // Language changed in another tab: that tab reloads to apply it
   // (SettingsPage.changeLocale); mirror the reload here so tabs do
@@ -124,6 +136,8 @@ export async function initI18n(): Promise<void> {
     localeStorageSyncInstalled = true;
     window.addEventListener('storage', (event) => {
       if (event.key !== LOCALE_STORAGE_KEY && event.key !== null) return;
+      // deep125040 E5: never reload a public Send page (see above).
+      if (isPublicSendLocation(window.location.pathname, window.location.hash)) return;
       if (isLocale(event.newValue) && event.newValue !== locale) window.location.reload();
     });
   }

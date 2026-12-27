@@ -795,8 +795,8 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setListScrollTop(top);
   }, []);
 
-  const draftStateRef = useRef({ draft, attachmentQueue, removedAttachmentIds, isEditing });
-  draftStateRef.current = { draft, attachmentQueue, removedAttachmentIds, isEditing };
+  const draftStateRef = useRef({ draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue });
+  draftStateRef.current = { draft, attachmentQueue, removedAttachmentIds, isEditing, fieldModalOpen, fieldLabel, fieldValue };
   const draftSnapshot = (value: VaultDraft | null): string | null => {
     if (!value) return null;
     // sshFingerprint is derived from the public key, not user input.
@@ -807,6 +807,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (discardApprovedRef.current) return false;
     const current = draftStateRef.current;
     if (!current.isEditing || !current.draft) return false;
+    // deep125040 E3: text typed into the custom-field modal is not
+    // in the draft yet, so navigating away silently dropped it.
+    if (current.fieldModalOpen && (current.fieldLabel || current.fieldValue)) return true;
     if (current.attachmentQueue.length > 0) return true;
     if (Object.values(current.removedAttachmentIds).some(Boolean)) return true;
     return draftBaselineRef.current !== null

@@ -13,11 +13,13 @@ import {
   makeLoginCipher,
   normalizeUri,
   noteDroppedHistory,
+  noteNonStringUrlValue,
   parseCardExpiry,
   parseCsv,
   parseEpochMaybe,
   preserveAdditionalGroupings,
   processKvp,
+  safeImportStringify,
   secretVal,
   setLoginPassword,
   skipImportItem,
@@ -103,14 +105,17 @@ function readOnePasswordFieldValue(rawValue: unknown): {
   if (kind === 'address' || kind === 'sshKey') return { value: '', kind, raw, extras };
   return {
     value: typeof raw === 'string' ? raw
-      : raw && typeof raw === 'object' ? JSON.stringify(raw) : txt(raw),
+      : raw && typeof raw === 'object' ? safeImportStringify(raw) || '' : txt(raw),
     kind, raw, extras,
   };
 }
 
 // deep37440: the second address line (address2/street2/line2, or a
 // newline inside street) was dropped; identity has an address2 slot.
-function applyOnePasswordAddress(identity: Record<string, unknown>, addr: Record<string, unknown>): void {
+function applyOnePasswordAddress(
+  identity: Record<string, unknown>, addr: Record<string, unknown>,
+  cipher?: Record<string, unknown>
+): void {
   const street = txt(addr.street ?? addr.address1 ?? addr.line1);
   const streetLines = street.split(/\r?\n/).map((line) => txt(line)).filter(Boolean);
   identity.address1 = val(streetLines[0]);
@@ -120,6 +125,24 @@ function applyOnePasswordAddress(identity: Record<string, unknown>, addr: Record
   identity.state = val(addr.state);
   identity.postalCode = val(addr.zip ?? addr.postalCode);
   identity.country = txt(addr.country) ? txt(addr.country).toUpperCase() : null;
+  // deep125040 D3: alias spellings past the first present one
+  // (address1 beside a different street, postalCode beside a
+  // different zip, ...) were shadowed; distinct second values
+  // survive as custom fields under their own spelling.
+  if (cipher) {
+    for (const group of [
+      ['street', 'address1', 'line1'],
+      ['address2', 'street2', 'line2', 'addressLine2'],
+      ['zip', 'postalCode'],
+    ]) {
+      const present = group
+        .map((key) => [key, txt(addr[key])] as [string, string])
+        .filter(([, value]) => !!value);
+      for (const [key, value] of present.slice(1)) {
+        if (value !== present[0][1]) processKvp(cipher, key, value, false);
+      }
+    }
+  }
 }
 
 export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImportPayload {
@@ -416,9 +439,9 @@ function parseOnePasswordFieldsIntoCipher(
         const addr = raw as Record<string, unknown>;
         // deep43440 E6: second address preserved, not overwriting.
         if (txt(identity.address1) || txt(identity.city)) {
-          processKvp(cipher, fieldName, JSON.stringify(addr), false);
+          processKvp(cipher, fieldName, (safeImportStringify(addr) || ''), false);
         } else {
-          applyOnePasswordAddress(identity, addr);
+          applyOnePasswordAddress(identity, addr, cipher);
         }
         continue;
       }
@@ -521,12 +544,24 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
       }
     }
     const uris: string[] = [];
-    const locationUri = normalizeUri(item?.location || '');
+    const locationUri = normalizeUri(item?.location);
     if (locationUri) uris.push(locationUri);
+    noteNonStringUrlValue(result, cipher, 'location', item?.location);
     const rawUrls1pif = item?.URLs || item?.secureContents?.URLs || item?.overview?.URLs || [];
     for (const u of Array.isArray(rawUrls1pif) ? rawUrls1pif : []) {
-      const uri = normalizeUri(u?.url || u?.u || '');
+      if (typeof u === 'string') {
+        const uri = normalizeUri(u);
+        if (uri) uris.push(uri);
+        continue;
+      }
+      const uri = normalizeUri(txt(u?.url) ? u.url : u?.u);
       if (uri) uris.push(uri);
+      noteNonStringUrlValue(result, cipher, 'url', u?.url);
+      noteNonStringUrlValue(result, cipher, 'url', u?.u);
+      if (txt(u?.url) && txt(u?.u) && normalizeUri(u.u) !== normalizeUri(u.url)) {
+        const second = normalizeUri(u.u);
+        if (second) uris.push(second);
+      }
     }
     if (Number(cipher.type) === 1) {
       setLoginUris(cipher.login as Record<string, unknown>, uris);
@@ -676,17 +711,20 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
           const urls: string[] = [];
           for (const u of Array.isArray(item?.overview?.urls) ? item.overview.urls : []) {
             // deep122640 batch2: bare-string url entries count too.
-            const uri = normalizeUri(typeof u === 'string' ? u : u?.url || '');
+            const uri = normalizeUri(typeof u === 'string' ? u : u?.url);
             if (uri) urls.push(uri);
             else if (u && typeof u === 'object' && Object.keys(u).length) {
-              processKvp(cipher, 'URL', JSON.stringify(u), false);
+              processKvp(cipher, 'URL', (safeImportStringify(u) || ''), false);
+            } else {
+              noteNonStringUrlValue(result, cipher, 'URL', u);
             }
           }
           // deep122640 batch2: overview.url beside a urls list is
           // a次选 alias; a distinct value joins the URI list
           // instead of only serving as an empty-list fallback.
-          const fallbackUrl = normalizeUri(item?.overview?.url || '');
+          const fallbackUrl = normalizeUri(item?.overview?.url);
           if (fallbackUrl && !urls.includes(fallbackUrl)) urls.push(fallbackUrl);
+          noteNonStringUrlValue(result, cipher, 'url', item?.overview?.url);
           if (Number(cipher.type) === 1) {
             setLoginUris(cipher.login as Record<string, unknown>, urls);
             // deep122640 batch2: details.password is not only a
@@ -772,7 +810,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             for (const [extraKind, extraValue] of parsedField.extras) {
               const extraText = typeof extraValue === 'string' ? extraValue
                 : extraValue && typeof extraValue === 'object'
-                  ? JSON.stringify(extraValue) : String(extraValue);
+                  ? (safeImportStringify(extraValue) || '') : String(extraValue);
               processKvp(cipher,
                 `${fieldTitleLocal || fieldId || 'field'} (${extraKind})`,
                 extraText,
@@ -788,14 +826,14 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               && typeof fieldValueObj === 'object'
               && !(Number(cipher.type) === 4 && fieldId === 'address')) {
               processKvp(cipher, fieldTitleLocal || 'address',
-                JSON.stringify(fieldValueObj), false);
+                (safeImportStringify(fieldValueObj) || ''), false);
               continue;
             }
             if (fieldType === 'sshkey' && fieldValueObj
               && typeof fieldValueObj === 'object'
               && Number(cipher.type) !== 5) {
               processKvp(cipher, fieldTitleLocal || 'sshKey',
-                JSON.stringify(fieldValueObj), true);
+                (safeImportStringify(fieldValueObj) || ''), true);
               continue;
             }
             if (fieldType === 'email' && fieldValueObj
@@ -806,7 +844,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
                     && value !== null && value !== undefined && value !== ''));
               if (Object.keys(emailExtra).length) {
                 processKvp(cipher, `${fieldTitleLocal || 'email'} (extra)`,
-                  JSON.stringify(emailExtra), false);
+                  (safeImportStringify(emailExtra) || ''), false);
               }
             }
 
@@ -868,9 +906,9 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               if (fieldId === 'address' && fieldValueObj && typeof fieldValueObj === 'object') {
                 const addr = fieldValueObj as Record<string, unknown>;
                 if (txt(identity.address1) || txt(identity.city)) {
-                  processKvp(cipher, fieldTitleLocal || 'address', JSON.stringify(addr), false);
+                  processKvp(cipher, fieldTitleLocal || 'address', (safeImportStringify(addr) || ''), false);
                 } else {
-                  applyOnePasswordAddress(identity, addr);
+                  applyOnePasswordAddress(identity, addr, cipher);
                   // deep122640 batch2: address keys past the
                   // mapped slots are preserved, not dropped.
                   const addrExtra = Object.fromEntries(Object.entries(addr)
@@ -882,7 +920,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
                       && value !== null && value !== undefined && value !== ''));
                   if (Object.keys(addrExtra).length) {
                     processKvp(cipher, `${fieldTitleLocal || 'address'} (extra)`,
-                      JSON.stringify(addrExtra), false);
+                      (safeImportStringify(addrExtra) || ''), false);
                   }
                 }
                 continue;
@@ -938,9 +976,30 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               const nextSsh = {
                 privateKey: val(metadata.privateKey ?? ssh.privateKey),
                 publicKey: val(metadata.publicKey ?? ssh.publicKey),
-                keyFingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
-                fingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
+                keyFingerprint: val(metadata.fingerprint ?? metadata.keyFingerprint
+                  ?? ssh.fingerprint ?? ssh.keyFingerprint),
+                fingerprint: val(metadata.fingerprint ?? metadata.keyFingerprint
+                  ?? ssh.fingerprint ?? ssh.keyFingerprint),
               };
+              // deep125040 D3: a distinct second alias value
+              // (top-level privateKey beside a different
+              // metadata.privateKey, keyFingerprint beside a
+              // different fingerprint, ...) was shadowed;
+              // preserve it (private key hidden).
+              for (const [label, candidates, hidden] of [
+                ['Additional SSH private key',
+                  [metadata.privateKey, ssh.privateKey], true],
+                ['Additional SSH public key',
+                  [metadata.publicKey, ssh.publicKey], false],
+                ['Additional SSH key fingerprint',
+                  [metadata.fingerprint, metadata.keyFingerprint,
+                    ssh.fingerprint, ssh.keyFingerprint], false],
+              ] as Array<[string, unknown[], boolean]>) {
+                const present = [...new Set(candidates.map((v) => txt(v)).filter(Boolean))];
+                for (const extra of present.slice(1)) {
+                  processKvp(cipher, label, extra, hidden);
+                }
+              }
               // deep122640 batch2: sshKey/metadata keys past the
               // mapped slots (key type, comment, ...) are preserved.
               const sshExtra = Object.fromEntries([
@@ -952,7 +1011,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               ].filter(([, value]) => value !== null && value !== undefined && value !== ''));
               if (Object.keys(sshExtra).length) {
                 processKvp(cipher, `${fieldTitleLocal || 'sshKey'} (extra)`,
-                  JSON.stringify(sshExtra), false);
+                  (safeImportStringify(sshExtra) || ''), false);
               }
               const existingSsh = cipher.sshKey as Record<string, unknown>;
               if (!txt(existingSsh.privateKey) && !txt(existingSsh.publicKey)) {

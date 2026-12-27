@@ -1505,6 +1505,7 @@ const zhCN: Record<string, string> = {
   "txt_clear_logs_failed": "清空日志失败",
   "txt_logs_cleared": "日志已清空",
   "txt_logs_clear_truncated": "日志仅部分清空，仍有条目残留。请再次清空以删除其余条目。",
+  "txt_log_retention_prune_truncated": "日志设置已保存，但旧条目仅部分修剪，仍有残留。请再次保存以继续修剪。",
   "txt_search": "搜索",
   "txt_target": "目标",
   "txt_time": "时间",

@@ -143,6 +143,27 @@ export function isWeakPassword(password: string, username: string = ''): boolean
   return password.length < 14 && classes < 3;
 }
 
+// deep125040: an exactly periodic password ("Abcd123!Abcd123!",
+// truncated final repeat included) has only the period's guessing
+// cost however long it looks, yet it cleared the length / class /
+// variety floors below. Local check, creation gates only: login and
+// other verification paths never call these validators, so an
+// existing periodic password keeps working. Prefix-function scan
+// keeps it linear on a pasted overlong value: the smallest period
+// is length - pi[last], and some period <= length/2 exists iff
+// that smallest one qualifies.
+function hasPeriodicPattern(value: string): boolean {
+  if (value.length < 2) return false;
+  const pi = new Array<number>(value.length).fill(0);
+  for (let i = 1; i < value.length; i += 1) {
+    let j = pi[i - 1];
+    while (j > 0 && value[i] !== value[j]) j = pi[j - 1];
+    if (value[i] === value[j]) j += 1;
+    pi[i] = j;
+  }
+  return value.length - pi[value.length - 1] <= value.length / 2;
+}
+
 // Master password gate for registration and password changes. Runs entirely in
 // the browser so the plaintext password never reaches the server.
 export const MASTER_PASSWORD_MIN_LENGTH = 16;
@@ -166,7 +187,7 @@ export function validateExportPasswordStrength(password: string): string | null 
   if (value.length < 16 && classes < 3) return 'txt_export_password_too_weak';
   if (value.length < 20 && classes < 2) return 'txt_export_password_too_weak';
   if (new Set(value).size < 6) return 'txt_export_password_too_weak';
-  if (/^(.)\1+$/.test(value) || hasSimpleSequence(value)) return 'txt_export_password_too_weak';
+  if (/^(.)\1+$/.test(value) || hasSimpleSequence(value) || hasPeriodicPattern(value)) return 'txt_export_password_too_weak';
   const normalized = value.toLowerCase();
   if (MASTER_PASSWORD_COMMON_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
     return 'txt_export_password_too_weak';
@@ -179,7 +200,7 @@ export function validateMasterPasswordStrength(password: string, username: strin
   if (value.length < MASTER_PASSWORD_MIN_LENGTH) {
     return 'txt_master_password_too_short';
   }
-  if (isWeakPassword(value, username)) {
+  if (isWeakPassword(value, username) || hasPeriodicPattern(value)) {
     return 'txt_master_password_too_predictable';
   }
   const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) => pattern.test(value)).length;

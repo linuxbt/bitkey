@@ -14,6 +14,8 @@ import {
   encryptBackupV4Database,
   getActiveBackupPublicKey,
   ensureBackupSignerKey,
+  listTrustedBackupSignerKeys,
+  readExistingSignerPublicKey,
   assertPlaintextRestoreSignature,
 } from './backup-v4';
 
@@ -1257,6 +1259,42 @@ export function validateBackupPayloadContents(
 
 }
 
+/**
+ * deep125040: restore verification is pins-only once any trusted
+ * signer pin exists (backup-v4 verifyBackupArchiveSignature), so an
+ * archive signed by a signer outside the pin list can never restore
+ * on an instance with those pins. The classic trap is a signer reset
+ * that pins the previous signer but not the new one: backups then
+ * reported success and pruned older restorable archives, leaving
+ * only unrestorable ones. Refuse to produce such an archive at all.
+ * No pins, or the signer pinned, proceeds exactly as before.
+ */
+export async function backupSignerPinGateError(
+  env: Env,
+  signerKeyId: string | null
+): Promise<string | null> {
+  const pins = await listTrustedBackupSignerKeys(env);
+  if (!pins.length) return null;
+  const wanted = String(signerKeyId || '').trim().toLowerCase();
+  if (wanted && pins.some((pin) => pin.keyId.toLowerCase() === wanted)) return null;
+  return 'Trusted backup signer pins are configured, but the current backup signer '
+    + (wanted ? `(${wanted}) ` : '')
+    + 'is not pinned: a restore would reject every archive it signs. '
+    + 'Export the current signer public key and pin the current signer before running a backup'
+    + (wanted ? '' : ' (reset the signer first if none exists yet, then export and pin it)');
+}
+
+/**
+ * Read-only form for the pre-step-up check: never creates a signer.
+ * With pins configured and no signer yet, the signer a backup would
+ * create cannot be pinned either, so that is the same guaranteed
+ * failure and must not burn the single-use step-up proof.
+ */
+export async function backupSignerPinPrecheckError(env: Env): Promise<string | null> {
+  const existing = await readExistingSignerPublicKey(env);
+  return backupSignerPinGateError(env, existing?.keyId || null);
+}
+
 export async function buildBackupArchive(
   env: Env,
   date: Date = new Date(),
@@ -1750,6 +1788,17 @@ export async function buildBackupArchive(
   // the V4 key and the timestamp, and is written as a separate entry so the
   // encrypted container stays bound to the exact manifest it was created with.
   const signer = await ensureBackupSignerKey(env);
+  // deep125040: abort before signing/upload/prune when pins exist
+  // but this signer is not among them (see backupSignerPinGateError).
+  const signerPinError = await backupSignerPinGateError(env, signer.keyId)
+    .catch((error) => {
+      signer.privateKey.fill(0);
+      throw error;
+    });
+  if (signerPinError) {
+    signer.privateKey.fill(0);
+    throw new Error(signerPinError);
+  }
   const attachmentDigestEntries: Array<{ name: string; sha256Hex: string }> = [];
   if (externalAttachments) {
     // Bind attachmentsHash to the manifest's external blob hashes

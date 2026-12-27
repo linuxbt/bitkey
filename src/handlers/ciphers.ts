@@ -791,7 +791,8 @@ export function nestedCipherAliasConflict(cipherData: any): string | null {
   return null;
 }
 
-// deep120240 batchB: snake_case / separator-variant spellings of
+// deep120240 batchB + deep125040: snake_case / separator-variant
+// and case-variant (FOLDERID, login.USERNAME, ...) spellings of
 // known cipher fields on the live create/full-update paths.
 // Normalization deletes them outright (never folds), so a
 // folder_id/secure_note/login.fido2_credentials/... sent as the
@@ -805,11 +806,13 @@ export function nestedCipherAliasConflict(cipherData: any): string | null {
 // rows stay editable). organization_id/collection_ids with a
 // non-empty value keep the existing 501 (see
 // hasUnsupportedOrganizationScope, which now reads the variant
-// spellings too). Matching is separator-based: a key containing
-// '-' or '_' whose separator-stripped lowercase form equals a
-// known field's (folder-id, FOLDER_ID, folder_id). Canonical
-// camel/Pascal spellings carry no separator, so username,
-// privateKey, fileName and friends are never touched.
+// spellings too). Matching is normalized-name based: a key whose
+// separator-stripped lowercase form equals a known field's and
+// which is not that field's canonical camelCase/PascalCase
+// spelling (folder-id, FOLDER_ID, folder_id, FOLDERID). Canonical
+// spellings (username, Username, privateKey, fileName, and the
+// FIDO2 userName, whose normalized form collides with username)
+// are never touched; truly unknown fields keep passthrough.
 function normalizedCipherFieldKey(key: string): string {
   return key.replace(/[-_]/g, '').toLowerCase();
 }
@@ -830,7 +833,8 @@ const CIPHER_KNOWN_FIELD_NAMES = [
   'autofillOnPageLoad', 'httpAuthenticationEnabled',
   'passwordRevisionDate', 'uriChecksum', 'match', 'credentialId',
   'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId',
-  'rpName', 'userHandle', 'userDisplayName', 'creationDate',
+  'rpName', 'userHandle', 'userName', 'userDisplayName',
+  'counter', 'discoverable',
   ...CARD_ENCRYPTED_KEYS, ...IDENTITY_ENCRYPTED_KEYS,
   ...BANK_ACCOUNT_ENCRYPTED_KEYS, ...DRIVERS_LICENSE_ENCRYPTED_KEYS,
   ...PASSPORT_ENCRYPTED_KEYS,
@@ -840,9 +844,12 @@ const CIPHER_KNOWN_FIELD_NAMES = [
 ] as const;
 const CIPHER_KNOWN_FIELD_NORMALIZED = new Set(
   CIPHER_KNOWN_FIELD_NAMES.map(normalizedCipherFieldKey));
+const CIPHER_KNOWN_FIELD_CANONICAL = new Set(
+  CIPHER_KNOWN_FIELD_NAMES.flatMap((name) => [
+    name, name.charAt(0).toUpperCase() + name.slice(1)]));
 
 function isCipherVariantFieldKey(key: string): boolean {
-  return (key.includes('-') || key.includes('_'))
+  return !CIPHER_KNOWN_FIELD_CANONICAL.has(key)
     && CIPHER_KNOWN_FIELD_NORMALIZED.has(normalizedCipherFieldKey(key));
 }
 
@@ -883,9 +890,14 @@ function cipherVariantFieldIn(
     }
   }
   for (const key of Object.keys(record)) {
-    if (!key.includes('-') && !key.includes('_')) continue;
     const group = groupByNormalized.get(normalizedCipherFieldKey(key));
     if (!group) continue;
+    // Canonical camel/Pascal spellings of this group are the field
+    // itself; anything else with the same normalized name (a
+    // separator or case variant, or the cross-canonical
+    // username/userName collision) is the variant spelling.
+    if (group.some((name) => key === name
+      || key === name.charAt(0).toUpperCase() + name.slice(1))) continue;
     // Proof fields ride a flat full-update body legitimately and
     // are stripped, never persisted; their variant spellings keep
     // that strip-only treatment (a variant proof simply does not
@@ -1291,6 +1303,16 @@ export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?
   const normalized = normalizeLoginAliases(login, [
     'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate',
   ]);
+  // deep125040: variant spellings of known fields strip here too
+  // (this normalization also runs standalone on import/response),
+  // including the cross-canonical userName/UserName, which are
+  // FIDO2 spellings and never login fields. Unknown keys stay.
+  for (const key of Object.keys(normalized)) {
+    if (isCipherVariantFieldKey(key)
+      || key === 'userName' || key === 'UserName') {
+      delete normalized[key];
+    }
+  }
   // deep31440: empty-string cleared markers and empty arrays
   // canonicalize to null in storage (the response layer already
   // read them as null, so ''/[] vs null churned content snapshots
@@ -1303,6 +1325,9 @@ export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?
       .filter((uri) => !!uri && typeof uri === 'object' && !Array.isArray(uri))
       .map((uri) => {
         const next = normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']);
+        for (const key of Object.keys(next)) {
+          if (isCipherVariantFieldKey(key)) delete next[key];
+        }
         if (next.uri === '') next.uri = null;
         if (next.uriChecksum === '') next.uriChecksum = null;
         if (next.match != null && !(Number.isInteger(next.match)
@@ -1321,6 +1346,14 @@ export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?
     ? normalized.fido2Credentials.map((credential) => {
       if (!credential || typeof credential !== 'object') return credential;
       const next = normalizeLoginAliases(credential, [...FIDO2_ENCRYPTED_KEYS, 'creationDate']);
+      // deep125040: as login above, mirrored — username/Username
+      // are login spellings, never FIDO2 fields (userName is).
+      for (const key of Object.keys(next)) {
+        if (isCipherVariantFieldKey(key)
+          || key === 'username' || key === 'Username') {
+          delete next[key];
+        }
+      }
       // deep2040: canonicalize the plaintext creationDate like every
       // other cipher timestamp (invalid/far-future values must not
       // ride into storage/sync verbatim).
@@ -2263,10 +2296,10 @@ export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
     if (isDecFieldKey(key)
       || isSensitiveProofFieldKey(key)
       || CIPHER_NESTED_SNAKE_ALIASES.has(key)
-      // deep120240 batchB: separator variants of known fields
-      // (folder-id, FOLDER_ID, exp-month, ...) strip like their
-      // snake spellings; canonical camel/Pascal keys carry no
-      // separator and are never matched.
+      // deep120240 batchB + deep125040: separator and case
+      // variants of known fields (folder-id, FOLDER_ID, FOLDERID,
+      // exp-month, ...) strip like their snake spellings;
+      // canonical camel/Pascal keys are never matched.
       || isCipherVariantFieldKey(key)) {
       delete record[key];
     } else {
@@ -2756,12 +2789,13 @@ const CIPHER_WRAPPER_SIBLINGS = new Set([
 // echo) pass unchanged.
 export function hasUnsupportedOrganizationScope(data: any): boolean {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
-  // deep120240 batchB: snake/separator-variant spellings
-  // (organization_id, collection-ids, ...) take the same 501
-  // when non-empty instead of being stripped into a personal
-  // item the client believed was shared.
+  // deep120240 batchB + deep125040: snake/separator/case-variant
+  // spellings (organization_id, collection-ids, ORGANIZATIONID,
+  // ...) take the same 501 when non-empty instead of being
+  // stripped into a personal item the client believed was shared.
   const variantKeys = (canonical: string) => Object.keys(data).filter(
-    (key) => (key.includes('-') || key.includes('_'))
+    (key) => key !== canonical
+      && key !== canonical.charAt(0).toUpperCase() + canonical.slice(1)
       && normalizedCipherFieldKey(key) === normalizedCipherFieldKey(canonical));
   for (const key of ['organizationId', 'OrganizationId',
     ...variantKeys('organizationId')]) {
@@ -3907,11 +3941,13 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   // deep117840: snake_case folder_id was silently ignored, so the
   // client believed the item moved while it stayed put (fail-open).
   // Reject it outright instead of folding it into effect.
-  // deep122640 B2: every separator variant of folderId/favorite
-  // (folder-id, FOLDER_ID, fav_orite, ...) takes the same 400,
-  // before any budget or proof is spent.
+  // deep122640 B2 + deep125040: every separator/case variant of
+  // folderId/favorite (folder-id, FOLDER_ID, FOLDERID, fav_orite,
+  // FAVORITE, ...) takes the same 400, before any budget or
+  // proof is spent.
   const partialVariant = Object.keys(body).find((key) =>
-    (key.includes('-') || key.includes('_'))
+    key !== 'folderId' && key !== 'FolderId'
+    && key !== 'favorite' && key !== 'Favorite'
     && (normalizedCipherFieldKey(key) === 'folderid'
       || normalizedCipherFieldKey(key) === 'favorite'));
   if (partialVariant) {
@@ -4134,8 +4170,8 @@ async function bulkCipherBudgetGate(
 // and duplicates carry no meaning; parseBulkIds trims/dedups
 // both), otherwise the request is a 400 before any budget or
 // proof is spent. Ids alone still fails the ids check above it.
-// deep122640 B2: separator variants of ids (i_ds, i-ds, I_DS)
-// take the same same-set check.
+// deep122640 B2 + deep125040: separator/case variants of ids
+// (i_ds, i-ds, I_DS, IDS, ...) take the same same-set check.
 function bulkIdsAliasConflict(
   body: unknown, ids: string[], maxIds: number
 ): boolean {
@@ -4143,9 +4179,7 @@ function bulkIdsAliasConflict(
   const record = body as Record<string, unknown>;
   const idSet = new Set(ids);
   for (const key of Object.keys(record)) {
-    const isVariant = (key.includes('-') || key.includes('_'))
-      && normalizedCipherFieldKey(key) === 'ids';
-    if (key !== 'Ids' && !isVariant) continue;
+    if (key === 'ids' || normalizedCipherFieldKey(key) !== 'ids') continue;
     const alias = parseBulkIds(record[key], maxIds);
     if (!alias || alias.length !== ids.length) return true;
     if (alias.some((id) => !idSet.has(id))) return true;
@@ -4169,11 +4203,12 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
   // deep117840: snake_case folder_id was silently ignored, so the
   // batch was unfiled (or left put) while the client believed it
   // moved to the named folder (fail-open). Reject, never fold.
-  // deep120240 batchB: separator variants (folder-id, FOLDER_ID)
-  // take the same rejection.
+  // deep120240 batchB + deep125040: separator/case variants
+  // (folder-id, FOLDER_ID, FOLDERID) take the same rejection,
+  // before any budget, proof or write.
   if (body && typeof body === 'object') {
     const folderVariant = Object.keys(body).find((key) =>
-      (key.includes('-') || key.includes('_'))
+      key !== 'folderId' && key !== 'FolderId'
       && normalizedCipherFieldKey(key) === 'folderid');
     if (folderVariant) {
       return errorResponse(`Unsupported field: ${folderVariant}`, 400);

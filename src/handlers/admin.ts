@@ -456,12 +456,20 @@ export async function handleAdminListInvites(
     || !Number.isInteger(offset) || offset < 0 || offset > 1_000_000) {
     return errorResponse('limit must be 1-500 and offset a nonnegative integer', 400);
   }
-  const invites = await storage.listInvites(includeInactive, limit, offset);
+  // deep125040 F4: fetch one extra row so hasMore/continuationToken
+  // tell the truth — a full page previously read as the whole list
+  // (continuationToken was always null) and older invites vanished.
+  const rows = await storage.listInvites(includeInactive, limit + 1, offset);
+  const hasMore = rows.length > limit;
+  const invites = hasMore ? rows.slice(0, limit) : rows;
   await auditAdminSensitiveRead(env, actorUser, 'admin.invites.list', 'invite', request);
   return jsonResponse({
     data: await Promise.all(invites.map(invite => toInviteResponse(request, invite))),
+    limit,
+    offset,
+    hasMore,
     object: 'list',
-    continuationToken: null,
+    continuationToken: hasMore ? String(offset + invites.length) : null,
   });
 }
 

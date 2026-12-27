@@ -9,6 +9,8 @@ import {
   MAX_BACKUP_MANIFEST_BYTES,
   MAX_BACKUP_SIGNATURE_BYTES,
   buildBackupArchive,
+  backupSignerPinGateError,
+  backupSignerPinPrecheckError,
   assertBackupArchiveExportedAtConfirmed,
   inspectBackupArchiveFileNameChecksum,
   isEncryptedV4BackupArchive,
@@ -3083,7 +3085,8 @@ export async function backupSettingsKeyGateError(env: Env): Promise<string | nul
 /**
  * deep23040: read-only precheck before the single-use step-up
  * proof on manual backup / local export — the failures it catches
- * (no active hybrid recovery key, incomplete destination config,
+ * (no active hybrid recovery key, current signer unpinned while
+ * signer pins exist, incomplete destination config,
  * destination host outside BACKUP_ALLOWED_HOSTS) are guaranteed
  * run failures, so they must not burn the code. Returns the error
  * message, or null when the run may proceed. Local export has no
@@ -3104,6 +3107,11 @@ export async function backupRunPrecheckError(
     // archive building after it.
     const innerKeyError = backupInnerKeyEncryptGateError(env);
     if (innerKeyError) return innerKeyError;
+    // deep125040: pins configured but the current signer unpinned is
+    // the same guaranteed failure (restore is pins-only); refuse
+    // read-only here instead of after step-up inside the build.
+    const signerPinError = await backupSignerPinPrecheckError(env);
+    if (signerPinError) return signerPinError;
     if (destination) {
       return backupDestinationPrecheckError(env, destination);
     }
@@ -3322,9 +3330,13 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
     } else {
       // deep115440: settings load deferred to the runner, but a
       // malformed inner key fails the run regardless of what the
-      // runner finds — still refuse before step-up.
+      // runner finds — still refuse before step-up. deep125040:
+      // same for an unpinned current signer while pins exist.
       const innerKeyError = backupInnerKeyEncryptGateError(env);
       if (innerKeyError) return errorResponse(innerKeyError, 409);
+      const signerPinError = await backupSignerPinPrecheckError(env)
+        .catch((error) => error instanceof Error ? error.message : 'Backup precheck failed');
+      if (signerPinError) return errorResponse(signerPinError, 409);
     }
     const stepUpError = await requireStepUpProof(
       actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
@@ -4060,6 +4072,43 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
         targetDeviceIdentifier
       );
       return attachRotatedRecoveryCode(errorResponse(message, message.includes('blob missing') ? 409 : 500), stepUpResult);
+    }
+
+    // deep125040: revalidate trust anchors before delivering bytes —
+    // a recovery-key retire/replace, signer reset, or pin change
+    // during the build can leave this archive unrestorable (restore
+    // is pins-only once pins exist) even though it was valid when
+    // signed. Withhold and ask for a retry; an archive whose signer
+    // is pinned stays deliverable after a signer reset.
+    try {
+      const { getActiveBackupPublicKey, listTrustedBackupSignerKeys, readExistingSignerPublicKey } =
+        await import('../services/backup-v4');
+      const activeNow = await getActiveBackupPublicKey(env);
+      if (!activeNow || activeNow.keyId !== archive.keyId) {
+        return attachRotatedRecoveryCode(errorResponse(
+          'Active backup recovery key was retired or replaced during the export; retry the export', 409),
+          stepUpResult);
+      }
+      const signerNow = await readExistingSignerPublicKey(env);
+      if (signerNow?.keyId !== archive.signerKeyId) {
+        const pinned = await listTrustedBackupSignerKeys(env);
+        if (!pinned.some((key) => key.keyId.toLowerCase() === archive.signerKeyId.toLowerCase())) {
+          return attachRotatedRecoveryCode(errorResponse(
+            'Backup signer key was reset during the export and the archive signer is not pinned; retry the export', 409),
+            stepUpResult);
+        }
+      }
+      const signerPinError = await backupSignerPinGateError(env, archive.signerKeyId);
+      if (signerPinError) {
+        return attachRotatedRecoveryCode(errorResponse(
+          `${signerPinError}; retry the export`, 409), stepUpResult);
+      }
+    } catch (error) {
+      return attachRotatedRecoveryCode(errorResponse(
+        error instanceof Error
+          ? `Backup export could not be revalidated before delivery (${error.message}); retry the export`
+          : 'Backup export could not be revalidated before delivery; retry the export', 409),
+        stepUpResult);
     }
 
     await writeAuditLog(storage, actorUser.id, 'admin.backup.export', 'backup', null, {

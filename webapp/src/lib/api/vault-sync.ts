@@ -1,6 +1,6 @@
 import type { Cipher, Folder, Send } from '../types';
 import { getVaultRevisionDate } from './auth';
-import { clearCachedVaultCoreSnapshot, isVaultSnapshotExpired, loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot, type VaultCoreSnapshot } from '../vault-cache';
+import { clearCachedVaultCoreSnapshot, isVaultSnapshotExpired, loadCachedVaultCoreSnapshot, sanitizeSnapshotForCache, saveCachedVaultCoreSnapshot, type VaultCoreSnapshot } from '../vault-cache';
 import { parseJson, type AuthedFetch } from './shared';
 
 interface VaultSyncResponse {
@@ -134,9 +134,12 @@ export async function saveIncrementalVaultCoreSnapshot(
     ? baseSavedAt
     : 0;
   const normalizedSnapshot = normalizeCachedSnapshot(snapshot);
+  // deep125040 E2: the in-memory copy is sanitized like the
+  // IndexedDB one (no dec* fields, Send verifier/emails); the
+  // caller's snapshot object itself is untouched.
   memoryVaultCoreCache.set(normalizedKey, {
     revisionStamp: DIRTY_REVISION_STAMP,
-    snapshot: normalizedSnapshot,
+    snapshot: sanitizeSnapshotForCache(normalizedSnapshot),
     savedAt,
   });
   await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false, savedAt, integritySecret);
@@ -148,7 +151,9 @@ export async function saveIncrementalVaultCoreSnapshot(
 // renewal path, matching offline unlock's "online proof within 30 days".
 function storeValidatedSnapshot(cacheKey: string, revisionStamp: number, snapshot: VaultCoreSnapshot, integritySecret?: string | null): void {
   const savedAt = Date.now();
-  memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt });
+  // deep125040 E2: memory holds the sanitized copy; the caller
+  // still returns the original snapshot unchanged.
+  memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot: sanitizeSnapshotForCache(snapshot), savedAt });
   void saveCachedVaultCoreSnapshot(cacheKey, revisionStamp, snapshot, true, savedAt, integritySecret);
 }
 
@@ -166,7 +171,8 @@ function renewValidatedSnapshot(
   integritySecret?: string | null
 ): void {
   if (Date.now() - previousSavedAt < SNAPSHOT_RENEWAL_MIN_AGE_MS) {
-    memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt: previousSavedAt });
+    // deep125040 E2: sanitized memory copy, return value unchanged.
+    memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot: sanitizeSnapshotForCache(snapshot), savedAt: previousSavedAt });
     return;
   }
   storeValidatedSnapshot(cacheKey, revisionStamp, snapshot, integritySecret);

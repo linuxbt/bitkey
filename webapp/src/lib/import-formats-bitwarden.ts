@@ -73,6 +73,22 @@ function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
       // attachments too — count them instead of only objects.
       if (Array.isArray(list)) {
         count += list.filter((entry) => entry != null && entry !== '').length;
+      } else if (typeof list === 'string') {
+        // deep125040 D4: a bare filename string is one dropped
+        // attachment.
+        if (list.trim()) count += 1;
+      } else if (list && typeof list === 'object') {
+        // deep125040 D4: mapping form ({id: {...}, ...}) counts
+        // one per entry; a single attachment object (it carries
+        // fileName/size/...) counts once, not once per key.
+        const record = list as Record<string, unknown>;
+        const keys = Object.keys(record);
+        if (!keys.length) continue;
+        const single = ['fileName', 'filename', 'name', 'size', 'key', 'url']
+          .some((k) => k in record);
+        count += single
+          ? 1
+          : Object.values(record).filter((entry) => entry != null && entry !== '').length;
       } else if (list != null && list !== '') {
         count += 1;
       }
@@ -81,16 +97,70 @@ function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
   return count;
 }
 
+// deep125040 D4: non-empty entries that are not objects (strings,
+// numbers, arrays) inside fields/fido2Credentials/passwordHistory
+// were filtered out as "empty shells" with no warning. Count them
+// so the caller can name them as an issue.
+function countNonObjectEntries(list: unknown): number {
+  if (!Array.isArray(list)) return 0;
+  return list.filter((entry) => entry != null && entry !== ''
+    && (typeof entry !== 'object' || Array.isArray(entry))).length;
+}
+
+// deep125040 D4/D5: a bare-string URI entry is adopted as
+// {uri}; an entry whose uri value is not a string (object /
+// number) cannot become a login URI and is counted, never
+// String()-ed into "[object Object]".
+function adoptUriEntries(
+  list: unknown, note: (label: string, count: number) => void
+): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(list)) return null;
+  const out: Array<Record<string, unknown>> = [];
+  let malformed = 0;
+  for (const entry of list) {
+    if (typeof entry === 'string') {
+      if (entry.trim()) out.push({ uri: entry, match: null });
+      continue;
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      if (entry != null && entry !== '') malformed += 1;
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    if (record.uri != null && typeof record.uri !== 'string') {
+      malformed += 1;
+      continue;
+    }
+    if (!txt(record.uri)) continue;
+    out.push(record);
+  }
+  if (malformed) note('login.uris entries (not an object with a string uri; URIs not imported)', malformed);
+  return out;
+}
+
+// deep125040 D2: deletedDate/archivedDate/creationDate also
+// arrive as numeric epoch (seconds or milliseconds, or a
+// digits-only string); txt() passed the raw digits through and
+// the server rejected/ignored them, resurrecting trashed items
+// or losing the creation time. Convert to ISO; 0/negative means
+// "not set".
+function importDateValue(value: unknown): string | null {
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d{10,13}$/.test(value.trim()))) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const ms = n >= 1_000_000_000_000 ? n : n * 1000;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  return txt(value) || null;
+}
+
 // deep37440: empty entries are filtered BEFORE cap truncation, so
 // leading blanks cannot push real entries past the cap.
 function isEmptyImportField(field: unknown): boolean {
   if (!field || typeof field !== 'object' || Array.isArray(field)) return true;
   const row = field as Record<string, unknown>;
   return !txt(row.name) && !txt(row.value) && row.linkedId == null;
-}
-function isEmptyImportUri(uri: unknown): boolean {
-  if (!uri || typeof uri !== 'object' || Array.isArray(uri)) return true;
-  return !txt((uri as Record<string, unknown>).uri);
 }
 function isEmptyImportFido2(credential: unknown): boolean {
   if (!credential || typeof credential !== 'object' || Array.isArray(credential)) return true;
@@ -168,6 +238,8 @@ export interface BitwardenJsonInput {
 
 function txt(v: unknown): string {
   if (v === null || v === undefined) return '';
+  // deep125040 D5: structured values are not text (see shared txt).
+  if (typeof v === 'object') return '';
   return String(v).trim();
 }
 
@@ -320,6 +392,14 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     if (item?.collectionIds != null && !Array.isArray(item.collectionIds)) {
       noteIssue('collectionIds (not a list; collections not imported)');
     }
+    // deep125040 D4: non-object entries inside these lists are
+    // counted as issues instead of being filtered as empty.
+    noteIssue('fields entries (not an object; custom fields not imported)',
+      countNonObjectEntries(item?.fields));
+    noteIssue('login.fido2Credentials entries (not an object; Passkeys not imported)',
+      countNonObjectEntries(item?.login?.fido2Credentials));
+    noteIssue('passwordHistory entries (not an object; history not imported)',
+      countNonObjectEntries(item?.passwordHistory));
     // Organization ownership with no collection to convert into a
     // folder is stripped below; count it instead of silently
     // making the item personal.
@@ -346,9 +426,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     if (fieldsRaw && fieldsRaw.length > MAX_IMPORT_FIELDS) {
       droppedFieldCount += fieldsRaw.length - MAX_IMPORT_FIELDS;
     }
-    const urisRaw = Array.isArray(item?.login?.uris)
-      ? item.login.uris.filter((x) => !isEmptyImportUri(x))
-      : null;
+    const urisRaw = adoptUriEntries(item?.login?.uris, noteIssue);
     if (urisRaw && urisRaw.length > MAX_IMPORT_URIS) {
       droppedUriCount += urisRaw.length - MAX_IMPORT_URIS;
     }
@@ -400,12 +478,12 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
       // Preserve trash/archive state: the import pipeline carries these
       // to the server, which stores the item deleted/archived instead
       // of resurrecting it as a normal item.
-      deletedDate: txt(item?.deletedDate) || null,
-      archivedDate: txt(item?.archivedDate) || null,
+      // deep125040 D2: numeric-epoch dates convert to ISO.
+      deletedDate: importDateValue(item?.deletedDate),
+      archivedDate: importDateValue(item?.archivedDate),
       // deep49440 C6: keep the source creation time (server
-      // validates/clamps); only a string value passes through.
-      creationDate: typeof item?.creationDate === 'string' && item.creationDate.trim()
-        ? item.creationDate.trim() : null,
+      // validates/clamps).
+      creationDate: importDateValue(item?.creationDate),
       sshKey: item?.sshKey ?? null,
       bankAccount: item?.bankAccount ?? null,
       driversLicense: item?.driversLicense ?? null,
@@ -556,6 +634,13 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       noteIssue('fields (not a list; custom fields not imported)');
       cipher.fields = null;
     }
+    // deep125040 D4: non-object entries counted, string URIs adopted.
+    noteIssue('fields entries (not an object; custom fields not imported)',
+      countNonObjectEntries(cipher.fields));
+    noteIssue('login.fido2Credentials entries (not an object; Passkeys not imported)',
+      countNonObjectEntries(login?.fido2Credentials));
+    noteIssue('passwordHistory entries (not an object; history not imported)',
+      countNonObjectEntries(cipher.passwordHistory));
     if (Array.isArray(cipher.fields)) {
       const kept = cipher.fields.filter((field) => !isEmptyImportField(field));
       if (kept.length > MAX_IMPORT_FIELDS) {
@@ -569,7 +654,7 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       loginPatch.uris = null;
     }
     if (login && Array.isArray(login.uris)) {
-      const kept = login.uris.filter((uri) => !isEmptyImportUri(uri));
+      const kept = adoptUriEntries(login.uris, noteIssue) || [];
       if (kept.length > MAX_IMPORT_URIS) {
         droppedUriCount += kept.length - MAX_IMPORT_URIS;
       }
