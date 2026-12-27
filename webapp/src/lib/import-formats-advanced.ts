@@ -1122,7 +1122,10 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
                 const eq = entry.indexOf('=');
                 if (eq > 0) putVar(entry.slice(0, eq), entry.slice(eq + 1));
                 else if (txt(entry)) processKvp(secure, 'environment variable', entry, true);
-              } else if (entry !== null && entry !== undefined && entry !== '') {
+              } else if (entry !== null && entry !== undefined) {
+                // CodeQL #170: string entries took the branch
+                // above; a remaining non-null scalar is kept as
+                // its string form instead of being dropped.
                 processKvp(secure, 'environment variable', String(entry), true);
               }
             }

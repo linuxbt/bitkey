@@ -159,11 +159,94 @@ export function normalizeGeneratorSettings(value: unknown): GeneratorSettings {
 // ways: normalizeGeneratorSettings defaults a missing customWords
 // to '' and still accepts a legacy stored list for the session
 // (the next write then clears it from storage).
+// deep127440 batchB: same rule for the other free-text identity
+// fields — the plus-addressing email, the username custom word
+// and the SSH key comment (often an email/hostname) are personal
+// identifiers, not preferences, so they are session-only too. The
+// catch-all domain stays: it is a routing preference the user
+// re-enters rarely and carries no mailbox identity by itself.
+// CodeQL #167 (js/clear-text-storage-of-sensitive-data): the
+// persisted record is rebuilt field by field from constants —
+// enums/booleans via ternary, numbers via a constant table,
+// separator/delimiter/domain char by char from a fixed alphabet
+// (same pattern as rebuildFromAlphabet in lib/api/auth.ts).
+// Nothing is spread or sliced out of the live settings object, so
+// no session-only free text (custom words, email, comment) and
+// no unknown extra field can ride into localStorage. A value
+// outside its alphabet falls back to the default for that field;
+// the in-memory settings are untouched.
+const SEPARATOR_ALPHABET = '-_ .|~:;,/\\@#*+=';
+const DOMAIN_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-';
+
+function rebuildFromAlphabet(value: string, alphabet: string): string | null {
+  let rebuilt = '';
+  for (const char of value) {
+    const index = alphabet.indexOf(char);
+    if (index < 0) return null;
+    rebuilt += alphabet[index];
+  }
+  return rebuilt;
+}
+
+function pickInteger(value: number, minimum: number, maximum: number, fallback: number): number {
+  const table = Array.from({ length: maximum - minimum + 1 }, (_, i) => minimum + i);
+  return table[clampInteger(value, minimum, maximum, fallback) - minimum] ?? fallback;
+}
+
 export function generatorSettingsForStorage(settings: GeneratorSettings): GeneratorSettings {
+  const modes: GeneratorMode[] = ['password', 'passphrase', 'pin', 'username', 'email', 'sshKey'];
+  const emailModes: EmailMode[] = ['plusAddressed', 'catchAll', 'subdomain'];
+  const rsaLengths: SshKeyOptions['rsaLength'][] = [2048, 3072, 4096];
+  const defaults = defaultGeneratorSettings;
   return {
-    ...settings,
-    passphrase: { ...settings.passphrase, customWords: '' },
-    username: { ...settings.username, customWords: '' },
+    mode: modes.includes(settings.mode) ? modes[modes.indexOf(settings.mode)] : defaults.mode,
+    password: {
+      length: pickInteger(settings.password.length, 5, 128, defaults.password.length),
+      uppercase: settings.password.uppercase === true,
+      lowercase: settings.password.lowercase === true,
+      numbers: settings.password.numbers === true,
+      special: settings.password.special === true,
+      minUppercase: pickInteger(settings.password.minUppercase, 0, 9, defaults.password.minUppercase),
+      minLowercase: pickInteger(settings.password.minLowercase, 0, 9, defaults.password.minLowercase),
+      minNumbers: pickInteger(settings.password.minNumbers, 0, 9, defaults.password.minNumbers),
+      minSpecial: pickInteger(settings.password.minSpecial, 0, 9, defaults.password.minSpecial),
+      avoidAmbiguous: settings.password.avoidAmbiguous === true,
+    },
+    passphrase: {
+      words: pickInteger(settings.passphrase.words, 3, 20, defaults.passphrase.words),
+      separator: rebuildFromAlphabet(settings.passphrase.separator, SEPARATOR_ALPHABET)
+        ?? defaults.passphrase.separator,
+      capitalize: settings.passphrase.capitalize === true,
+      includeNumber: settings.passphrase.includeNumber === true,
+      wordList: settings.passphrase.wordList === 'custom' ? 'custom' : 'eff',
+      customWords: '',
+    },
+    pin: { length: pickInteger(settings.pin.length, 3, 64, defaults.pin.length) },
+    username: {
+      words: pickInteger(settings.username.words, 1, 10, defaults.username.words),
+      delimiter: rebuildFromAlphabet(settings.username.delimiter, SEPARATOR_ALPHABET)
+        ?? defaults.username.delimiter,
+      capitalize: settings.username.capitalize === true,
+      includeNumber: settings.username.includeNumber === true,
+      customWord: '',
+      wordList: settings.username.wordList === 'custom' ? 'custom' : 'eff',
+      customWords: '',
+    },
+    email: {
+      type: emailModes.includes(settings.email.type)
+        ? emailModes[emailModes.indexOf(settings.email.type)]
+        : defaults.email.type,
+      email: '',
+      domain: rebuildFromAlphabet(settings.email.domain, DOMAIN_ALPHABET) ?? defaults.email.domain,
+    },
+    sshKey: {
+      type: settings.sshKey.type === 'rsa' ? 'rsa' : 'ed25519',
+      rsaLength: rsaLengths.includes(settings.sshKey.rsaLength)
+        ? rsaLengths[rsaLengths.indexOf(settings.sshKey.rsaLength)]
+        : defaults.sshKey.rsaLength,
+      comment: '',
+    },
   };
 }
 

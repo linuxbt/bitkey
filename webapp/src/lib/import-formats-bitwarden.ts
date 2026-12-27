@@ -89,7 +89,9 @@ function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
         count += single
           ? 1
           : Object.values(record).filter((entry) => entry != null && entry !== '').length;
-      } else if (list != null && list !== '') {
+      } else if (list != null) {
+        // CodeQL #168: the string case is handled above, so a
+        // remaining non-null value is one dropped attachment.
         count += 1;
       }
     }
@@ -123,7 +125,9 @@ function adoptUriEntries(
       continue;
     }
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      if (entry != null && entry !== '') malformed += 1;
+      // CodeQL #169: string entries returned above; any other
+      // non-null non-object here (0, false, ...) is malformed.
+      if (entry != null) malformed += 1;
       continue;
     }
     const record = entry as Record<string, unknown>;
