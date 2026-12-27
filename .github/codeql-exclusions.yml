@@ -4,11 +4,11 @@
 # reviewed false positive suppressed in source at the sink with BOTH
 # forms: a standalone `// codeql[<rule-id>]` directive immediately
 # before the sink line AND a same-line `// lgtm[<rule-id>]` on the
-# sink line itself. Neither form dismissed alerts #91/#161/#165/#166
-# while the AlertSuppression query was passed via the init action's
-# `packs` input (which takes scope/name pack references, not
-# pack:query specs, so the query never ran); codeql.yml now passes it
-# via `queries`. GitHub code scanning ignores SARIF suppressions, so
+# sink line itself. The AlertSuppression query goes through the init
+# action's `packs` input as a pack:query specifier (the
+# advanced-security/dismiss-alerts documented form); passing it via
+# `queries` instead fatals database init (CI 2026-12-27). GitHub
+# code scanning ignores SARIF suppressions, so
 # .github/workflows/codeql.yml also runs the
 # advanced-security/dismiss-alerts step (default branch only) to dismiss
 # the tagged alerts; removing the directive re-opens them. The rule itself

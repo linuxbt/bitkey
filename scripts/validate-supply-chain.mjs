@@ -914,6 +914,19 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
             ? [...(doc.bundleDependencies || []), ...(doc.bundledDependencies || [])].sort()
             : doc[field];
           if (field === 'bundledDependencies') continue;
+          // npm never records `libc` in package-lock.json entries
+          // (verified against the committed lockfile: every native
+          // optional package omits it while registry metadata
+          // declares ['glibc'] / ['musl']), so requiring equality
+          // failed --lockfile-registry on every native package and
+          // kept the regression / feature-flag / worker-dry-run CI
+          // jobs red before npm ci (CI 2026-12-27). An absent
+          // lockfile libc binds nothing and the entry identity
+          // (name, resolved, integrity) is already registry-bound
+          // above; a PRESENT lockfile libc must still match the
+          // registry exactly, so a forged widening/narrowing of
+          // the variant selector is still refused.
+          if (field === 'libc' && norm(lockVal) === null) continue;
           if (canonicalJson(norm(lockVal)) !== canonicalJson(norm(regVal))) {
             problems.push(
               `package-lock.json: ${where} ${field} differ from registry metadata (forged transitive edge?)`

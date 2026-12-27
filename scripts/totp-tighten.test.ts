@@ -8,7 +8,9 @@ import { findMatchingTotpCounter } from '../src/utils/totp';
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 
-// RFC 4226 test secret "12345678901234567890" in base32.
+// RFC 4226 test secret "12345678901234567890" in base32. Public
+// test vector, not a credential.
+// nosemgrep: generic.secrets.security.detected-generic-secret.detected-generic-secret
 const SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 const SECRET_BYTES = new TextEncoder().encode('12345678901234567890');
 

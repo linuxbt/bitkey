@@ -19,7 +19,7 @@ high-signal findings do.
 
 | Check | Trigger | Gate |
 | --- | --- | --- |
-| CodeQL (`codeql.yml`) | push, pull request, weekly schedule, manual | Fails on unsuppressed results whose rule `security-severity` is >= 7.0 (high/critical); rules without a score gate on `level=error`. Quality-only findings stay advisory. |
+| CodeQL (`codeql.yml`) | push, pull request, weekly schedule, manual | Fails on unsuppressed results whose rule `security-severity` is >= 7.0 (high/critical); security-tagged rules without a score gate on `level=error`. Quality-only findings stay advisory. |
 | Semgrep CE (`security-extra.yml`) | push, pull request, weekly schedule, manual | Fails on unsuppressed ERROR-level findings. WARNING/INFO stay advisory. |
 | OpenSSF Scorecard (`security-extra.yml`) | push to the default branch, weekly schedule, manual dispatch on the default branch | Fails if the binary, high-signal checks `Dangerous-Workflow` or `Binary-Artifacts` regress. Posture checks (branch protection, code review, contributors, ...) stay advisory: gating a single-maintainer repository on them would keep `main` permanently red. Expand the gated list only for checks whose baseline is already clean. |
 | Gitleaks, OSV, `npm audit --audit-level=high`, actionlint, zizmor | push, pull request, weekly schedule, manual | Fail on findings as configured in the workflow. |

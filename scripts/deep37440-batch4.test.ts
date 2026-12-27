@@ -85,6 +85,13 @@ test('F4: lockfile libc differing from registry metadata fails', async () => {
   assert.ok(anyMatch(problems, /libc differ from registry metadata/), problems.join('\n'));
   const matching = await validateLockfileRegistry(packages, async () => ({ ...doc, libc: ['musl'] }));
   assert.deepEqual(matching, []);
+  // npm never records libc in package-lock.json, so an absent
+  // lockfile libc must not fail against registry ['glibc'] (that
+  // kept CI red on every native package, 2026-12-27); a present
+  // but forged libc above still fails.
+  const absent = structuredClone(packages);
+  delete absent['node_modules/native-pkg'].libc;
+  assert.deepEqual(await validateLockfileRegistry(absent, async () => doc), []);
 });
 
 test('F5: duplicate storage binding blocks are an error', () => {

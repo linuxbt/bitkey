@@ -91,7 +91,14 @@ jobs:
         uses: advanced-security/dismiss-alerts@a18f986bdb40edba0dd7a74382c15d4a3d50a1c8 # v2.0.3
         with:
           sarif-id: ${{ steps.analyze.outputs.sarif-id }}
-          sarif-file: sarif-results/javascript-typescript.sarif
+          # Directory, not a file name: the analyze step names the
+          # SARIF after the CodeQL language id ("javascript"), not
+          # the matrix alias ("javascript-typescript"), so
+          # sarif-results/javascript-typescript.sarif never existed
+          # and this step failed every run (CI 2026-12-27, JS leg
+          # only; the actions leg has no dismiss step and passed).
+          # dismiss-alerts processes a directory recursively.
+          sarif-file: sarif-results
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
