@@ -132,8 +132,16 @@ const BASE64_URL_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const HEX_ALPHABET = '0123456789abcdef';
 
+// Manual tail scan (CodeQL js/polynomial-redos): stripping the
+// trailing '=' run by hand is linear even on a long run of '='.
+function stripTrailingEquals(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '=') end -= 1;
+  return value.slice(0, end);
+}
+
 function hasAlphabetIndexProgression(value: string): boolean {
-  const unpadded = value.replace(/=+$/, '');
+  const unpadded = stripTrailingEquals(value);
   if (unpadded.length < 8) return false;
   for (const alphabet of [BASE64_STANDARD_ALPHABET, BASE64_URL_ALPHABET]) {
     const indices = Array.from(unpadded, (char) => alphabet.indexOf(char));
@@ -193,7 +201,7 @@ function decodedSecretRepresentations(value: string): Uint8Array[] {
     }
     out.push(bytes);
   }
-  const unpadded = value.replace(/=+$/, '');
+  const unpadded = stripTrailingEquals(value);
   const standard = /^[A-Za-z0-9+/]+$/.test(unpadded);
   const url = /^[A-Za-z0-9_-]+$/.test(unpadded);
   if ((standard || url) && unpadded.length % 4 !== 1) {
@@ -204,7 +212,7 @@ function decodedSecretRepresentations(value: string): Uint8Array[] {
       // Canonical spelling only (zero trailing bits): a lenient
       // decoding of a non-canonical string is not an encoding an
       // operator could have copied the key in.
-      const reencoded = btoa(binary).replace(/=+$/, '');
+      const reencoded = stripTrailingEquals(btoa(binary));
       const canonical = standard
         ? reencoded === unpadded
         : reencoded.replace(/\+/g, '-').replace(/\//g, '_') === unpadded;

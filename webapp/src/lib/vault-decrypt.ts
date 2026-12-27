@@ -122,10 +122,12 @@ export async function decryptSends(args: DecryptSendsArgs): Promise<Send[]> {
               fileName: decFileName || send.file.fileName,
             };
           }
-          nextSend.decShareKey = btoa(String.fromCharCode(...sendKeyRaw))
+          const shareKeyEncoded = btoa(String.fromCharCode(...sendKeyRaw))
             .replace(/\+/g, '-')
-            .replace(/\//g, '_')
-            .replace(/=+$/g, '');
+            .replace(/\//g, '_');
+          let shareKeyEnd = shareKeyEncoded.length;
+          while (shareKeyEnd > 0 && shareKeyEncoded[shareKeyEnd - 1] === '=') shareKeyEnd -= 1;
+          nextSend.decShareKey = shareKeyEncoded.slice(0, shareKeyEnd);
           nextSend.shareUrl = `${args.origin}/#/send/${send.accessId}/${nextSend.decShareKey}`;
         } else {
           nextSend.decName = '';

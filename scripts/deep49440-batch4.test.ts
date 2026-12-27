@@ -268,7 +268,7 @@ test('E7: fs.deny/gitignore gaps closed and anchored in MUST_IGNORE', () => {
   }
   const gate = read('scripts/validate-supply-chain.mjs');
   for (const anchor of ['cert.crt', 'backup.md', 'vault.html', 'backup.xlsx', 'nested/credentials/prod.json']) {
-    assert.match(gate, new RegExp(`'${anchor.replace(/\//g, '\\/')}'`), anchor);
+    assert.ok(gate.includes(`'${anchor}'`), anchor);
   }
 });
 

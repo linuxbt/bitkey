@@ -145,7 +145,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.nickname, '--');
-    cipher.notes = val(txt(row.additionalInfo).replace(/\s+$/g, ''));
+    cipher.notes = val(txt(row.additionalInfo).trimEnd());
 
     // deep37440: type was decided by which columns exist in the
     // header, so every row in a mixed/union-header file got the
@@ -236,7 +236,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
       cipher.type = 2;
       cipher.login = null;
       cipher.secureNote = { type: 0 };
-      cipher.notes = val(txt(row.content).replace(/\s+$/g, ''));
+      cipher.notes = val(txt(row.content).trimEnd());
       // deep43440 E14: content took the notes slot; additionalInfo
       // is preserved as a custom field instead of being overwritten.
       if (txt(row.additionalInfo) && txt(row.additionalInfo) !== txt(row.content)) {
@@ -264,7 +264,7 @@ export function parseNetwrixCsv(textRaw: string): CiphersImportPayload {
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
-    cipher.notes = val(txt(row.Informationen).replace(/\s+$/g, ''));
+    cipher.notes = val(txt(row.Informationen).trimEnd());
     cipher.name = val(row.Beschreibung, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.Benutzername);

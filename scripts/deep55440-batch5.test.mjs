@@ -3,6 +3,7 @@
 // reserved TLDs, and documentation caliber. Pure checks plus
 // `git check-ignore` probes; no network, no installs.
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -164,6 +165,7 @@ test('G6: arpa/corp/home/lan/mail/intranet/private/localdomain rejected', () => 
 function runEnsureKv({ argv, env = {}, config }) {
   const calls = [];
   const modules = {
+    'node:buffer': { Buffer },
     'node:path': path,
     'node:fs': {
       readFileSync: () => config,

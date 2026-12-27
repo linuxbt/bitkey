@@ -28,7 +28,7 @@ import { handleRequest } from '../src/router';
 import { AuthService } from '../src/services/auth';
 import { RateLimitService } from '../src/services/ratelimit';
 import { StorageService } from '../src/services/storage';
-import type { AuthRequestRecord, Env, User } from '../src/types';
+import type { Env, User } from '../src/types';
 import { sanitizeDownloadContentType } from '../src/utils/content-type';
 import { applyCors } from '../src/utils/response';
 import { getCreatorIdentifier } from '../src/handlers/sends-shared';

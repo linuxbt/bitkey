@@ -1151,6 +1151,14 @@ const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 // common filesystems, so extraction failed or renamed the file.
 const MAX_ZIP_FILE_NAME_BYTES = 240;
 const zipNameEncoder = new TextEncoder();
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any dot/space run.
+function stripTrailingDotsAndSpaces(value: string): string {
+  let end = value.length;
+  while (end > 0 && (value[end - 1] === '.' || value[end - 1] === ' ')) end -= 1;
+  return value.slice(0, end);
+}
+
 function truncateToUtf8Bytes(value: string, maxBytes: number): string {
   if (zipNameEncoder.encode(value).byteLength <= maxBytes) return value;
   let out = '';
@@ -1161,15 +1169,15 @@ function truncateToUtf8Bytes(value: string, maxBytes: number): string {
     out += char;
     bytes += charBytes;
   }
-  return out.replace(/[. ]+$/g, '');
+  return stripTrailingDotsAndSpaces(out);
 }
 
 export function sanitizeZipFileName(name: string, fallback = 'attachment.bin'): string {
   let normalized = String(name || '')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/[\x00-\x1F\x7F]/g, '')
-    .trim()
-    .replace(/[. ]+$/g, '');
+    .trim();
+  normalized = stripTrailingDotsAndSpaces(normalized);
   if (!normalized || /^\.+$/.test(normalized)) return fallback;
   if (WINDOWS_RESERVED_NAME.test(normalized)) normalized = `_${normalized}`;
   if (zipNameEncoder.encode(normalized).byteLength > MAX_ZIP_FILE_NAME_BYTES) {

@@ -39,12 +39,20 @@ export function bytesFromBase64Url(value) {
   }
 }
 
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any '=' run.
+function stripTrailingEquals(value) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '=') end -= 1;
+  return value.slice(0, end);
+}
+
 export function base64UrlFromBuffer(value) {
   if (value == null) return undefined;
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
   let binary = '';
   for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return stripTrailingEquals(btoa(binary).replace(/\+/g, '-').replace(/\//g, '_'));
 }
 
 function officialAppLinkHost(hostname) {

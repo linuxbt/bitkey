@@ -39,6 +39,7 @@
  * (deep55440 G4); there is no environment-variable fallback.
  * The resolved id is written back into that config file only.
  */
+const { Buffer } = require('node:buffer');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -367,7 +368,14 @@ function main() {
   // deep4560: resolveId can take seconds over the network; if the
   // config changed meanwhile, pinning into the stale text and
   // renaming over it would silently roll back the user's edit.
-  if (fs.readFileSync(CONFIG, 'utf8') !== toml) {
+  const currentFd = fs.openSync(CONFIG, 'r');
+  let currentToml;
+  try {
+    currentToml = fs.readFileSync(currentFd, 'utf8');
+  } finally {
+    fs.closeSync(currentFd);
+  }
+  if (currentToml !== toml) {
     throw new Error(
       `[ensure-kv] ${CONFIG_NAME} changed while resolving the namespace id; ` +
         'refusing to overwrite the newer edit — re-run the deploy.'
@@ -381,19 +389,44 @@ function main() {
   const tmpConfig = `${CONFIG}.tmp-${process.pid}`;
   // deep25440 F8: preserve the config's file mode across the atomic
   // rename — a 0600 local config must not come back 0644.
-  const configMode = fs.statSync(CONFIG).mode & 0o777;
-  // deep1080: O_EXCL ('wx') so a pre-planted symlink at the tmp path
-  // cannot redirect the write.
-  fs.writeFileSync(tmpConfig, updated, { flag: 'wx', mode: configMode });
-  // writeFileSync mode is masked by umask; chmod makes it exact.
-  fs.chmodSync(tmpConfig, configMode);
-  fs.renameSync(tmpConfig, CONFIG);
-  // Re-read and verify what is actually on disk: a write that did not
-  // persist the pin must fail the deploy, not be reported as pinned.
-  const onDisk = findBindingBlock(fs.readFileSync(CONFIG, 'utf8'), 'kv_namespaces', BINDING);
-  if (!onDisk || bindingBlockId(onDisk.text) !== id) {
-    throw new Error(`[ensure-kv] pinning ${BINDING} into ${CONFIG_NAME} did not persist; deploy stopped`);
+  const configFd = fs.openSync(CONFIG, 'r');
+  let configMode;
+  try {
+    configMode = fs.fstatSync(configFd).mode & 0o777;
+  } finally {
+    fs.closeSync(configFd);
   }
+  // deep1080: O_EXCL ('wx') so a pre-planted symlink at the tmp path
+  // cannot redirect the write. CodeQL js/file-system-race: write,
+  // chmod, fsync and verify through the tmp descriptor itself; the
+  // rename then moves that same verified inode over CONFIG, so no
+  // path is re-read after a check.
+  const tmpFd = fs.openSync(tmpConfig, 'wx+', configMode);
+  try {
+    fs.writeFileSync(tmpFd, updated);
+    // openSync mode is masked by umask; fchmod makes it exact.
+    fs.fchmodSync(tmpFd, configMode);
+    fs.fsyncSync(tmpFd);
+    // Verify what is actually on disk (the tmp inode that the rename
+    // will install): a write that did not persist the pin must fail
+    // the deploy, not be reported as pinned.
+    const tmpSize = fs.fstatSync(tmpFd).size;
+    const tmpBuffer = Buffer.alloc(tmpSize);
+    let tmpRead = 0;
+    while (tmpRead < tmpSize) {
+      tmpRead += fs.readSync(tmpFd, tmpBuffer, tmpRead, tmpSize - tmpRead, tmpRead);
+    }
+    const onDisk = findBindingBlock(tmpBuffer.toString('utf8'), 'kv_namespaces', BINDING);
+    if (!onDisk || bindingBlockId(onDisk.text) !== id) {
+      throw new Error(`[ensure-kv] pinning ${BINDING} into ${CONFIG_NAME} did not persist; deploy stopped`);
+    }
+  } catch (error) {
+    try { fs.unlinkSync(tmpConfig); } catch { /* already gone */ }
+    throw error;
+  } finally {
+    fs.closeSync(tmpFd);
+  }
+  fs.renameSync(tmpConfig, CONFIG);
   console.log(`[ensure-kv] pinned id into ${CONFIG_NAME} for this build`);
 }
 

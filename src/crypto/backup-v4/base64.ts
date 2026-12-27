@@ -3,12 +3,20 @@
  * Works in Cloudflare Workers, browsers and Node without platform APIs.
  */
 
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any '=' run.
+function stripTrailingEquals(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '=') end -= 1;
+  return value.slice(0, end);
+}
+
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let text = '';
   for (let index = 0; index < bytes.length; index += 1) {
     text += String.fromCharCode(bytes[index]);
   }
-  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return stripTrailingEquals(btoa(text).replace(/\+/g, '-').replace(/\//g, '_'));
 }
 
 export function base64UrlToBytes(value: string): Uint8Array {

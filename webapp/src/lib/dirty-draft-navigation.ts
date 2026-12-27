@@ -23,14 +23,22 @@
 
 // The route the app would render for a URL: a `#/...` hash wins
 // over the pathname, mirroring App's routeLocation derivation.
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any slash run.
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return value.slice(0, end);
+}
+
 function effectiveRoute(url: URL): string {
   const hash = url.hash || '';
   if (hash.startsWith('#/')) {
     const hashPath = hash.slice(1).split('?')[0].split('#')[0];
-    const trimmed = hashPath.replace(/^\/+/, '').replace(/\/+$/, '');
+    const trimmed = stripTrailingSlashes(hashPath.replace(/^\/+/, ''));
     return trimmed ? `/${trimmed}` : '/';
   }
-  return url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : '/';
+  return url.pathname.length > 1 ? stripTrailingSlashes(url.pathname) : '/';
 }
 
 export function installDirtyDraftLinkGuard(

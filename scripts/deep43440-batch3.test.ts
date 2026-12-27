@@ -20,7 +20,7 @@ import {
   buildAccountPasskeyPrfKeySetFromPrfKey,
   unlockVaultKeyWithAccountPasskeyPrf,
 } from '../webapp/src/lib/account-passkeys';
-import { base64ToBytes, bytesToBase64, createXaesKey } from '../webapp/src/lib/crypto';
+import { bytesToBase64, createXaesKey } from '../webapp/src/lib/crypto';
 // @ts-expect-error plain .mjs validator without types
 import {
   compareWranglerConfigs,
@@ -206,7 +206,8 @@ test('G8 workflows pin actions to 40hex, docker to digest, no dangerous triggers
     for (const line of src.replace(/\\\n\s*/g, ' ').split('\n')) {
       const uses = /^\s*-?\s*uses:\s*(\S+)/.exec(line);
       if (uses) {
-        const value = uses[1].replace(/#.*$/, '');
+        const hashAt = uses[1].indexOf('#');
+        const value = hashAt >= 0 ? uses[1].slice(0, hashAt) : uses[1];
         assert.ok(
           value.startsWith('./') || /@[0-9a-f]{40}$/.test(value),
           `${file}: uses ${value}`,

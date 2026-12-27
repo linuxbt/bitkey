@@ -58,7 +58,10 @@ export async function computeSshFingerprint(publicKey: string): Promise<string> 
   const blob = extractSshBlobFromPublicKey(publicKey);
   if (!blob) return '';
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', blob as unknown as BufferSource));
-  return `SHA256:${bytesToBase64(digest).replace(/=+$/g, '')}`;
+  const encoded = bytesToBase64(digest);
+  let end = encoded.length;
+  while (end > 0 && encoded[end - 1] === '=') end -= 1;
+  return `SHA256:${encoded.slice(0, end)}`;
 }
 
 function toOpenSshPrivateKeyPem(bytes: Uint8Array): string {

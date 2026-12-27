@@ -109,13 +109,26 @@
  * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const failures = [];
 const fail = (msg) => failures.push(msg);
+
+// CodeQL js/file-system-race: read directly and treat ENOENT as
+// absent instead of an exists-check-then-read on the same path.
+// Any other error (permissions, is-a-directory) still throws, as
+// the exists-check form did when the file was present but unreadable.
+function readFileIfPresent(filePath) {
+  try {
+    return readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
 
 function readJson(rel) {
   return JSON.parse(readFileSync(path.join(ROOT, rel), 'utf8'));
@@ -804,7 +817,10 @@ export function validateNodeVersionFiles(nodeVersionContent, nvmrcContent, toolV
   }
   if (toolVersionsContent !== null && toolVersionsContent !== undefined) {
     const nodeLines = String(toolVersionsContent).split(/\r?\n/)
-      .map((line) => line.replace(/#.*$/, '').trim())
+      .map((line) => {
+        const hashAt = line.indexOf('#');
+        return (hashAt >= 0 ? line.slice(0, hashAt) : line).trim();
+      })
       .filter(Boolean)
       .map((line) => line.split(/\s+/))
       .filter(([tool]) => tool === 'nodejs' || tool === 'node');
@@ -1155,14 +1171,12 @@ function checkLockfile() {
   for (const p of validateLockfileTopLevel(lock, pkg)) fail(p);
   for (const p of validateLockfilePackages(lock.packages, overrides)) fail(p);
   for (const p of validateLockfileRoot(lock.packages?.[''], pkg)) fail(p);
-  const npmrcPath = path.join(ROOT, '.npmrc');
-  if (existsSync(npmrcPath)) {
-    for (const p of validateNpmrc(readFileSync(npmrcPath, 'utf8'))) fail(p);
+  const npmrcContent = readFileIfPresent(path.join(ROOT, '.npmrc'));
+  if (npmrcContent !== null) {
+    for (const p of validateNpmrc(npmrcContent)) fail(p);
   }
   // deep25440 F6: .node-version must exist and satisfy engines.
-  const nodeVersionPath = path.join(ROOT, '.node-version');
-  const nodeVersionContent = existsSync(nodeVersionPath)
-    ? readFileSync(nodeVersionPath, 'utf8') : null;
+  const nodeVersionContent = readFileIfPresent(path.join(ROOT, '.node-version'));
   if (nodeVersionContent === null) {
     fail('.node-version: missing (CI/Workers Builds Node pin must be bound to engines)');
   } else {
@@ -1170,10 +1184,7 @@ function checkLockfile() {
   }
   // deep55440 G3: .nvmrc/.tool-versions, when present, must pin
   // exactly the .node-version release (see validateNodeVersionFiles).
-  const readIfPresent = (name) => {
-    const filePath = path.join(ROOT, name);
-    return existsSync(filePath) ? readFileSync(filePath, 'utf8') : null;
-  };
+  const readIfPresent = (name) => readFileIfPresent(path.join(ROOT, name));
   for (const p of validateNodeVersionFiles(
     nodeVersionContent, readIfPresent('.nvmrc'), readIfPresent('.tool-versions'))) fail(p);
   return Object.keys(lock.packages || {}).filter(
@@ -1978,7 +1989,13 @@ function parseTomlSurface(text) {
   let current = {};
   sections.set('', [current]);
   for (const rawLine of String(text).split('\n')) {
-    const line = rawLine.replace(/(^|\s)#.*$/, '').trim();
+    // Strip a trailing comment: '#' at line start or after
+    // whitespace, found by scan instead of a trailing regex.
+    let commentAt = -1;
+    for (let i = 0; i < rawLine.length; i += 1) {
+      if (rawLine[i] === '#' && (i === 0 || /\s/.test(rawLine[i - 1]))) { commentAt = i; break; }
+    }
+    const line = (commentAt >= 0 ? rawLine.slice(0, commentAt) : rawLine).trim();
     if (!line) continue;
     const header = /^(\[\[?[^\]]+\]?\]?)$/.exec(line);
     if (header && line.startsWith('[')) {
@@ -2572,9 +2589,11 @@ function checkConfigDrift(requireLocal, templatesOnly = false) {
   const otherTemplate = readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
   for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings, compareRoutes: true, templatePair: true })) fail(p);
   checked += 1;
-  const localPath = path.join(ROOT, 'wrangler.my.toml');
-  if (!templatesOnly && existsSync(localPath)) {
-    for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'), 'wrangler.my.toml', {
+  const localContent = templatesOnly
+    ? null
+    : readFileIfPresent(path.join(ROOT, 'wrangler.my.toml'));
+  if (localContent !== null) {
+    for (const p of compareWranglerConfigs(template, localContent, 'wrangler.my.toml', {
       requirePinnedIds: true,
       compareRoutes: false,
       warnings,

@@ -402,5 +402,7 @@ test('deep31440-15: domains upsert+bump one batch, exactly one bump', async (ctx
   const after = f.one('SELECT revision_date FROM user_revisions WHERE user_id=?', OWNER).revision_date;
   assert.equal(Date.parse(after), Date.parse(future) + 1, 'exactly one bump');
   const settings = f.one('SELECT custom_equivalent_domains FROM domain_settings WHERE user_id=?', OWNER);
-  assert.ok(settings.custom_equivalent_domains.includes('example.com'));
+  const storedGroups = JSON.parse(settings.custom_equivalent_domains) as Array<{ domains?: unknown }>;
+  const storedDomains = storedGroups.flatMap((group) => (Array.isArray(group.domains) ? group.domains : []));
+  assert.ok(new Set(storedDomains).has('example.com'));
 });

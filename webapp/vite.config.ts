@@ -74,7 +74,12 @@ function pathExtension(pathname) {
 }
 
 function isShellPath(pathname) {
-  const normalized = pathname.length > 1 ? pathname.replace(/\\/+$/, '') || '/' : pathname;
+  let normalized = pathname;
+  if (pathname.length > 1) {
+    let end = pathname.length;
+    while (end > 0 && pathname[end - 1] === '/') end -= 1;
+    normalized = pathname.slice(0, end) || '/';
+  }
   return SHELL_PATHS.has(normalized)
     || /^\\/send\\/[^/]+(?:\\/[^/]+)?\\/?$/.test(pathname);
 }

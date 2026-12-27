@@ -153,10 +153,18 @@ function handleMissingWebsiteIcon(): Response {
   });
 }
 
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any dot run.
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '.') end -= 1;
+  return value.slice(0, end);
+}
+
 export function normalizeIconHost(rawHost: string): string | null {
   let decoded: string;
   try {
-    decoded = decodeURIComponent(String(rawHost || '').trim()).toLowerCase().replace(/\.+$/, '');
+    decoded = stripTrailingDots(decodeURIComponent(String(rawHost || '').trim()).toLowerCase());
   } catch {
     return null;
   }
@@ -171,7 +179,7 @@ export function normalizeIconHost(rawHost: string): string | null {
     // to the canonical form. A hostname that loses labels in parsing
     // (userinfo/port tricks) still fails the shape check below via
     // the label-count comparison.
-    const canonical = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const canonical = stripTrailingDots(parsed.hostname.toLowerCase());
     if (canonical.split('.').length !== decoded.split('.').length) return null;
     if (canonical.length > 253 || canonical.split('.').some((label) => label.length > 63)) return null;
     // deep3120: labels must start/end alphanumeric (no -foo / foo-)

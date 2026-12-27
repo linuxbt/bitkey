@@ -165,10 +165,18 @@ function isAdminProfile(profile: Profile | null): profile is Profile {
   return String(profile?.role || '').toLowerCase() === 'admin';
 }
 
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any slash run.
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return value.slice(0, end);
+}
+
 function normalizeRoutePath(path: string): string {
   const pathOnly = String(path || '/').split('?')[0].split('#')[0];
   const normalized = pathOnly.startsWith('/') ? pathOnly : `/${pathOnly}`;
-  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : '/';
+  return normalized.length > 1 ? stripTrailingSlashes(normalized) : '/';
 }
 const THEME_STORAGE_KEY = 'nodewarden.theme.preference.v1';
 const SIGNALR_RECORD_SEPARATOR = String.fromCharCode(0x1e);
@@ -578,7 +586,7 @@ export default function App() {
       const currentHashPath = typeof window !== 'undefined'
         ? (window.location.hash || '').replace(/^#/, '').split('?')[0].split('#')[0]
         : '';
-      const normalizedCurrentHashPath = currentHashPath.replace(/^\/+/, '').replace(/\/+$/, '');
+      const normalizedCurrentHashPath = stripTrailingSlashes(currentHashPath.replace(/^\/+/, ''));
       const isDemoPublicSendRoute = __BITKEY_ENABLE_SEND__ && /^send\/[^/]+(?:\/[^/]+)?$/i.test(normalizedCurrentHashPath);
       setDefaultKdfIterations(initialBootstrap.defaultKdfIterations);
       setRegistrationInviteRequired(initialBootstrap.registrationInviteRequired);
@@ -2447,7 +2455,7 @@ export default function App() {
 
   const hashPath = hashPathRaw.startsWith('#') ? hashPathRaw.slice(1) : hashPathRaw;
   const hashPathOnly = String(hashPath || '').split('?')[0].split('#')[0];
-  const trimmedHashPath = hashPathOnly.replace(/^\/+/, '').replace(/\/+$/, '');
+  const trimmedHashPath = stripTrailingSlashes(hashPathOnly.replace(/^\/+/, ''));
   const normalizedHashPath = trimmedHashPath ? `/${trimmedHashPath}` : '/';
   const isImportHashRoute = IMPORT_ROUTE_ALIASES.has(normalizedHashPath);
   const normalizedLocation = normalizeRoutePath(location);

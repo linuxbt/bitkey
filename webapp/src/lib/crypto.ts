@@ -548,7 +548,12 @@ export async function decryptLegacyStr(cipherString: string, encKey: Uint8Array,
 }
 
 function normalizeTotpSecret(secret: string): string {
-  return secret.toUpperCase().replace(/[\s-]/g, '').replace(/=+$/g, '');
+  const normalized = secret.toUpperCase().replace(/[\s-]/g, '');
+  // Manual tail scan instead of a trailing-repeat regex
+  // (CodeQL js/polynomial-redos): linear on any '=' run.
+  let end = normalized.length;
+  while (end > 0 && normalized[end - 1] === '=') end -= 1;
+  return normalized.slice(0, end);
 }
 
 function readOtpAuthParam(raw: string, name: string): string {

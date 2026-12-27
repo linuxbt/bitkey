@@ -109,8 +109,19 @@ function assertBackupFieldLength(value: string, label: string, max: number): voi
   if (value.length > max) throw new Error(`${label} must be ${max} characters or fewer`);
 }
 
+// Manual tail scan instead of a trailing-repeat regex
+// (CodeQL js/polynomial-redos): linear on any slash run.
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return value.slice(0, end);
+}
+
 function normalizePath(value: unknown, label: string): string {
-  const normalized = asTrimmedString(value).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const slashed = asTrimmedString(value).replace(/\\/g, '/');
+  let pathStart = 0;
+  while (pathStart < slashed.length && slashed[pathStart] === '/') pathStart += 1;
+  const normalized = stripTrailingSlashes(slashed.slice(pathStart));
   assertBackupFieldLength(normalized, label, 1024);
   assertSafeBackupRootPath(normalized, label);
   return normalized;
@@ -193,7 +204,7 @@ export function normalizeBackupEndpointUrl(value: string, label: string, allowed
       throw new Error(`${label} requires an exact HTTPS host on port 443 in BACKUP_ALLOWED_HOSTS`);
     }
   }
-  return parsed.toString().replace(/\/+$/, '');
+  return stripTrailingSlashes(parsed.toString());
 }
 
 export function s3BucketBaseUrl(config: S3BackupDestination): URL {
@@ -210,7 +221,7 @@ export function s3BucketBaseUrl(config: S3BackupDestination): URL {
     }
     return endpoint;
   }
-  return new URL(`${endpoint.toString().replace(/\/+$/, '')}/${encodeURIComponent(bucket)}`);
+  return new URL(`${stripTrailingSlashes(endpoint.toString())}/${encodeURIComponent(bucket)}`);
 }
 
 function backupTarget(config: BackupDestinationConfig): string {

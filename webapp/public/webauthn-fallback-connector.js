@@ -160,6 +160,14 @@
     return bytes;
   }
 
+  // Manual tail scan instead of a trailing-repeat regex
+  // (CodeQL js/polynomial-redos): linear on any '=' run.
+  function stripTrailingEquals(value) {
+    var end = value.length;
+    while (end > 0 && value[end - 1] === "=") end -= 1;
+    return value.slice(0, end);
+  }
+
   function base64UrlFromBuffer(value) {
     if (!value) return undefined;
     var bytes = value instanceof Uint8Array
@@ -167,7 +175,7 @@
       : new Uint8Array(value);
     var binary = "";
     for (var i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
-    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    return stripTrailingEquals(btoa(binary).replace(/\+/g, "-").replace(/\//g, "_"));
   }
 
   function readPublicKeyOptions() {

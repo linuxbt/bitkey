@@ -33,7 +33,7 @@ function readLocale(fileName, variableName) {
   let code = fs.readFileSync(getLocalePath(fileName), 'utf8');
   code = code
     .replace(/const (\w+): Record<string, string> =/g, 'const $1 =')
-    .replace(/export default \w+;\s*$/m, '');
+    .replace(/export default \w+;/, '');
   code += `\nresult = ${variableName};`;
   const sandbox = { result: null };
   vm.createContext(sandbox);

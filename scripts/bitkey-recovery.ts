@@ -214,7 +214,33 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
         previous.set(name, null);
         continue;
       }
-      previous.set(name, { contents: readFileSync(target), mode: stat.mode & 0o777 });
+      // CodeQL js/file-system-race: read through a descriptor opened
+      // after the lstat gate, and take the mode from fstat of that
+      // same descriptor, so the contents and mode cannot come from
+      // two different files swapped in between check and use.
+      let fd: number;
+      try {
+        fd = openSync(
+          target,
+          fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0)
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          previous.set(name, null);
+          continue;
+        }
+        throw error;
+      }
+      try {
+        const fdStat = fstatSync(fd);
+        if (!fdStat.isFile()) {
+          previous.set(name, null);
+          continue;
+        }
+        previous.set(name, { contents: readFileSync(fd), mode: fdStat.mode & 0o777 });
+      } finally {
+        closeSync(fd);
+      }
     }
     const written: string[] = [];
     const writeTracked = (name: string, contents: string, mode?: number): void => {

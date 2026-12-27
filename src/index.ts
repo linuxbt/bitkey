@@ -56,7 +56,9 @@ function continuePasswordMigration(env: Env, ctx: ExecutionContext): void {
 
 function normalizeRequestUrl(request: Request): Request {
   const url = new URL(request.url);
-  const normalizedPathname = url.pathname.length <= 1 ? url.pathname : url.pathname.replace(/\/+$/, '');
+  let pathnameEnd = url.pathname.length;
+  while (pathnameEnd > 0 && url.pathname[pathnameEnd - 1] === '/') pathnameEnd -= 1;
+  const normalizedPathname = url.pathname.length <= 1 ? url.pathname : url.pathname.slice(0, pathnameEnd);
   if (normalizedPathname === url.pathname) return request;
 
   url.pathname = normalizedPathname;

@@ -19,8 +19,10 @@ const URL_ALPHABET =
  */
 export function isCanonicalBase64Segment(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0) return false;
-  const padMatch = /=+$/.exec(value);
-  const pad = padMatch ? padMatch[0].length : 0;
+  // Manual tail scan (CodeQL js/polynomial-redos): counting the
+  // trailing '=' run by hand is linear even on a long run of '='.
+  let pad = 0;
+  while (pad < value.length && value[value.length - 1 - pad] === '=') pad += 1;
   if (pad > 2) return false;
   const data = pad ? value.slice(0, -pad) : value;
   if (!data || data.includes('=')) return false;

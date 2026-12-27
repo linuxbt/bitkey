@@ -74,7 +74,10 @@ function openSshPrivateKey(publicBlob: Uint8Array, fields: Uint8Array[]): string
 
 async function fingerprint(publicBlob: Uint8Array): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(publicBlob).buffer));
-  return `SHA256:${base64(digest).replace(/=+$/, '')}`;
+  const encoded = base64(digest);
+  let end = encoded.length;
+  while (end > 0 && encoded[end - 1] === '=') end -= 1;
+  return `SHA256:${encoded.slice(0, end)}`;
 }
 
 function required(jwk: JsonWebKey, property: keyof JsonWebKey): Uint8Array {

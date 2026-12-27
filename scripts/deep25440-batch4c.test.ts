@@ -190,8 +190,8 @@ test('deep25440 F8: ensure-kv maxBuffer, JSON parse fallback, mode preserved', (
   assert.match(ensureKv, /function parseNamespaceList\(out\)/);
   assert.equal((ensureKv.match(/parseNamespaceList\(wrangler\(/g) || []).length, 2);
   assert.doesNotMatch(ensureKv, /JSON\.parse\(wrangler\(/);
-  assert.match(ensureKv, /statSync\(CONFIG\)\.mode & 0o777/);
-  assert.match(ensureKv, /chmodSync\(tmpConfig, configMode\)/);
+  assert.match(ensureKv, /fstatSync\(configFd\)\.mode & 0o777/);
+  assert.match(ensureKv, /fchmodSync\(tmpFd, configMode\)/);
 });
 
 // ---- F4: deploy copy divergence warning ----
