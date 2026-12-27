@@ -1,6 +1,9 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   addFolder,
+  ensureImportFolder,
+  isPlainImportRecord,
+  isSecretFieldName,
   cardBrand,
   type CsvRow,
   convertToNoteIfNeeded,
@@ -401,6 +404,40 @@ function applyNordpassCustomFields(cipher: Record<string, unknown>, raw: string)
   }
 }
 
+
+// deep55440 E4: NordPass rows carry every type's columns in one
+// header; a value sitting in another type's column (a password on
+// a note row, card columns on a login row, identity columns on a
+// card row, ...) used to be silently dropped. Preserve every
+// non-empty column the row's own type did not consume as a custom
+// field, hidden for password/TOTP/card-code shaped columns.
+const NORDPASS_COLUMNS = [
+  'name', 'url', 'additional_urls', 'username', 'password', 'note',
+  'cardholdername', 'cardnumber', 'cvc', 'pin', 'expirydate',
+  'expiry_month', 'expiry_year', 'zipcode', 'folder', 'full_name',
+  'first_name', 'middle_name', 'last_name', 'phone_number', 'email',
+  'address1', 'address2', 'city', 'country', 'state', 'title',
+  'postal_code', 'company', 'type', 'custom_fields', 'totp',
+];
+
+function preserveNordpassMisplacedColumns(
+  cipher: Record<string, unknown>, row: CsvRow, consumed: string[]
+): void {
+  const used = new Set(consumed);
+  for (const column of NORDPASS_COLUMNS) {
+    if (used.has(column)) continue;
+    const value = row[column];
+    if (value === undefined || !txt(value)) continue;
+    processKvp(cipher, column, value,
+      isSecretFieldName(column) || ['cardnumber', 'cvc', 'pin'].includes(column));
+  }
+  for (const [column, value] of Object.entries(row)) {
+    if (used.has(column) || NORDPASS_COLUMNS.includes(column)) continue;
+    if (!txt(value)) continue;
+    processKvp(cipher, column, value, isSecretFieldName(column));
+  }
+}
+
 export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
@@ -413,6 +450,14 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
       // empty folder is not lost. No cipher is created.
       const name = txt(r.name || r.folder).replace(/\\/g, '/');
       if (name && !result.folders.some((f) => f.name === name)) result.folders.push({ name });
+      // deep55440 E4: credential columns on a folder row have no
+      // item to land on; count them instead of dropping silently.
+      const stray = NORDPASS_COLUMNS.filter((column) =>
+        !['name', 'folder', 'type'].includes(column) && txt(r[column])).length;
+      if (stray > 0) {
+        noteUnsupported(result,
+          'NordPass folder rows carrying item columns (values not imported)', stray);
+      }
       continue;
     }
     if (t === 'password') {
@@ -465,6 +510,9 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
         }
       }
       login.uris = uris.length ? uris.map((u) => ({ uri: u, match: null })) : null;
+      preserveNordpassMisplacedColumns(cipher, r,
+        ['name', 'url', 'additional_urls', 'username', 'password', 'note',
+          'folder', 'type', 'custom_fields']);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -487,6 +535,8 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
         sshKey: null,
       };
       if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
+      preserveNordpassMisplacedColumns(cipher, r,
+        ['name', 'note', 'additional_urls', 'folder', 'type', 'custom_fields']);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -522,6 +572,10 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
       if (txt(r.zipcode)) processKvp(cipher, 'zipcode', r.zipcode, false);
       if (txt(r.expirydate) && !expiry.expMonth) processKvp(cipher, 'expirydate', r.expirydate, false);
       if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
+      preserveNordpassMisplacedColumns(cipher, r,
+        ['name', 'note', 'cardholdername', 'cardnumber', 'cvc', 'pin',
+          'expirydate', 'expiry_month', 'expiry_year', 'zipcode',
+          'additional_urls', 'folder', 'type', 'custom_fields']);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -561,6 +615,11 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
         sshKey: null,
       };
       if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
+      preserveNordpassMisplacedColumns(cipher, r,
+        ['name', 'note', 'full_name', 'first_name', 'middle_name', 'last_name',
+          'phone_number', 'email', 'address1', 'address2', 'city', 'country',
+          'state', 'title', 'postal_code', 'zipcode', 'username', 'company',
+          'additional_urls', 'folder', 'type', 'custom_fields']);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -572,18 +631,29 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parsePassmanJson(textRaw: string): CiphersImportPayload {
-  const rows = JSON.parse(textRaw) as any[];
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  for (const c of rows || []) {
+  // deep55440 E7: Passman exports are a top-level array; an object
+  // or scalar document used to throw (or import nothing cleanly).
+  // Count and name it; non-object entries are skipped and counted
+  // instead of crashing the whole import.
+  if (!Array.isArray(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'Passman document (not a list; nothing imported)');
+    return result;
+  }
+  const rows = parsedRaw as any[];
+  for (const c of rows) {
+    if (!isPlainImportRecord(c)) { skipImportItem(result); continue; }
     if (isDeletedOrArchivedImportItem(c)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(c.label, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(c.username, val(c.email));
     login.password = secretVal(c.password);
-    const uri = normalizeUri(c.url || '');
+    const uri = normalizeUri(txt(c.url));
     login.uris = uri ? [{ uri, match: null }] : null;
-    login.totp = val(c?.otp?.secret);
+    login.totp = val(isPlainImportRecord(c.otp) ? c.otp.secret : null);
     const email = txt(c.email);
     const desc = txt(c.description);
     cipher.notes = `${login.username && email && txt(login.username) !== email ? `Email: ${email}\n` : ''}${desc}` || null;
@@ -757,7 +827,11 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
 
   function walkFolders(folders: any[], parent: string | null) {
     for (const f of folders || []) {
+      if (!f || typeof f !== 'object') { skipImportItem(result); continue; }
       const name = parent ? `${parent}/${txt(f.name)}` : txt(f.name);
+      // deep55440 E3: an explicitly declared folder with no items
+      // (and no populated subfolder) is recreated empty.
+      if (txt(f.name)) ensureImportFolder(result, name);
       for (const item of f.items || []) parseItem(item, name);
       if (Array.isArray(f.folders)) walkFolders(f.folders, name);
     }
@@ -769,15 +843,39 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
 }
 
 export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { folders?: any[]; items?: any[] };
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  const folderNameById = new Map<string, string>();
-  for (const f of parsed.folders || []) {
-    if (f?.id && f?.name) folderNameById.set(String(f.id), String(f.name));
+  // deep55440 E7: non-object document / non-array sections /
+  // non-object entries are counted and named, never a clean empty
+  // import or a crash.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'PasswordBoss document (not an object; nothing imported)');
+    return result;
   }
-  for (const item of parsed.items || []) {
+  const parsed = parsedRaw as { folders?: unknown; items?: unknown };
+  if (parsed.folders != null && !Array.isArray(parsed.folders)) {
+    noteUnsupported(result, 'PasswordBoss folders (not a list; folders not imported)');
+  }
+  if (parsed.items != null && !Array.isArray(parsed.items)) {
+    skipImportItem(result);
+    noteUnsupported(result, 'PasswordBoss items (not a list; items not imported)');
+  }
+  const folderNameById = new Map<string, string>();
+  for (const f of Array.isArray(parsed.folders) ? parsed.folders : []) {
+    if (!isPlainImportRecord(f) || !txt(f.name)) { skipImportItem(result); continue; }
+    if (f.id) folderNameById.set(String(f.id), String(f.name));
+    // deep55440 E3: explicitly declared folders are recreated
+    // even when no item references them.
+    ensureImportFolder(result, f.name);
+  }
+  for (const item of Array.isArray(parsed.items) ? parsed.items : []) {
+    if (!isPlainImportRecord(item)) { skipImportItem(result); continue; }
     if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
-    const ids = item?.identifiers || {};
+    if (item.identifiers != null && !isPlainImportRecord(item.identifiers)) {
+      noteUnsupported(result, 'PasswordBoss identifiers (not an object; fields not imported)');
+    }
+    const ids = (isPlainImportRecord(item.identifiers) ? item.identifiers : {}) as any;
     const isCard = txt(item?.type) === 'CreditCard';
     const base = isCard
       ? {
@@ -808,10 +906,45 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
       base.notes = val(ids.notes);
       const login = base.login as Record<string, unknown>;
       login.username = val(ids.username, val(ids.email));
+      // deep55440 E5: the second distinct alias value (email when
+      // username took the slot, ids.url when login_url did) is
+      // preserved as a custom field instead of being dropped.
+      if (txt(ids.username) && txt(ids.email) && txt(ids.email) !== txt(ids.username)) {
+        processKvp(base as Record<string, unknown>, 'email', String(ids.email), false);
+      }
       login.password = secretVal(ids.password);
       login.totp = val(ids.totp);
       const uri = normalizeUri(item?.login_url || ids.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
+      if (txt(item?.login_url) && txt(ids.url)
+        && normalizeUri(String(ids.url)) !== normalizeUri(String(item.login_url))) {
+        processKvp(base as Record<string, unknown>, 'url', String(ids.url), false);
+      }
+      // Card identifiers riding on a login item have no native
+      // slot; preserve them (code hidden) instead of dropping.
+      if (txt(ids.cardNumber)) {
+        processKvp(base as Record<string, unknown>, 'cardNumber', String(ids.cardNumber), true);
+      }
+      if (txt(ids.security_code)) {
+        processKvp(base as Record<string, unknown>, 'security_code', String(ids.security_code), true);
+      }
+    } else {
+      // Login identifiers riding on a card item, same rule.
+      if (txt(ids.username)) processKvp(base as Record<string, unknown>, 'username', String(ids.username), false);
+      if (txt(ids.email) && txt(ids.email) !== txt(ids.username)) {
+        processKvp(base as Record<string, unknown>, 'email', String(ids.email), false);
+      }
+      if (ids.password) processKvp(base as Record<string, unknown>, 'password', String(ids.password), true);
+      if (txt(ids.totp)) processKvp(base as Record<string, unknown>, 'totp', String(ids.totp), true);
+      const cardUrl = txt(item?.login_url) || txt(ids.url);
+      if (cardUrl) processKvp(base as Record<string, unknown>, 'url', cardUrl, false);
+      if (txt(item?.login_url) && txt(ids.url)
+        && normalizeUri(String(ids.url)) !== normalizeUri(String(item.login_url))) {
+        processKvp(base as Record<string, unknown>, 'url', String(ids.url), false);
+      }
+    }
+    if (ids.custom_fields != null && !Array.isArray(ids.custom_fields)) {
+      noteUnsupported(result, 'PasswordBoss custom_fields (not a list; fields not imported)');
     }
     if (Array.isArray(ids.custom_fields)) {
       for (const cf of ids.custom_fields) processKvp(base as Record<string, unknown>, cf?.name || '', cf?.value || '', false);

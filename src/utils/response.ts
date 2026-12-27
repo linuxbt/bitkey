@@ -253,7 +253,15 @@ export function withStepUpWebVaultGuidance(message: string): string {
 // Error response helper. Official Bitwarden clients read the top-level
 // `message` field; `error`/`error_description`/`ErrorModel` are kept for
 // existing Web Vault and protocol consumers.
-export function errorResponse(rawMessage: string, status: number = 400): Response {
+export function errorResponse(
+  rawMessage: string,
+  status: number = 400,
+  // deep55440 J3: optional headers (e.g. Retry-After on a 429) ride
+  // the response from construction; callers previously had to mutate
+  // response.headers after the fact, and several 429 paths simply
+  // forgot. Default empty keeps every existing call unchanged.
+  headers: Record<string, string> = {}
+): Response {
   const message = withStepUpWebVaultGuidance(rawMessage);
   return jsonResponse(
     {
@@ -265,7 +273,8 @@ export function errorResponse(rawMessage: string, status: number = 400): Respons
         Object: 'error',
       },
     },
-    status
+    status,
+    headers
   );
 }
 

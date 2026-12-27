@@ -24,6 +24,10 @@ lockfile metadata, lockfile sources, global-domain rules, `.gitignore`
 anchors) BEFORE `npm ci`, as
 above and as CI does: it is dependency-free (plain Node), so it can gate
 the install instead of running after dependency code already executed.
+`--lockfile-registry` is its only network mode (it fetches
+`registry.npmjs.org` metadata and fails closed); `--lockfile`,
+`--domains`, `--gitignore` and `--templates-only` are offline, and the
+bare full run includes the registry mode.
 
 ## Before Opening an Issue
 
@@ -104,7 +108,10 @@ Check these files when changing vault item shape or sync behavior:
 Equivalent-domain settings store both client/UI rule state and derived active
 groups. Do not remove `equivalent_domains`, `custom_equivalent_domains`, or
 `excluded_global_equivalent_domains` as duplicates without a migration and
-compatibility plan.
+compatibility plan. Unattended global-domain syncs must stay inside the
+content caps in `.github/CI.md` (`DOMAIN_CHANGE_LIMITS` in
+`scripts/validate-supply-chain.mjs`); a larger upstream change needs a
+human-reviewed local re-run, not a wider cap.
 
 ### Accounts And Passwords
 

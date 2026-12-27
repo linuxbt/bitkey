@@ -264,8 +264,8 @@ test('16: multiple tags/folders/collections are all preserved and counted', () =
     }],
   }));
   const opCipher = onePassword.ciphers[0] as any;
-  assert.deepEqual(onePassword.folders, [{ name: 'Work' }]);
-  assert.deepEqual(onePassword.folderRelationships, [{ key: 0, value: 0 }]);
+  assert.deepEqual(onePassword.folders, [{ name: 'Private' }, { name: 'Work' }]);
+  assert.deepEqual(onePassword.folderRelationships, [{ key: 0, value: 1 }]);
   assert.ok(fieldsOf(opCipher).some((f) => f.name === 'Additional tags' && f.value === 'Finance'));
   assert.ok(fieldsOf(opCipher).some((f) => f.name === 'Additional tags' && f.value === 'Urgent'));
   assert.ok(fieldsOf(opCipher).some((f) => f.name === '1Password vault' && f.value === 'Private'));
@@ -288,7 +288,7 @@ test('16: multiple tags/folders/collections are all preserved and counted', () =
     }],
   }));
   const enpassCipher = enpass.ciphers[0] as any;
-  assert.deepEqual(enpass.folders, [{ name: 'Home' }]);
+  assert.deepEqual(enpass.folders, [{ name: 'Home' }, { name: 'Work' }]);
   assert.ok(fieldsOf(enpassCipher).some((f) => f.name === 'Additional folders' && f.value === 'Work'));
   assert.ok(fieldsOf(enpassCipher).some((f) => f.name === 'Additional folders' && f.value === 'folder id missing-id'));
   assert.equal(enpass.unsupportedSectionCount, 2);

@@ -9,7 +9,7 @@ interface LogCenterPageProps {
   onLoadLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadSettings: () => Promise<AuditLogSettings>;
   onSaveSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings>;
-  onClearLogs: (masterPassword: string, stepUpCode?: string) => Promise<number>;
+  onClearLogs: (masterPassword: string, stepUpCode?: string) => Promise<number | { deleted: number; truncated?: boolean }>;
   stepUpRequired?: boolean;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
   mobileLayout?: boolean;
@@ -322,15 +322,23 @@ export default function LogCenterPage(props: LogCenterPageProps) {
       const stepUpInput = clearStepUpCode;
       setClearPassword('');
       setClearStepUpCode('');
-      await props.onClearLogs(proofInput, stepUpInput);
+      const clearResult = await props.onClearLogs(proofInput, stepUpInput);
+      setClearConfirmOpen(false);
+      setSettingsOpen(false);
+      // deep55440 I2: a batch-capped clear may leave rows behind —
+      // warn and refetch the real state instead of zeroing the list
+      // as if the log were empty.
+      if (typeof clearResult === 'object' && clearResult.truncated) {
+        props.onNotify('warning', t('txt_logs_clear_truncated'));
+        void load(0);
+        return;
+      }
       setLogs([]);
       setTotal(0);
       setHasMore(false);
       setOffset(0);
       setSelectedId(null);
       setMobileDetailOpen(false);
-      setClearConfirmOpen(false);
-      setSettingsOpen(false);
       props.onNotify('success', t('txt_logs_cleared'));
     } catch {
       props.onNotify('error', t('txt_clear_logs_failed'));

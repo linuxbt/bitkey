@@ -165,6 +165,43 @@ function collectionFolderIndexes(
   return indexByCollectionId;
 }
 
+
+// deep55440 E1: a non-empty top-level section this importer does
+// not read (sends, policies, a future export section, ...) used to
+// vanish while the summary reported a clean import. Count and
+// name each such section. NodeWarden attachment records are known
+// here because the import page extracts and mounts them even when
+// the file was fed to the plain Bitwarden source.
+const BITWARDEN_KNOWN_TOP_KEYS = new Set([
+  'encrypted', 'passwordProtected', 'encKeyValidation_DO_NOT_EDIT',
+  'collections', 'folders', 'items', 'salt', 'kdfType',
+  'kdfIterations', 'kdfMemory', 'kdfParallelism', 'data',
+  'nodewardenFormat', 'nodewardenVersion',
+  'nodewardenAttachments', 'nodewardenAttachmentsEnc',
+]);
+
+function unknownTopSections(raw: unknown): Array<{ name: string; count: number }> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const out: Array<{ name: string; count: number }> = [];
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (BITWARDEN_KNOWN_TOP_KEYS.has(key)) continue;
+    let count = 0;
+    if (Array.isArray(value)) {
+      count = value.filter((entry) => entry != null
+        && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)
+        && (typeof entry !== 'string' || entry.trim() !== '')).length;
+    } else if (value && typeof value === 'object') {
+      count = Object.keys(value).length > 0 ? 1 : 0;
+    } else if (typeof value === 'string') {
+      count = value.trim() ? 1 : 0;
+    } else if (typeof value === 'number' || value === true) {
+      count = 1;
+    }
+    if (count > 0) out.push({ name: key, count });
+  }
+  return out;
+}
+
 export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   const parsed = raw as BitwardenJsonInput | null;
   // deep37440: a top-level array is not a Bitwarden export object;
@@ -344,6 +381,8 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     }
   }
 
+  const unknownSections = unknownTopSections(parsed);
+  const unknownSectionCount = unknownSections.reduce((sum, section) => sum + section.count, 0);
   return {
     ciphers,
     folders,
@@ -353,15 +392,17 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     droppedPasskeyCount,
     droppedHistoryCount,
     skippedRelationshipCount,
-    ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount > 0
       ? {
-          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,
+          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount
+            + unknownSectionCount,
           ...(extraCollectionCount > 0 ? { additionalGroupingCount: extraCollectionCount } : {}),
           unsupportedSections: [
             ...(extraCollectionCount > 0
               ? ['additional collections (preserved as custom fields; only the first grouping became a folder)']
               : []),
             ...truncatedSections(droppedFieldCount, droppedUriCount),
+            ...unknownSections.map((section) => section.name),
           ],
         }
       : {}),
@@ -485,6 +526,8 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       folderRelationships.push({ key: keptIndex, value: folderIndex });
     }
   }
+  const unknownSections = unknownTopSections(raw);
+  const unknownSectionCount = unknownSections.reduce((sum, section) => sum + section.count, 0);
   return {
     ciphers,
     folders,
@@ -494,12 +537,14 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     droppedPasskeyCount,
     droppedHistoryCount,
     skippedRelationshipCount,
-    ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount + unknownSectionCount > 0
       ? {
-          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,
+          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount
+            + unknownSectionCount,
           unsupportedSections: [
             ...(extraCollectionCount > 0 ? ['additional collections'] : []),
             ...truncatedSections(droppedFieldCount, droppedUriCount),
+            ...unknownSections.map((section) => section.name),
           ],
         }
       : {}),

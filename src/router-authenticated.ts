@@ -110,7 +110,7 @@ export async function handleAuthenticatedRoute(
   currentUser: User,
   path: string,
   method: string,
-  ctx?: ExecutionContext
+  _ctx?: ExecutionContext
 ): Promise<Response | null> {
   if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
     const blockedAccountPaths = new Set([

@@ -110,17 +110,15 @@ const IMPORT_SOURCE_PARSERS: Record<ImportSourceId, (textRaw: string) => Ciphers
 // Count attachment references in the raw source that the parser cannot
 // carry over, so the import summary can warn instead of silently
 // dropping them. JSON sources are scanned structurally; 1Password 1pif
-// is one JSON object per line; KeePass XML stores entry attachments as
-// <Binary> elements (the <Meta><Binaries> pool alone is not an entry
-// attachment, so only binaries inside entries are counted by requiring
-// a preceding </String> or <Entry> context is too fragile — instead the
-// pool is subtracted).
+// is one JSON object per line. KeePass XML entry binaries are
+// counted by their parser as a named unsupported section instead
+// (deep55440 E9), so they are not counted here.
 function countSourceDroppedAttachments(source: ImportSourceId, textRaw: string): number {
   if (source === 'keepass_xml') {
-    const binaries = (textRaw.match(/<Binary[\s>]/g) || []).length;
-    const poolMatch = textRaw.match(/<Binaries>([\s\S]*?)<\/Binaries>/);
-    const poolBinaries = poolMatch ? (poolMatch[1].match(/<Binary[\s>]/g) || []).length : 0;
-    return Math.max(0, binaries - poolBinaries);
+    // deep55440 E9: entry binaries are already counted and named
+    // by the KeePass parser as an unsupported section; counting
+    // them here too double-warned the same files.
+    return 0;
   }
   if (source === 'onepassword_1pif') {
     let count = 0;
@@ -262,42 +260,47 @@ function countSourceDroppedPasskeysAndHistory(
   return { passkeys, history, deletedObjects: 0 };
 }
 
-// CSV header signatures per source: groups of alternative column names
-// (normalized: lowercase, alphanumerics only); every group must have at
-// least one column present. Without this, selecting the wrong format
-// silently imported garbage rows (empty names/passwords) or reported a
-// misleading empty import. Positional formats with no header row
-// (Ascendo, Enpass, Keeper, LogMeOnce, mSecure) are exempt from the
-// signature check and only rejected when the file plainly carries a
-// different format's header row.
+// CSV header signatures per source: groups of alternative column
+// names in their exact official spelling (the spelling each parser
+// actually reads); every group must have at least one column
+// present. deep55440 E8: matching used to normalize case and
+// punctuation away, so a variant header (Login_Username,
+// login-username, NAME, ...) passed the signature while the parser
+// read none of its columns and imported empty shells as success.
+// Variants now reject loudly with the mismatch message. Without
+// any signature, selecting the wrong format silently imported
+// garbage rows. Positional formats with no header row (Ascendo,
+// Enpass, Keeper, LogMeOnce, mSecure) are exempt from the
+// signature check and only rejected when the file plainly carries
+// a different format's header row.
 const CSV_HEADER_SIGNATURES: Partial<Record<ImportSourceId, string[][]>> = {
-  bitwarden_csv: [['name'], ['loginusername', 'loginpassword', 'loginuri']],
+  bitwarden_csv: [['name'], ['login_username'], ['login_password']],
   chrome: [['name'], ['url'], ['username'], ['password']],
   edge: [['name'], ['url'], ['username'], ['password']],
   brave: [['name'], ['url'], ['username'], ['password']],
   opera: [['name'], ['url'], ['username'], ['password']],
   vivaldi: [['name'], ['url'], ['username'], ['password']],
   arc_csv: [['url'], ['username'], ['password']],
-  firefox_csv: [['url', 'hostname'], ['username'], ['password'], ['httprealm', 'formactionorigin', 'guid', 'timecreated', 'timelastused', 'timepasswordchanged']],
-  safari_csv: [['title'], ['url'], ['username'], ['password']],
-  lastpass: [['url'], ['username'], ['password'], ['name'], ['grouping', 'extra', 'fav']],
-  keepass_csv: [['account'], ['loginname'], ['password']],
-  keepassx_csv: [['title'], ['username'], ['password'], ['url']],
-  onepassword_mac_csv: [['title'], ['uuid', 'type', 'notesplain', 'ainfo']],
-  onepassword_win_csv: [['title'], ['uuid', 'type', 'notesplain', 'ainfo', 'tags']],
-  avira_csv: [['name'], ['website'], ['username', 'secondaryusername'], ['password']],
+  firefox_csv: [['url'], ['username'], ['password'], ['httpRealm', 'formActionOrigin', 'guid', 'timeCreated', 'timeLastUsed', 'timePasswordChanged']],
+  safari_csv: [['Title'], ['URL', 'Url'], ['Username'], ['Password']],
+  lastpass: [['url'], ['username'], ['password'], ['name'], ['extra'], ['grouping'], ['fav']],
+  keepass_csv: [['Account'], ['Login Name'], ['Password']],
+  keepassx_csv: [['Title'], ['Username'], ['Password'], ['URL']],
+  onepassword_mac_csv: [['title', 'Title'], ['uuid', 'type', 'notesPlain', 'ainfo']],
+  onepassword_win_csv: [['title', 'Title'], ['uuid', 'type', 'notesPlain', 'ainfo', 'tags', 'Tags']],
+  avira_csv: [['name'], ['website'], ['username', 'secondary_username'], ['password']],
   avast_csv: [['name'], ['web'], ['login'], ['password']],
   blackberry_csv: [['name'], ['username'], ['password'], ['grouping', 'fav', 'extra']],
   blur_csv: [['label', 'domain'], ['password'], ['email', 'username']],
-  buttercup_csv: [['title'], ['username'], ['password'], ['groupname', 'groupid', 'type']],
-  codebook_csv: [['entry'], ['username', 'email'], ['password'], ['category', 'website']],
-  encryptr_csv: [['label'], ['entrytype']],
-  myki_csv: [['nickname'], ['additionalinfo']],
-  netwrix_csv: [['beschreibung'], ['benutzername'], ['passwort']],
-  roboform_csv: [['name'], ['login'], ['pwd', 'password'], ['url']],
-  zohovault_csv: [['passwordname', 'secretname']],
+  buttercup_csv: [['title'], ['username'], ['password'], ['!group_name'], ['!type']],
+  codebook_csv: [['Entry'], ['Username', 'Email'], ['Password'], ['Category', 'Website']],
+  encryptr_csv: [['Label'], ['Entry Type']],
+  myki_csv: [['nickname'], ['additionalInfo']],
+  netwrix_csv: [['Beschreibung'], ['Benutzername'], ['Passwort']],
+  roboform_csv: [['Name'], ['Login'], ['Pwd', 'Password'], ['Url', 'URL']],
+  zohovault_csv: [['Password Name', 'Secret Name']],
   nordpass_csv: [['type'], ['name'], ['password']],
-  meldium_csv: [['displayname'], ['username'], ['password'], ['url']],
+  meldium_csv: [['DisplayName'], ['UserName'], ['Password'], ['Url']],
 };
 
 const POSITIONAL_CSV_SOURCES: ReadonlySet<ImportSourceId> = new Set([
@@ -313,6 +316,14 @@ function assertCsvHeaderMatchesSource(source: ImportSourceId, textRaw: string): 
   const isDashlane = source === 'dashlane_csv';
   if (!signature && !isDashlane && !POSITIONAL_CSV_SOURCES.has(source)) return;
   const firstRow = parseCsvRows(textRaw)[0] || [];
+  // Exact header spellings (trimmed, BOM stripped) for the
+  // acceptance signatures above; normalized forms only for the
+  // positional foreign-header rejection, where catching more
+  // variants is the safe direction.
+  const exactHeaders = firstRow
+    .map((cell, index) => (index === 0 ? cell.replace(/^\uFEFF/, '') : cell).trim())
+    .filter(Boolean);
+  const exactHeaderSet = new Set(exactHeaders);
   const headers = firstRow.map(normalizeCsvHeader).filter(Boolean);
   const headerSet = new Set(headers);
   const formatLabel = IMPORT_SOURCES.find((item) => item.id === source)?.label || source;
@@ -320,20 +331,21 @@ function assertCsvHeaderMatchesSource(source: ImportSourceId, textRaw: string): 
     throw new Error(t('txt_import_csv_header_mismatch', {
       format: formatLabel,
       expected,
-      found: headers.slice(0, 8).join(', ') || '-',
+      found: exactHeaders.slice(0, 8).join(', ') || '-',
     }));
   };
 
   if (isDashlane) {
     // Dashlane CSV is two shapes distinguished by the leading columns:
     // credentials (username,title,password,...) or notes (title,note).
-    const credentials = headers[0] === 'username' && headerSet.has('title') && headerSet.has('password');
-    const notes = headers[0] === 'title' && headers[1] === 'note';
+    const credentials = exactHeaders[0] === 'username'
+      && exactHeaderSet.has('title') && exactHeaderSet.has('password');
+    const notes = exactHeaders[0] === 'title' && exactHeaders[1] === 'note';
     if (!credentials && !notes) mismatch('username, title, password / title, note');
     return;
   }
   if (signature) {
-    const missing = signature.filter((group) => !group.some((name) => headerSet.has(name)));
+    const missing = signature.filter((group) => !group.some((name) => exactHeaderSet.has(name)));
     if (missing.length) {
       mismatch(signature.map((group) => group[0]).join(', '));
     }
@@ -674,9 +686,17 @@ export function dedupeImportPayload(
   if (!duplicateCount) return { payload, duplicateCount: 0, indexMap };
   const relationships: Array<{ key: number; value: number }> = [];
   const relationshipKeys = new Set<number>();
+  // deep55440 E9: relationships discarded by dedupe (an invalid
+  // key, or a second folder attribution for a kept cipher whose
+  // duplicate carried a different folder) are counted for the
+  // summary instead of vanishing.
+  let discardedRelationshipCount = 0;
   for (const rel of payload.folderRelationships || []) {
     const mapped = indexMap.get(rel.key);
-    if (mapped === undefined || relationshipKeys.has(mapped)) continue;
+    if (mapped === undefined || relationshipKeys.has(mapped)) {
+      discardedRelationshipCount += 1;
+      continue;
+    }
     relationshipKeys.add(mapped);
     relationships.push({ key: mapped, value: rel.value });
   }
@@ -685,6 +705,12 @@ export function dedupeImportPayload(
       ...payload,
       ciphers: keptIndexes.map((i) => payload.ciphers[i]),
       folderRelationships: relationships,
+      ...(discardedRelationshipCount > 0
+        ? {
+            skippedRelationshipCount:
+              (payload.skippedRelationshipCount || 0) + discardedRelationshipCount,
+          }
+        : {}),
     },
     duplicateCount,
     indexMap,

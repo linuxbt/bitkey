@@ -155,7 +155,15 @@ export default function PasswordGeneratorPage() {
           </div>
           {settings.mode === 'sshKey' ? (
             <SshKeyOutput value={sshKey} loading={sshKeyLoading} error={sshKeyError} comment={settings.sshKey.comment} />
-          ) : <output className={`generator-value ${generated ? '' : 'empty'}`} aria-label={t('txt_generated_value')}>{generated || t('txt_generator_email_required_hint')}</output>}
+          ) : (
+            // deep55440 F10: aria-label on <output> replaced the
+            // generated value as its accessible name, so the value
+            // itself was unreachable; and output's implicit
+            // status/live role auto-announced every regenerated
+            // secret. The value is the content now, not live, and
+            // focusable so keyboard users can select/copy it.
+            <output className={`generator-value ${generated ? '' : 'empty'}`} aria-live="off" tabIndex={0}>{generated || t('txt_generator_email_required_hint')}</output>
+          )}
           {settings.mode !== 'sshKey' && <div className="generator-meta-row">
             {strength > 0 ? (
               <>
@@ -169,7 +177,7 @@ export default function PasswordGeneratorPage() {
           </div>}
           {customWordsTooFew && <p className="generator-options-note" role="alert">{t('txt_generator_custom_words_too_few')}</p>}
           <div className="actions generator-actions">
-            <button type="button" className="btn btn-primary" disabled={sshKeyLoading || customWordsTooFew} onClick={regenerate}>{sshKeyLoading ? <LoaderCircle size={16} className="btn-icon generator-spinner" /> : <RefreshCw size={16} className="btn-icon" />}{t('txt_regenerate')}</button>
+            <button type="button" className="btn btn-primary" disabled={sshKeyLoading || customWordsTooFew} aria-busy={sshKeyLoading} onClick={regenerate}>{sshKeyLoading ? <LoaderCircle size={16} className="btn-icon generator-spinner" /> : <RefreshCw size={16} className="btn-icon" />}{t('txt_regenerate')}</button>
             <button type="button" className="btn btn-secondary" disabled={sshKeyLoading || (settings.mode === 'sshKey' && !sshKey) || !generated || customWordsTooFew} onClick={() => void copy()}><Copy size={16} className="btn-icon" />{copied ? t('txt_copied') : settings.mode === 'sshKey' ? t('txt_generator_copy_public_key') : t('txt_copy')}</button>
           </div>
           <p className="generator-security-note"><Check size={15} />{t(settings.mode === 'sshKey' ? 'txt_generator_ssh_security_note' : 'txt_generator_security_note')}</p>

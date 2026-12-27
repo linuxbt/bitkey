@@ -1,5 +1,6 @@
 import { Env, User } from '../types';
 import { StorageService, primaryConsistentDb } from '../services/storage';
+import { normalizeRevisionDate } from '../services/storage-revision-repo';
 import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
@@ -48,7 +49,13 @@ const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 // Password hints are non-secret reminders; never treat them as recovery secrets.
 function looksLikeXaesEncString(value: string): boolean {
   // deep43440 H2: canonical base64 segment, not just the charset.
-  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value) && isCanonicalEncString(value);
+  // deep55440 H8: minimum length 98 — every caller validates an
+  // encryptedPrivateKey (registration, POST /api/accounts/keys,
+  // password change), and a real wrapped RSA private key is far
+  // longer; a short 7.<base64> stub is not key material and must
+  // not be stored as the account private key.
+  return value.length >= 98
+    && /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value) && isCanonicalEncString(value);
 }
 
 function looksLikeWrappedUserKey(value: string): boolean {
@@ -2576,9 +2583,12 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
 
   const recoverAttemptCheck = await rateLimit.checkLoginAttempt(recoverLimitKey);
   if (!recoverAttemptCheck.allowed) {
+    // deep55440 J3: 429s carry Retry-After (seconds), like the
+    // identity endpoint; the message alone is not machine-readable.
     return errorResponse(
       `Too many failed recovery attempts. Try again in ${Math.ceil((recoverAttemptCheck.retryAfterSeconds || 60) / 60)} minutes.`,
-      429
+      429,
+      { 'Retry-After': String(Math.ceil(recoverAttemptCheck.retryAfterSeconds || 60)) }
     );
   }
 
@@ -2594,7 +2604,8 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     await rateLimit.refundLoginReservation(recoverAttemptCheck.reservationKey);
     return errorResponse(
       `Too many failed recovery attempts. Try again in ${Math.ceil((accountCheck.retryAfterSeconds || 60) / 60)} minutes.`,
-      429
+      429,
+      { 'Retry-After': String(Math.ceil(accountCheck.retryAfterSeconds || 60)) }
     );
   }
   const user = await storage.getUser(email);
@@ -2701,8 +2712,11 @@ export async function handleGetRevisionDate(request: Request, env: Env, userId: 
   const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.getRevisionDate(userId);
 
-  // Return as milliseconds timestamp (Bitwarden format)
-  const timestamp = new Date(revisionDate).getTime();
+  // Return as milliseconds timestamp (Bitwarden format).
+  // deep55440 B3/J1: same normalization as /api/sync — a garbage/
+  // epoch/far-future stored revision must not stamp 0/NaN or a
+  // pinned-future time here while sync reports something else.
+  const timestamp = new Date(normalizeRevisionDate(revisionDate)).getTime();
   return jsonResponse(timestamp);
 }
 

@@ -1,3 +1,32 @@
+// deep55440 B3/J1: the one revision-date normalization shared by
+// /api/sync (revisionStamp) and /api/accounts/revision-date. A
+// garbage/epoch/far-future stored revision must not produce a 0 or
+// pinned-future stamp (clients then believe themselves current
+// forever, or the Web Vault legitimizes a stale snapshot);
+// normalize epoch/ISO, else fall back to now so the client
+// resyncs. Epoch stamps are seconds or milliseconds, number or
+// digit string (the legacy shapes epochDateMs accepts for cipher
+// dates); other pure-digit strings are not dates.
+export function normalizeRevisionDate(value: unknown): string {
+  let epochMs: number | null = null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value >= 1e12 && value < 1e14) epochMs = Math.trunc(value);
+    else if (value >= 1e9 && value < 1e11) epochMs = Math.trunc(value) * 1000;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{13}$/.test(trimmed)) epochMs = Number(trimmed);
+    else if (/^\d{10}$/.test(trimmed)) epochMs = Number(trimmed) * 1000;
+  }
+  const parsed = epochMs ?? (typeof value === 'string' && !/^\d+$/.test(value.trim())
+    ? Date.parse(value)
+    : NaN);
+  if (!Number.isFinite(parsed) || parsed <= 0
+    || parsed > Date.now() + 5 * 60 * 1000) {
+    return new Date().toISOString();
+  }
+  return new Date(parsed).toISOString();
+}
+
 export async function getRevisionDate(db: D1Database, userId: string): Promise<string> {
   const row = await db
     .prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?')

@@ -87,11 +87,11 @@ test('F6 menu selection returns focus to the trigger (create excepted)', () => {
 
 test('F7 list checkbox labels and aria-current on selected rows', () => {
   const panel = read('webapp/src/components/vault/VaultListPanel.tsx');
-  assert.match(panel, /aria-label=\{props\.cipher\.decName \|\| t\('txt_no_name'\)\}/);
-  assert.match(panel, /aria-current=\{props\.selected \? 'true' : undefined\}/);
+  assert.match(panel, /aria-label=\{t\('txt_select_device_name', \{ name: props\.cipher\.decName \|\| t\('txt_no_name'\) \}\)\}/);
+  assert.match(panel, /<button type=\"button\" className=\"row-main\" aria-current=\{props\.selected \? 'true' : undefined\}/);
   const sends = read('webapp/src/components/SendsPage.tsx');
   assert.match(sends, /aria-current=/);
-  assert.match(sends, /aria-label=\{send\.decName \|\| t\('txt_no_name'\)\}/);
+  assert.match(sends, /aria-label=\{t\('txt_select_device_name', \{ name: send\.decName \|\| t\('txt_no_name'\) \}\)\}/);
 });
 
 test('F8 ancestorRequiresClick covers http ancestors too', async () => {

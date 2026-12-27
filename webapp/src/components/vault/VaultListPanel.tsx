@@ -121,7 +121,6 @@ const CipherListItem = memo(function CipherListItem(props: CipherListItemProps) 
   const duplicateGroupHue = props.duplicateGroupIndex === null ? null : (props.duplicateGroupIndex * 137.508) % 360;
   return (
     <div
-      aria-current={props.selected ? 'true' : undefined}
       className={`list-item ${props.selected ? 'active' : ''} ${duplicateGroupHue === null ? '' : 'duplicate-group-item'}`}
       style={duplicateGroupHue === null ? undefined : { '--duplicate-group-hue': `${duplicateGroupHue}deg` }}
       onClick={(event) => {
@@ -133,12 +132,15 @@ const CipherListItem = memo(function CipherListItem(props: CipherListItemProps) 
       <input
         type="checkbox"
         className="row-check"
-        aria-label={props.cipher.decName || t('txt_no_name')}
+        aria-label={t('txt_select_device_name', { name: props.cipher.decName || t('txt_no_name') })}
         checked={props.checked}
         onClick={(event) => event.stopPropagation()}
         onInput={(e) => props.onToggleSelected(props.cipher.id, (e.currentTarget as HTMLInputElement).checked)}
       />
-      <button type="button" className="row-main" onClick={() => props.onSelectCipher(props.cipher.id)}>
+      {/* deep55440 F10: aria-current belongs on the interactive row
+          button; on the plain wrapper div it had no role and was
+          ignored by assistive tech. */}
+      <button type="button" className="row-main" aria-current={props.selected ? 'true' : undefined} onClick={() => props.onSelectCipher(props.cipher.id)}>
         <div className={`list-icon-wrap ${Number(props.cipher.type || 1) === 3 ? 'card-list-icon-wrap' : ''}`}>
           <VaultListIcon cipher={props.cipher} />
         </div>

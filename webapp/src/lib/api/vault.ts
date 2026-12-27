@@ -570,7 +570,7 @@ interface AttachmentDecryptCandidate {
 }
 
 async function uploadRepairedAttachmentBlob(
-  authedFetch: AuthedFetch,
+  _authedFetch: AuthedFetch,
   session: SessionState,
   cipherId: string,
   attachmentId: string,

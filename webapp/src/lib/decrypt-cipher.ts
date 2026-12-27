@@ -23,7 +23,14 @@ async function mapWithConcurrency<T, R>(
       results[index] = await worker(values[index]);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, run));
+  // deep55440 H4: settle every lane before returning/throwing —
+  // the caller wipes item-key material in a finally, and a lane
+  // still decrypting must never read wiped keys.
+  const settled = await Promise.allSettled(
+    Array.from({ length: Math.min(limit, values.length) }, run));
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') throw outcome.reason;
+  }
   return results;
 }
 
@@ -128,6 +135,29 @@ async function decryptSingleCipherOnce(
     return { ...cipher, unresolved: true };
   }
 
+  try {
+    return await decryptSingleCipherFields(
+      cipher, itemEnc, itemMac, userEnc, userMac, usesItemKey);
+  } finally {
+    // deep55440 H4: wipe the unwrapped item key once every field
+    // (including the concurrent nested lanes, which settle before
+    // throwing) is done. When there is no item key, itemEnc/itemMac
+    // alias the caller's user key — never wipe those.
+    if (usesItemKey) {
+      if (itemEnc !== userEnc) itemEnc.fill(0);
+      if (itemMac !== userMac) itemMac.fill(0);
+    }
+  }
+}
+
+async function decryptSingleCipherFields(
+  cipher: Cipher,
+  itemEnc: Uint8Array,
+  itemMac: Uint8Array,
+  userEnc: Uint8Array,
+  userMac: Uint8Array,
+  usesItemKey: boolean,
+): Promise<Cipher> {
   const canFallbackToUserKey = usesItemKey;
   let hasDecryptionFailure = false;
   const onDecryptError = () => { hasDecryptionFailure = true; };

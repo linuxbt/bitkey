@@ -136,10 +136,10 @@ export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: A
   };
 }
 
-export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<number> {
+export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<{ deleted: number; truncated: boolean }> {
   const resp = await authedFetch('/api/admin/logs', { method: 'DELETE',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash, ...stepUp }) });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_clear_audit_logs_failed')));
-  const body = await parseJson<{ deleted?: number }>(resp);
-  return Number(body?.deleted || 0);
+  const body = await parseJson<{ deleted?: number; truncated?: boolean }>(resp);
+  return { deleted: Number(body?.deleted || 0), truncated: body?.truncated === true };
 }

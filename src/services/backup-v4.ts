@@ -1648,7 +1648,13 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
   }
   try {
     const signer = await loadAuthenticatedSigner(env, row);
-    return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
+    try {
+      return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
+    } finally {
+      // deep55440 D-L1: this read only needs the public key; the
+      // unsealed legacy signer private key must not linger.
+      signer.privateKey.fill(0);
+    }
   } catch {
     console.warn('Ignoring unauthenticated legacy backup signer row (proof failed); pin the signer key or reset it', { keyId });
     return null;

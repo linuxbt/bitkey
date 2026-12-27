@@ -123,7 +123,7 @@ export async function handleGetFolders(request: Request, env: Env, userId: strin
 }
 
 // GET /api/folders/:id
-export async function handleGetFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+export async function handleGetFolder(_request: Request, env: Env, userId: string, id: string): Promise<Response> {
   // deep31440: folder reads/writes anchor to the primary, like
   // sync/cipher update — a lagging replica handed back stale
   // folder lists and made rename CAS fail against a version the
@@ -165,7 +165,6 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   // folder lists and made rename CAS fail against a version the
   // client had just synced.
   const db = primaryConsistentDb(env.DB);
-  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { name?: unknown; Name?: unknown };
   try {

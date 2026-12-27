@@ -470,7 +470,7 @@ async function postToPushRelay(env: Env, path: string, body?: unknown, retried40
   return true;
 }
 
-function mobilePayloadFromSignalR(updateType: number, userId: string, revisionDate: string, payload: Record<string, unknown> | null | undefined): Record<string, unknown> {
+function mobilePayloadFromSignalR(_updateType: number, userId: string, revisionDate: string, payload: Record<string, unknown> | null | undefined): Record<string, unknown> {
   const source = payload || {};
   const id = source.Id ?? source.id;
   const organizationId = source.OrganizationId ?? source.organizationId ?? null;

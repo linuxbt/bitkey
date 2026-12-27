@@ -223,7 +223,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-26-deep31440'; // deep31440: claimed-attachment timestamp backfill IN (1,2), vault-usage reconcile REPLACE-then-stale-delete; existing DBs must rerun schema
+const STORAGE_SCHEMA_VERSION = '2026-12-27-deep55440'; // deep55440: instance_users_insert existing-id exemption + insane rate-limit counter repair; existing DBs must rerun schema so the DROP+CREATE trigger pair replaces the old trigger body
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
@@ -254,7 +254,6 @@ export class StorageService {
   private static readonly ATTACHMENT_TOKEN_CLEANUP_INTERVAL_MS = LIMITS.cleanup.attachmentTokenCleanupIntervalMs;
   private static readonly TOTP_REPLAY_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
   private static readonly TOTP_REPLAY_MARKER_TTL_MS = 5 * 60 * 1000;
-  private static readonly PERIODIC_CLEANUP_PROBABILITY = LIMITS.cleanup.cleanupProbability;
 
   constructor(private db: D1Database, private accountEncryptionKey?: string) {}
 
@@ -304,7 +303,7 @@ export class StorageService {
       // version, required tables, and the columns the login /
       // rate-limit paths select unconditionally.
       const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult,
-        triggerResult, singletonResult, counterResult, uniqueIndexResult] =
+        triggerResult, singletonResult, counterResult, uniqueIndexResult, vaultUsageResult] =
         await this.batchStatements([
           db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
           db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
@@ -325,7 +324,12 @@ export class StorageService {
           db.prepare(
             'SELECT typeof(id) AS id_type, typeof(bytes) AS bytes_type, bytes, ' +
             'typeof(objects) AS objects_type, objects FROM instance_file_usage WHERE id = 1'),
-          db.prepare("SELECT name FROM rate_limit_counters WHERE name IN ('login', 'strict')"),
+          // deep55440 J6: counter rows must also carry sane values
+          // (see the vault-usage probe below); presence alone left
+          // a text/negative row_count current forever.
+          db.prepare(
+            "SELECT name, typeof(row_count) AS row_count_type, row_count " +
+            "FROM rate_limit_counters WHERE name IN ('login', 'strict')"),
           // deep49440 G7: the two unique indexes the schema ensure
           // treats as critical (refresh-token family singularity,
           // WebAuthn credential-id singularity) — a dropped or
@@ -335,6 +339,22 @@ export class StorageService {
           db.prepare(
             "SELECT name, sql FROM sqlite_master WHERE type = 'index' " +
             "AND name IN ('idx_refresh_tokens_family', 'idx_webauthn_credentials_credential_id')"),
+          // deep55440 J6: per-user vault-usage counters must carry
+          // sane values too — a text/negative/fractional counter
+          // (legacy drift, partial restore) left the version
+          // current while quota triggers read garbage. Failing the
+          // probe reruns the schema ensure, whose reconcile
+          // rewrites every counter from the real vault rows and
+          // deletes stale ones. Count-only probe: one aggregate,
+          // no rows shipped.
+          db.prepare(
+            'SELECT COUNT(*) AS bad FROM user_vault_usage WHERE ' +
+            "typeof(user_id) <> 'text' " +
+            "OR typeof(bytes) <> 'integer' OR bytes < 0 " +
+            "OR typeof(cipher_rows) <> 'integer' OR cipher_rows < 0 " +
+            "OR typeof(folder_rows) <> 'integer' OR folder_rows < 0 " +
+            "OR typeof(send_rows) <> 'integer' OR send_rows < 0 " +
+            "OR typeof(domain_rows) <> 'integer' OR domain_rows < 0"),
         ], db);
       const versionRow = versionResult.results?.[0] ?? null;
       const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
@@ -346,6 +366,14 @@ export class StorageService {
       const webauthnColumns = columnNames(webauthnResult);
       const foundTriggers = new Set((triggerResult.results || []).map((row: any) => row.name));
       const foundCounters = new Set((counterResult.results || []).map((row: any) => row.name));
+      // deep55440 J6: both counters present AND integer >= 0. The
+      // ensure rerun repairs an insane row from the live table
+      // count (storage-quota.ts) and seeds a missing one.
+      const countersSane = foundCounters.has('login') && foundCounters.has('strict')
+        && (counterResult.results || []).every((row: any) =>
+          row.row_count_type === 'integer'
+          && Number.isFinite(Number(row.row_count)) && Number(row.row_count) >= 0);
+      const vaultUsageSane = Number((vaultUsageResult.results || [])[0]?.bad ?? 1) === 0;
       const uniqueIndexes = new Map<string, string>((uniqueIndexResult.results || [])
         .map((row: any) => [row.name, String(row.sql || '')]));
       const singleton = (singletonResult.results || [])[0] as any;
@@ -364,7 +392,8 @@ export class StorageService {
         && singletonSane
         && ['idx_refresh_tokens_family', 'idx_webauthn_credentials_credential_id']
           .every((name) => /^create unique index\b/i.test(uniqueIndexes.get(name) || ''))
-        && foundCounters.has('login') && foundCounters.has('strict');
+        && countersSane
+        && vaultUsageSane;
       return [schemaVersion, hasRequiredTables];
     } catch {
       return [null, false];

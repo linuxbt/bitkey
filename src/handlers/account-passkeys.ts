@@ -224,9 +224,30 @@ function readPrfKeySet(body: Record<string, any>) {
       !isCanonicalEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
-  const mlkemEncryptedUserKey = body.mlkemEncryptedUserKey ?? null;
+  let mlkemEncryptedUserKey = body.mlkemEncryptedUserKey ?? null;
   if (mlkemEncryptedUserKey !== null && mlkemBlobVersion(mlkemEncryptedUserKey) === null) {
     throw new Error('Invalid ML-KEM encrypted user key');
+  }
+  if (mlkemEncryptedUserKey !== null) {
+    // deep55440 H1: store the canonical spelling only — re-serialize
+    // the exact validated field set in producer order. Duplicate
+    // JSON keys (last-wins under JSON.parse), key reordering,
+    // whitespace and \uXXXX escapes in the submitted blob can no
+    // longer smuggle a second spelling of the same key material
+    // past verbatim equality/dedupe checks; what is stored is
+    // byte-identical to what the real producer writes.
+    const blob = JSON.parse(mlkemEncryptedUserKey) as Record<string, unknown>;
+    mlkemEncryptedUserKey = JSON.stringify({
+      v: blob.v,
+      kem: blob.kem,
+      mlkemCt: blob.mlkemCt,
+      ecdhCt: blob.ecdhCt,
+      mlkemPk: blob.mlkemPk,
+      ecdhPk: blob.ecdhPk,
+      ecdhEncryptedPrivateKey: blob.ecdhEncryptedPrivateKey,
+      userKey: blob.userKey,
+      userKeyLabel: blob.userKeyLabel,
+    });
   }
   const encryptedUserKey = String(body.encryptedUserKey || '').trim() || null;
   const encryptedPublicKey = String(body.encryptedPublicKey || '').trim() || null;
@@ -285,6 +306,18 @@ function readPrfKeySet(body: Record<string, any>) {
   };
 }
 
+// deep55440 J3: challenge-cap 429s carry Retry-After. In-flight
+// challenges expire within their scope TTL (5-17 min) and the cap
+// evicts oldest-first, so a short conservative hint is honest.
+// (errorResponse grows an optional-headers parameter in batch7;
+// setting the header on the built response is equivalent today.)
+function challengeTooManyResponse(): Response {
+  const response = errorResponse(
+    'Too many passkey challenges in flight. Try again shortly.', 429);
+  response.headers.set('Retry-After', '60');
+  return response;
+}
+
 async function saveChallenge(
   storage: StorageService,
   scope: AccountPasskeyChallengeScope,
@@ -304,6 +337,25 @@ async function saveChallenge(
   });
 }
 
+// deep55440 J2: a login-passkey create / key-set update changes
+// what sync must carry (PRF decryption options), so bump the user
+// revision or cached sync bodies keep serving the old key set.
+// The credential write already committed; a bump failure warns
+// instead of reporting the committed change as failed.
+async function bumpRevisionAfterLoginPasskeyChange(
+  storage: StorageService,
+  userId: string
+): Promise<void> {
+  try {
+    await storage.updateRevisionDate(userId);
+  } catch (error) {
+    console.warn('Login passkey change committed but revision bump failed', {
+      userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function handleGetAccountPasskeyAssertionOptions(request: Request, env: Env): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const { rpId } = getAccountPasskeyRpConfig(request, env);
@@ -314,7 +366,7 @@ export async function handleGetAccountPasskeyAssertionOptions(request: Request, 
     timeout: 60000,
   });
   if (!await saveChallenge(storage, 'Authentication', options.challenge, null)) {
-    return errorResponse('Too many passkey challenges in flight. Try again shortly.', 429);
+    return challengeTooManyResponse();
   }
   const token = await createAccountPasskeyToken(env, {
     scope: 'Authentication',
@@ -410,7 +462,7 @@ export async function assertAccountPasskeyCredential(
   return { user, credential };
 }
 
-export async function handleGetAccountPasskeyCredentials(request: Request, env: Env, userId: string): Promise<Response> {
+export async function handleGetAccountPasskeyCredentials(_request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
   const data = credentials.map(credential => accountPasskeyCredentialToResponse(credential));
@@ -569,7 +621,7 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     },
   });
   if (!await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user, env.JWT_SECRET))) {
-    return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
+    return attachRotatedRecoveryCode(challengeTooManyResponse(), stepUpResult);
   }
   return attachRotatedRecoveryCode(jsonResponse(options), stepUpResult);
 }
@@ -870,7 +922,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
     };
     stage = 'save_challenge';
     if (!await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user, env.JWT_SECRET))) {
-      return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
+      return attachRotatedRecoveryCode(challengeTooManyResponse(), stepUpResult);
     }
     stage = 'create_token';
     const token = await createAccountPasskeyToken(env, {
@@ -913,7 +965,7 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
     timeout: 60000,
   });
   if (!await saveChallenge(storage, 'UpdateKeySet', options.challenge, userId)) {
-    return errorResponse('Too many passkey challenges in flight. Try again shortly.', 429);
+    return challengeTooManyResponse();
   }
   const token = await createAccountPasskeyToken(env, {
     scope: 'UpdateKeySet',
@@ -1055,6 +1107,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     return attachRotatedRecoveryCode(
       errorResponse('Maximum passkey count reached', 400), stepUpResult);
   }
+  await bumpRevisionAfterLoginPasskeyChange(storage, userId);
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
     action: 'account.passkey.create',
@@ -1134,6 +1187,7 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
   );
   if (!updated) return errorResponse('Passkey was changed concurrently; retry', 409);
 
+  await bumpRevisionAfterLoginPasskeyChange(storage, userId);
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
     action: 'account.passkey.encryption.enable',

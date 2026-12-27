@@ -69,7 +69,7 @@ import {
   uploadBackupArchive,
 } from '../services/backup-uploader';
 import { assertBackupInnerKeyDecryptable } from '../services/backup-inner-crypto';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { getBlobObject, blobObjectExists } from '../services/blob-store';
@@ -3671,7 +3671,13 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     // burn the code. The authoritative stash CAS + quota consume
     // still run after step-up; the peek only refuses early.
     {
-      const existingStash = await storage.getConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY);
+      // deep55440 J3: peek reads anchor to the primary — a lagging
+      // replica missing the stash or the exhausted quota row let the
+      // single-use step-up proof burn before the authoritative
+      // CAS/consume refused deterministically.
+      const peekStorage = new StorageService(
+        primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
+      const existingStash = await peekStorage.getConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY);
       if (existingStash) {
         let stashExpiresAt = NaN;
         try {
@@ -3684,14 +3690,19 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
             409);
         }
       }
-      const windowStart = Math.floor(Date.now() / 1000) - (Math.floor(Date.now() / 1000) % 86400);
-      const quotaRow = await env.DB
+      const nowSec = Math.floor(Date.now() / 1000);
+      const windowStart = nowSec - (nowSec % 86400);
+      const quotaRow = await primaryConsistentDb(env.DB)
         .prepare('SELECT count FROM rate_limit_buckets WHERE bucket_key = ? LIMIT 1')
         .bind(`instance:restores:${windowStart}`)
         .first<{ count: number }>()
         .catch(() => null);
       if (quotaRow && Number(quotaRow.count || 0) >= LIMITS.instanceDaily.restores) {
-        return errorResponse('Daily instance quota exceeded (restores)', 429);
+        // deep55440 J3: the peek 429 carries Retry-After to the
+        // daily window end, like the authoritative consume path.
+        return errorResponse('Daily instance quota exceeded (restores)', 429, {
+          'Retry-After': String(Math.max(1, windowStart + 86400 - nowSec)),
+        });
       }
     }
     const stepUpError = await requireStepUpProof(
@@ -4436,7 +4447,7 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
   }
 }
 
-export async function handleGetBackupPublicKeyExport(request: Request, env: Env, actorUser: User): Promise<Response> {
+export async function handleGetBackupPublicKeyExport(_request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
@@ -4448,7 +4459,7 @@ export async function handleGetBackupPublicKeyExport(request: Request, env: Env,
   }
 }
 
-export async function handleGetBackupSignerPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+export async function handleGetBackupSignerPublicKey(_request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
@@ -4465,7 +4476,7 @@ export async function handleGetBackupSignerPublicKey(request: Request, env: Env,
   }
 }
 
-export async function handleListTrustedBackupSignerKeys(request: Request, env: Env, actorUser: User): Promise<Response> {
+export async function handleListTrustedBackupSignerKeys(_request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
   try {
     const { listTrustedBackupSignerKeys } = await import('../services/backup-v4');

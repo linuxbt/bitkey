@@ -26,7 +26,7 @@ import {
   looksLikeCipherString,
   summarizeImportResult,
 } from '@/lib/app-support';
-import { buildSendShareKey, bulkDeleteSends, createSend, deleteSend, removeSendPassword, sendAccessWidened, sendDeletionMovedEarlier, updateSend } from '@/lib/api/send';
+import { buildSendShareKey, bulkDeleteSends, createSend, deleteSend, removeSendPassword, resolveSendDeletionIso, resolveSendExpirationIso, sendAccessWidened, sendDeletionMovedEarlier, updateSend } from '@/lib/api/send';
 import {
   archiveCipher,
   buildCipherImportPayload,
@@ -68,6 +68,62 @@ import { assessFreshVaultSnapshotForExport, assessVaultExportReadiness } from '@
 import type { Cipher, Folder as VaultFolder, Profile, Send, SendDraft, SessionState, VaultDraft } from '@/lib/types';
 
 type Notify = (type: 'success' | 'error' | 'warning', text: string) => void;
+
+// deep55440 C1: the two-request edit (remove password first, then
+// update) must not discover a draft the update would refuse only
+// after the password is already gone. This mirrors the update
+// payload's own pre-flight checks (api/send updateSend) and the
+// server rules it would hit (future deletion within the window,
+// expiration not past/after deletion, access-count range, type
+// fixed), so an invalid draft fails before anything changes. An
+// untouched deletion/expiration echoes the stored date and keeps
+// its exemption. This is mitigation, not atomicity: a server-side
+// failure after removal is reported as such by the caller.
+export function validateSendDraftBeforePasswordRemoval(send: Send, draft: SendDraft): void {
+  if (!send.key) throw new Error('Send key unavailable');
+  if (!String(draft.name || '').trim()) throw new Error('Send name is required');
+  const storedType = send.type === 1 ? 'file' : 'text';
+  if (draft.type !== storedType) throw new Error("Sends can't change type");
+  if (draft.type === 'file' && draft.file) {
+    throw new Error('Updating file content is not supported yet');
+  }
+  if (draft.type === 'text' && !String(draft.text || '').length) {
+    throw new Error('Send text is required');
+  }
+  const deletionIso = resolveSendDeletionIso(send, draft);
+  const expirationIso = resolveSendExpirationIso(send, draft);
+  const deletionMs = Date.parse(deletionIso);
+  if (deletionIso !== send.deletionDate) {
+    if (!Number.isFinite(deletionMs) || deletionMs <= Date.now()) {
+      throw new Error('Invalid deletion days');
+    }
+    if (deletionMs > Date.now() + 31 * 24 * 60 * 60 * 1000) {
+      throw new Error('Deletion date is too far in the future');
+    }
+  }
+  if (expirationIso) {
+    const expirationMs = Date.parse(expirationIso);
+    if (expirationIso !== (send.expirationDate ?? null)
+      && (!Number.isFinite(expirationMs) || expirationMs <= Date.now())) {
+      throw new Error('Invalid expiration days');
+    }
+    if (Number.isFinite(expirationMs) && Number.isFinite(deletionMs)
+      && expirationMs > deletionMs) {
+      throw new Error('Expiration must not be after deletion');
+    }
+  }
+  const maxRaw = String(draft.maxAccessCount ?? '').trim();
+  if (maxRaw) {
+    const parsed = Number(maxRaw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new Error('Invalid max access count');
+    }
+    const floored = Math.floor(parsed);
+    if ((floored < 1 || floored > 1_000_000) && floored !== send.maxAccessCount) {
+      throw new Error('Invalid max access count');
+    }
+  }
+}
 
 interface UseVaultSendActionsOptions {
   authedFetch: AuthedFetch;
@@ -1168,6 +1224,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           onNotify('error', error instanceof Error ? error.message : t('txt_offline_vault_readonly'));
           throw error;
         }
+        let passwordRemovedFirst = false;
+        let removedPasswordSend: Send | null = null;
+        let sendUpdateSaved = false;
         try {
           // Removing the password goes through the dedicated endpoint
           // (password: null in an update means "unchanged"); setting or
@@ -1185,11 +1244,25 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const movingDeletionEarlier = sendDeletionMovedEarlier(send, draft);
           const wideningAccess = sendAccessWidened(send, draft);
           const updateNeedsProof = changingPassword || movingDeletionEarlier || wideningAccess;
+          const removingPasswordFirst = removingPassword && !movingDeletionEarlier && !wideningAccess;
+          if (removingPasswordFirst) {
+            // deep55440 C1: same draft validation the update would
+            // run, before the password removal (and before proof
+            // derivation) — an invalid draft changes nothing.
+            if (!session.symEncKey || !session.symMacKey) {
+              throw new Error('Vault key unavailable');
+            }
+            validateSendDraftBeforePasswordRemoval(send, draft);
+          }
           const proof = removingPassword || updateNeedsProof
             ? await sensitiveProof(proofInput)
             : undefined;
-          if (removingPassword && !movingDeletionEarlier && !wideningAccess && proof) {
-            await removeSendPassword(authedFetch, send.id, proof);
+          if (removingPasswordFirst && proof) {
+            removedPasswordSend = await removeSendPassword(authedFetch, send.id, proof);
+            passwordRemovedFirst = true;
+            // Local state tells the truth immediately: the password
+            // is gone even if the update below then fails.
+            upsertSend(removedPasswordSend);
           }
           // Past the hourly Send overwrite/extension allowance the
           // server refuses a proof-less content rewrite or deletion-date
@@ -1206,6 +1279,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             collectProofInput
           );
           upsertSend(updated);
+          sendUpdateSaved = true;
           let autoCopyFailed = false;
           if (autoCopyLink && updated.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(updated.key, session.symEncKey, session.symMacKey);
@@ -1215,6 +1289,21 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           onNotify('success', t('txt_send_updated'));
           if (autoCopyFailed) onNotify('error', t('txt_copy_failed'));
         } catch (error) {
+          if (passwordRemovedFirst && !sendUpdateSaved) {
+            // deep55440 C1: the removal landed but the rest of the
+            // edit did not. Resync from the server (falling back to
+            // the removal response) and say exactly what diverged
+            // instead of a bare update failure.
+            await refetchSends().catch(() => {
+              if (removedPasswordSend) upsertSend(removedPasswordSend);
+            });
+            const detail = error instanceof Error ? error.message : t('txt_update_send_failed');
+            const diverged = new Error(
+              `Send password was removed, but the remaining edits were not saved: ${detail}`
+            );
+            onNotify('error', diverged.message);
+            throw diverged;
+          }
           onNotify('error', error instanceof Error ? error.message : t('txt_update_send_failed'));
           throw error;
         }

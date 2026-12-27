@@ -68,16 +68,25 @@ export function isOfflineUnlockEnabled(email: string): boolean {
   try { return matchesAccount(localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY), email); } catch { return false; }
 }
 
-export function setOfflineUnlockEnabled(email: string, enabled: boolean): void {
+// deep55440 F1: returns the effective opt-in state after the
+// attempt. Blocked storage must neither throw out of the Settings
+// toggle nor leave the checkbox claiming a state that was never
+// persisted; the caller renders the returned value.
+export function setOfflineUnlockEnabled(email: string, enabled: boolean): boolean {
   if (enabled && normalizeEmail(email)) {
-    if (isOfflineUnlockEnabled(email)) return;
+    if (isOfflineUnlockEnabled(email)) return true;
     clearOfflineUnlockRecord();
-    localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, accountTag(email));
-  } else {
-    localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY);
-    try { localStorage.removeItem(OFFLINE_UNLOCK_EXPIRED_KEY); } catch { /* ignore */ }
-    clearOfflineUnlockRecord();
+    try {
+      localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, accountTag(email));
+    } catch {
+      return false;
+    }
+    return isOfflineUnlockEnabled(email);
   }
+  try { localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY); } catch { /* record clear below still runs */ }
+  try { localStorage.removeItem(OFFLINE_UNLOCK_EXPIRED_KEY); } catch { /* ignore */ }
+  clearOfflineUnlockRecord();
+  return isOfflineUnlockEnabled(email);
 }
 
 function offlineProfile(profile: OfflineProfile): OfflineProfile {

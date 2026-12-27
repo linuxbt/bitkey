@@ -34,7 +34,6 @@ import {
   parseSendType,
   parseStoredSendData,
   parseStoredSendDateMs,
-  sendDeletionEpochMs,
   invalidSendTextHidden,
   isSendDeletionDue,
   isSendOwnerActive,
@@ -44,6 +43,7 @@ import {
   SEND_PASSWORD_SET_SENTINEL,
   sendToResponse,
   setSendPassword,
+  trySendFileObjectKey,
   validateDeletionDate,
 } from './sends-shared';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
@@ -332,7 +332,12 @@ async function processSendFileUpload(
   // deep4080: refuse an already-uploaded/claimed Send file before
   // buffering the multipart body (see attachments); the atomic
   // claim after parsing remains the authority.
-  const precheckPath = getSendFileObjectKey(send.id, fileId);
+  // deep55440 C4: an illegal stored key segment is the ordinary
+  // mismatch 400, never a thrown 500 before the upload is read.
+  const precheckPath = trySendFileObjectKey(send.id, fileId);
+  if (!precheckPath) {
+    return errorResponse('Send file does not match send data.', 400);
+  }
   const pendingRow = await env.DB
     .prepare('SELECT file_upload_pending FROM sends WHERE id = ? AND user_id = ?')
     .bind(send.id, send.userId)
@@ -353,7 +358,7 @@ async function processSendFileUpload(
     return upload;
   }
 
-  const path = getSendFileObjectKey(send.id, fileId);
+  const path = precheckPath;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // Both upload routes consume the same D1 permit, even when a KV read
   // is stale: exactly one concurrent upload wins the pending -> claimed
@@ -959,7 +964,11 @@ export async function handleGetSendFileUpload(
   if (!stateRow || Number(stateRow.file_upload_pending) !== 1) {
     return errorResponse('Send file has already been uploaded', 409);
   }
-  if (await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
+  const uploadObjectKey = trySendFileObjectKey(send.id, fileId);
+  if (!uploadObjectKey) {
+    return errorResponse('Send file does not match send data.', 400);
+  }
+  if (await blobObjectExists(env, uploadObjectKey)) {
     return errorResponse('Send file has already been uploaded', 409);
   }
   const jwtSecret = getSafeJwtSecret(env);
@@ -1130,10 +1139,16 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // deep18240: responses now render an epoch deletionDate as ISO,
   // so echoing that same instant back is the same unchanged echo
   // (stored epoch rows only; ISO rows keep the verbatim rule).
+  // deep55440 C5: the exemption is the instant, not the spelling —
+  // echoing the stored deletion moment in another accepted shape
+  // (offset form, no-millis, epoch, space separator) is the same
+  // unchanged echo, so a legacy row beyond the new-value window
+  // stays editable. A verbatim echo of an unparseable stored value
+  // keeps the deep17040 exemption; NaN never equals NaN here.
   const deletionEchoUnchanged = typeof deletionRaw.value === 'string'
     && deletionRaw.value !== ''
     && (deletionRaw.value === originalSendSnapshot.deletionDate
-      || (sendDeletionEpochMs(String(originalSendSnapshot.deletionDate ?? '').trim()) !== null
+      || (Number.isFinite(originalDeletionMs)
         && parseStoredSendDateMs(deletionRaw.value) === originalDeletionMs));
   if (deletionRaw.present && !deletionEchoUnchanged) {
     const deletionDate = parseDate(deletionRaw.value);
@@ -1354,16 +1369,24 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   const authTypeRaw = getAliasedProp(body, ['authType', 'AuthType']);
+  // deep55440 C6: a legacy email-auth row stays editable — echoing
+  // its stored authType/emails unchanged is retained as-is instead
+  // of 501ing every edit. Only a changed or newly requested email
+  // auth is unsupported; clearing it (authType None, emails null)
+  // still takes the protection proof below.
+  const legacyEmailAuth = Number(originalAuthType) === SendAuthType.Email;
   if (authTypeRaw.present) {
     const parsedAuthType = parseSendAuthType(authTypeRaw.value);
     if (parsedAuthType === null) {
       return errorResponse('Invalid authType', 400);
     }
-    if (parsedAuthType === SendAuthType.Email) {
+    if (parsedAuthType === SendAuthType.Email && !legacyEmailAuth) {
       return errorResponse(SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE, 501);
     }
     send.authType = parsedAuthType;
-    send.emails = null;
+    if (parsedAuthType !== SendAuthType.Email) {
+      send.emails = null;
+    }
   }
 
   const emailsRaw = getAliasedProp(body, ['emails', 'Emails']);
@@ -1375,13 +1398,20 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       && normalizedEmails === null) {
       return errorResponse('Invalid emails', 400);
     }
-    if (normalizedEmails) {
+    const emailsEchoUnchanged = legacyEmailAuth
+      && normalizedEmails !== null
+      && normalizedEmails === originalEmails
+      && (!authTypeRaw.present
+        || parseSendAuthType(authTypeRaw.value) === SendAuthType.Email);
+    if (normalizedEmails && !emailsEchoUnchanged) {
       return errorResponse(SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE, 501);
     }
     send.emails = normalizedEmails;
     if (send.emails) {
       send.authType = SendAuthType.Email;
-    } else if (Number(send.authType) === SendAuthType.Email) {
+    } else if (Number(send.authType) === SendAuthType.Email && originalEmails) {
+      // Clearing stored emails drops email auth (proof below);
+      // echoing an already-empty legacy email-auth row retains it.
       send.authType = SendAuthType.None;
     }
   }

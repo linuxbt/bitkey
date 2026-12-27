@@ -1,6 +1,9 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   addFolder,
+  ensureImportFolder,
+  isPlainImportRecord,
+  noteUnsupportedSection,
   cardBrand,
   isDeletedOrArchivedImportItem,
   makeLoginCipher,
@@ -120,20 +123,44 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parseEnpassJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { folders?: any[]; items?: any[] };
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // deep55440 E7: a non-object document or non-array
+  // folders/items section used to import as a clean empty file
+  // (or crash); count and name the malformed section instead.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, 'Enpass document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { folders?: unknown; items?: unknown };
+  if (parsed.folders != null && !Array.isArray(parsed.folders)) {
+    noteUnsupportedSection(result, 'Enpass folders (not a list; folders not imported)');
+  }
+  if (parsed.items != null && !Array.isArray(parsed.items)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, 'Enpass items (not a list; items not imported)');
+  }
   const folderTitleById = new Map<string, string>();
-  for (const f of parsed.folders || []) {
-    if (f?.uuid && f?.title) folderTitleById.set(String(f.uuid), String(f.title).trim());
+  for (const f of Array.isArray(parsed.folders) ? parsed.folders : []) {
+    if (!isPlainImportRecord(f) || !txt(f.title)) { skipImportItem(result); continue; }
+    if (f.uuid) folderTitleById.set(String(f.uuid), txt(f.title));
+    // deep55440 E3: explicitly declared folders are recreated
+    // even when no item references them.
+    ensureImportFolder(result, f.title);
   }
 
-  for (const item of parsed.items || []) {
+  for (const item of Array.isArray(parsed.items) ? parsed.items : []) {
+    if (!isPlainImportRecord(item)) { skipImportItem(result); continue; }
     if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(item?.title, '--');
     cipher.favorite = Number(item?.favorite || 0) > 0;
     cipher.notes = val(item?.note);
     const templateType = txt(item?.template_type);
+    if (item?.fields != null && !Array.isArray(item.fields)) {
+      noteUnsupportedSection(result, 'Enpass item fields (not a list; fields not imported)');
+    }
     const fields = Array.isArray(item?.fields) ? item.fields : [];
 
     if (templateType.startsWith('creditcard.')) {
@@ -215,6 +242,9 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
     // An Enpass item can sit in several folders; only the first can
     // become its folder here. The rest (and folder ids with no known
     // title) are preserved as custom fields and counted, not dropped.
+    if (item?.folders != null && !Array.isArray(item.folders)) {
+      noteUnsupportedSection(result, 'Enpass item folders (not a list; folders not imported)');
+    }
     const folderIds: string[] = Array.isArray(item?.folders)
       ? [...new Set<string>(item.folders.map((id: unknown) => String(id || '').trim()).filter((id: string) => !!id))]
       : [];
@@ -524,8 +554,11 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const vaults = parsed?.vaults && typeof parsed.vaults === 'object' ? parsed.vaults : {};
   for (const vault of Object.values(vaults)) {
-    const vaultName = txt((vault as Record<string, unknown>).name);
-    const items = Array.isArray((vault as Record<string, unknown>).items) ? ((vault as Record<string, unknown>).items as any[]) : [];
+    const vaultName = txt((vault as Record<string, unknown> | null)?.name);
+    // deep55440 E3: an explicitly declared vault with no items
+    // (or only skipped ones) is recreated as an empty folder.
+    if (vaultName) ensureImportFolder(result, vaultName);
+    const items = Array.isArray((vault as Record<string, unknown> | null)?.items) ? ((vault as Record<string, unknown>).items as any[]) : [];
     for (const item of items) {
       if (Number(item?.state) === 2 || isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
       const itemType = txt(item?.data?.type);

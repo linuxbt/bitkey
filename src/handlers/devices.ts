@@ -75,7 +75,7 @@ export async function unregisterPushWithRetryAudit(
  * stored token rolled back, so push never resurrects for a dead
  * device. Returns whether the token stands registered.
  */
-async function persistPushTokenAndVerify(
+export async function persistPushTokenAndVerify(
   env: Env,
   storage: StorageService,
   input: {
@@ -616,8 +616,15 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       `${userId}:device-register-new`, 10, 24 * 60 * 60
     );
     if (!allowance.allowed) {
-      return attachRotatedRecoveryCode(
-        errorResponse('Too many new devices registered; try again later', 429), stepUpResult);
+      // deep55440 J3: carry the budget window's Retry-After so
+      // clients back off instead of hammering the daily cap.
+      // (errorResponse optional headers land in batch7; setting it
+      // on the built response is equivalent today.)
+      const response = errorResponse(
+        'Too many new devices registered; try again later', 429);
+      response.headers.set(
+        'Retry-After', String(allowance.retryAfterSeconds || 3600));
+      return attachRotatedRecoveryCode(response, stepUpResult);
     }
     newDeviceBudgetBucketKey = allowance.bucketKey;
   }
@@ -1495,7 +1502,6 @@ export async function handleRetrieveDeviceKeys(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
@@ -1505,6 +1511,18 @@ export async function handleRetrieveDeviceKeys(
     return errorResponse('Device not found', 404);
   }
 
+  // deep55440 I3: returning the device's protected key material is
+  // a sensitive read — sampled audit, request metadata only (never
+  // key material or token values).
+  await safeWriteAuditEventSampled(env, {
+    actorUserId: userId,
+    action: 'device.keys.retrieve',
+    category: 'device',
+    level: 'info',
+    targetType: 'device',
+    targetId: normalized,
+    metadata: auditRequestMetadata(request),
+  }, `device.keys.retrieve:${userId}:${normalized}`);
   return jsonResponse(buildProtectedDeviceResponse(device));
 }
 

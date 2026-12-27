@@ -1575,7 +1575,7 @@ export function createDemoMainRoutesProps(base: AppMainRoutesProps, notify: Noti
     },
     onClearAuditLogs: async () => {
       notify('success', t('txt_logs_cleared'));
-      return 0;
+      return { deleted: 0, truncated: false };
     },
     onExportBackup: async (_masterPassword: string) => {
       notify('success', t('txt_backup_export_success'));

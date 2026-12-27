@@ -1,4 +1,4 @@
-import { hasPeriodicPattern } from '../config/known-dummy-secrets';
+import { hasPeriodicPattern, isArithmeticProgression } from '../config/known-dummy-secrets';
 
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
@@ -176,6 +176,14 @@ export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): 
   // deep49440 F8: a repeated block ("ABCDEFGH" x4) clears the
   // distinct floor with only the block's guessing cost.
   if (hasPeriodicPattern(normalized)) return false;
+  // deep55440 H2: a base32 arithmetic progression ("ABCDEFGHIJKLMNOP",
+  // indices stepping by a constant, wrapping Z->2 at modulus 32)
+  // likewise. Enrollment only; verification above is untouched, so
+  // an already-enrolled progression secret keeps working.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const indices = Array.from(normalized, (char) => alphabet.indexOf(char));
+  if (indices.every((index) => index >= 0)
+    && isArithmeticProgression(indices, alphabet.length)) return false;
   // deep1800: verification only ever computes 6-digit/30s codes, so
   // an otpauth URI declaring other digits/period would enroll a
   // factor the authenticator app and this server disagree on.

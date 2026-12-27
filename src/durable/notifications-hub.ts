@@ -364,7 +364,13 @@ export class NotificationsHub extends DurableObject<Env> {
       return new Response('Unauthorized', { status: 401 });
     }
     if (this.ctx.getWebSockets().length >= WEBSOCKET_MAX_SOCKETS) {
-      return new Response('Too many notification connections', { status: 429 });
+      return new Response('Too many notification connections', {
+        status: 429,
+        // deep55440 J3: conservative Retry-After — a slot frees when
+        // a socket closes or hits its recheck/lifetime, and clients
+        // must not hot-loop negotiate against a full hub.
+        headers: { 'Retry-After': '60' },
+      });
     }
     if (!requestSecurityStampHash) {
       return new Response('Unauthorized', { status: 401 });
@@ -379,7 +385,13 @@ export class NotificationsHub extends DurableObject<Env> {
     // No await between here and acceptWebSocket, so this is atomic
     // within the DO.
     if (this.ctx.getWebSockets().length >= WEBSOCKET_MAX_SOCKETS) {
-      return new Response('Too many notification connections', { status: 429 });
+      return new Response('Too many notification connections', {
+        status: 429,
+        // deep55440 J3: conservative Retry-After — a slot frees when
+        // a socket closes or hits its recheck/lifetime, and clients
+        // must not hot-loop negotiate against a full hub.
+        headers: { 'Retry-After': '60' },
+      });
     }
 
     const pair = new WebSocketPair();

@@ -74,7 +74,7 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('PRAGMA foreign_keys = OFF');
-  const accountKey = Buffer.alloc(32, 7).toString('base64');
+  const accountKey = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * i * 73 + i * 19 + 41) % 256)).toString('base64');
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,totp_secret,totp_recovery_code,created_at,updated_at) VALUES(?,?,'hash','key',1,6,256,4,'stamp','admin','active',?,?,'now','now')"
   ).run(
@@ -342,15 +342,15 @@ test('deep20640 L2: purge-all Send delete notifications capped at 100 per user',
 
 test('deep20640 L3: partial update files/favorites corrupt cipher, data untouched', async (ctx) => {
   const f = await fixture(ctx);
-  f.seedFolder('f1');
+  f.seedFolder('11111111-2222-4333-8444-555555555555');
   f.seedCipher('bad', { data: '{corrupt-json' });
 
   // Folder direction.
   let res = await handlePartialUpdateCipher(
-    f.req({ folderId: 'f1' }), f.env, OWNER, 'bad');
+    f.req({ folderId: '11111111-2222-4333-8444-555555555555' }), f.env, OWNER, 'bad');
   assert.equal(res.status, 200, await res.clone().text());
   let row = f.one('SELECT folder_id, favorite, data FROM ciphers WHERE id=?', 'bad');
-  assert.equal(row.folder_id, 'f1');
+  assert.equal(row.folder_id, '11111111-2222-4333-8444-555555555555');
   assert.equal(row.data, '{corrupt-json', 'stored data untouched');
 
   // Favorite direction.
@@ -359,7 +359,7 @@ test('deep20640 L3: partial update files/favorites corrupt cipher, data untouche
   assert.equal(res.status, 200, await res.clone().text());
   row = f.one('SELECT folder_id, favorite, data FROM ciphers WHERE id=?', 'bad');
   assert.equal(row.favorite, 1);
-  assert.equal(row.folder_id, 'f1', 'folder kept');
+  assert.equal(row.folder_id, '11111111-2222-4333-8444-555555555555', 'folder kept');
   assert.equal(row.data, '{corrupt-json');
 
   // Both back in one call.
@@ -376,16 +376,16 @@ test('deep20640 L3: partial update files/favorites corrupt cipher, data untouche
     data: '{corrupt-json', deletedAt: '2026-05-01T00:00:00.000Z',
   });
   res = await handlePartialUpdateCipher(
-    f.req({ folderId: 'f1' }), f.env, OWNER, 'bad-trashed');
+    f.req({ folderId: '11111111-2222-4333-8444-555555555555' }), f.env, OWNER, 'bad-trashed');
   assert.equal(res.status, 400);
 
   // Normal row still goes through the full save, payload intact.
   f.seedCipher('good');
   res = await handlePartialUpdateCipher(
-    f.req({ folderId: 'f1', favorite: true }), f.env, OWNER, 'good');
+    f.req({ folderId: '11111111-2222-4333-8444-555555555555', favorite: true }), f.env, OWNER, 'good');
   assert.equal(res.status, 200, await res.clone().text());
   row = f.one('SELECT folder_id, favorite, data FROM ciphers WHERE id=?', 'good');
-  assert.equal(row.folder_id, 'f1');
+  assert.equal(row.folder_id, '11111111-2222-4333-8444-555555555555');
   assert.equal(row.favorite, 1);
   assert.equal(JSON.parse(row.data).login.username, enc(2));
 });

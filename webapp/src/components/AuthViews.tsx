@@ -212,7 +212,7 @@ export default function AuthViews(props: AuthViewsProps) {
                 </div>
               </div>
             ) : null}
-            <button type="submit" className="btn btn-primary full" disabled={unlockBusy || passkeyBusy || props.unlockPreparing || !props.unlockReady}>
+            <button type="submit" className="btn btn-primary full" disabled={unlockBusy || passkeyBusy || props.unlockPreparing || !props.unlockReady} aria-busy={unlockBusy || passkeyBusy || props.unlockPreparing}>
               <Unlock size={16} className="btn-icon" />
               {unlockBusy ? t('txt_unlocking') : props.unlockPreparing ? t('txt_loading') : t('txt_unlock')}
             </button>
@@ -326,7 +326,7 @@ export default function AuthViews(props: AuthViewsProps) {
                 <span>{t('txt_registration_disabled')}</span>
               </label>
             ) : null}
-            <button type="submit" className="btn btn-primary full" disabled={registerBusy}>
+            <button type="submit" className="btn btn-primary full" disabled={registerBusy} aria-busy={registerBusy}>
               <UserPlus size={16} className="btn-icon" />
               {registerBusy ? t('txt_registering') : t('txt_create_account')}
             </button>
@@ -368,7 +368,7 @@ export default function AuthViews(props: AuthViewsProps) {
                 placeholder={props.authPlaceholder}
                 onInput={props.onChangePasskeyPassword}
               />
-              <button type="submit" className="btn btn-primary full" disabled={loginBusy}>
+              <button type="submit" className="btn btn-primary full" disabled={loginBusy} aria-busy={loginBusy}>
                 <Unlock size={16} className="btn-icon" />
                 {loginBusy ? t('txt_unlocking') : t('txt_unlock')}
               </button>
@@ -424,7 +424,7 @@ export default function AuthViews(props: AuthViewsProps) {
                 : t('txt_show_password_hint')}
             </button>
           </div>
-          <button type="submit" className="btn btn-primary full" disabled={loginBusy || passkeyBusy}>
+          <button type="submit" className="btn btn-primary full" disabled={loginBusy || passkeyBusy} aria-busy={loginBusy || passkeyBusy}>
             <LogIn size={16} className="btn-icon" />
             {loginBusy ? t('txt_logging_in') : t('txt_log_in')}
           </button>

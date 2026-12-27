@@ -7,6 +7,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, safeWriteAuditEventSampled, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
+import { clearAuditLogsWithStatus } from '../services/storage-admin-repo';
 import { unregisterPushWithRetryAudit } from './devices';
 import { LIMITS } from '../config/limits';
 import {
@@ -133,6 +134,29 @@ async function writeAuditLog(
   });
 }
 
+// deep55440 I3: session-only admin reads expose user emails/roles,
+// audit history, retention settings and invite state — a stolen
+// session reading them left no trace. Sampled audit per actor +
+// action, metadata is request metadata only (no filters, counts,
+// emails or codes).
+async function auditAdminSensitiveRead(
+  env: Env,
+  actorUser: User,
+  action: string,
+  targetType: string,
+  request: Request
+): Promise<void> {
+  await safeWriteAuditEventSampled(env, {
+    actorUserId: actorUser.id,
+    action,
+    category: 'security',
+    level: 'info',
+    targetType,
+    targetId: null,
+    metadata: auditRequestMetadata(request),
+  }, `${action}:${actorUser.id}`);
+}
+
 // Invite list/delete use the opaque inviteId (SHA-256 of the code): the
 // session-only list endpoint must not return the code or invite link; the
 // code is revealed once, in the step-up-gated create response.
@@ -160,13 +184,13 @@ export async function handleAdminListUsers(
   env: Env,
   actorUser: User
 ): Promise<Response> {
-  void request;
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const users = await storage.listAdminUserSummaries();
+  await auditAdminSensitiveRead(env, actorUser, 'admin.users.list', 'user', request);
   const data = users.map(user => {
     return {
       id: user.id,
@@ -234,6 +258,7 @@ export async function handleAdminListAuditLogs(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const result = await storage.listAuditLogs({ limit, offset, category, level, q, from, to });
+  await auditAdminSensitiveRead(env, actorUser, 'admin.audit.list', 'auditLog', request);
   return jsonResponse({
     data: result.logs.map(log => ({
       id: log.id,
@@ -264,14 +289,15 @@ export async function handleAdminGetAuditLogSettings(
   env: Env,
   actorUser: User
 ): Promise<Response> {
-  void request;
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const settings = await getAuditLogSettings(storage);
+  await auditAdminSensitiveRead(env, actorUser, 'admin.audit.settings.read', 'auditLog', request);
   return jsonResponse({
     object: 'auditLogSettings',
-    ...await getAuditLogSettings(storage),
+    ...settings,
   });
 }
 
@@ -326,11 +352,15 @@ export async function handleAdminClearAuditLogs(
   const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const deleted = await storage.clearAuditLogs();
+  // deep55440 I2: surface the batch-cap truncation flag — a capped
+  // clear may leave rows behind and must not read as "log empty".
+  const { deleted, truncated } = await clearAuditLogsWithStatus(env.DB);
   await writeAuditLog(storage, actorUser.id, 'admin.audit.clear', 'auditLog', null, {
     deleted,
+    truncated,
   }, request);
-  return attachRotatedRecoveryCode(jsonResponse({ object: 'auditLogClear', deleted }), stepUpResult);
+  return attachRotatedRecoveryCode(
+    jsonResponse({ object: 'auditLogClear', deleted, truncated }), stepUpResult);
 }
 
 // POST /api/admin/invites
@@ -416,6 +446,7 @@ export async function handleAdminListInvites(
     return errorResponse('limit must be 1-500 and offset a nonnegative integer', 400);
   }
   const invites = await storage.listInvites(includeInactive, limit, offset);
+  await auditAdminSensitiveRead(env, actorUser, 'admin.invites.list', 'invite', request);
   return jsonResponse({
     data: await Promise.all(invites.map(invite => toInviteResponse(request, invite))),
     object: 'list',

@@ -357,8 +357,13 @@ export async function completeClaimedSendFileUpload(
 // stamps still match no branch; 'subsec' keeps ms precision.
 // Binds, in order: nowIso, nowIso, nowMs.
 function sendDateStillFuturePredicate(column: string): string {
-  const value = `TRIM(${column}, char(9,10,13,32))`;
-  return `((${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' ` +
+  // deep55440 C2: fold the lowercase t/z spellings the JS parser
+  // accepts (SQLite date()/unixepoch() reject them) and allow the
+  // space separator, so a future legacy expiration/deletion in
+  // those shapes still counts instead of reading as already due.
+  // Bind count/order unchanged: nowIso, nowIso, nowMs.
+  const value = `replace(replace(TRIM(${column}, char(9,10,13,32)), 't', 'T'), 'z', 'Z')`;
+  return `((${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ]*' ` +
     `AND date(${value}) IS NOT NULL AND unixepoch(${value}, 'subsec') > unixepoch(?, 'subsec')) ` +
     `OR (length(${value}) = 10 ` +
     `AND ${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ` +

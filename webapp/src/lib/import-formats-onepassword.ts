@@ -1,6 +1,7 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   addFolder,
+  ensureImportFolder,
   addLoginUri,
   cardBrand,
   convertToNoteIfNeeded,
@@ -193,8 +194,14 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
         }
         if (!txt(card.expMonth) && !txt(card.expYear) && lower.includes('expiry date')) {
           const { month, year } = parseCardExpiry(rawVal);
-          card.expMonth = month;
-          card.expYear = year;
+          // deep55440 E6: an unparseable expiry keeps its original
+          // value as a custom field instead of vanishing.
+          if (!month && !year) {
+            processKvp(cipher, property, exactVal, false);
+          } else {
+            card.expMonth = month;
+            card.expYear = year;
+          }
           continue;
         }
       } else if (Number(cipher.type) === 4 && cipher.identity) {
@@ -319,8 +326,12 @@ function parseOnePasswordFieldsIntoCipher(
       }
       if (!txt(card.expMonth) && !txt(card.expYear) && designation === 'expiry') {
         const { month, year } = parseCardExpiry(value);
-        card.expMonth = month;
-        card.expYear = year;
+        if (!month && !year) {
+          processKvp(cipher, fieldName, exactValue, false);
+        } else {
+          card.expMonth = month;
+          card.expYear = year;
+        }
         continue;
       }
       if (designation === 'type') continue;
@@ -485,6 +496,10 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
   for (const account of accounts) {
     for (const vault of account?.vaults || []) {
       const vaultName = txt(vault?.attrs?.name);
+      // deep55440 E3: an explicitly declared vault is recreated
+      // as a folder even when it holds no items (or only items
+      // filed under their tags).
+      if (vaultName) ensureImportFolder(result, vaultName);
       for (const item of vault?.items || []) {
         if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
         const cipher = makeLoginCipher();
@@ -531,7 +546,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
         cipher.name = val(item?.overview?.title, '--');
         cipher.notes = val(item?.details?.notesPlain);
 
-        if (Number(cipher.type) === 1) {
+        {
           const urls: string[] = [];
           for (const u of item?.overview?.urls || []) {
             const uri = normalizeUri(u?.url || '');
@@ -541,9 +556,20 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             const fallbackUrl = normalizeUri(item?.overview?.url || '');
             if (fallbackUrl) urls.push(fallbackUrl);
           }
-          setLoginUris(cipher.login as Record<string, unknown>, urls);
-          if (txt(item?.categoryUuid) === '005') {
-            setLoginPassword(cipher, 'password', item?.details?.password);
+          if (Number(cipher.type) === 1) {
+            setLoginUris(cipher.login as Record<string, unknown>, urls);
+            if (txt(item?.categoryUuid) === '005') {
+              setLoginPassword(cipher, 'password', item?.details?.password);
+            }
+          } else if (urls.length) {
+            // deep55440 E4: overview URLs on a card/identity/note/
+            // SSH item have no native slot; preserve each distinct
+            // one as a custom field and count it, like 1pif.
+            const uniqueUrls = [...new Set(urls)];
+            for (const uri of uniqueUrls) processKvp(cipher, 'URL', uri, false);
+            noteUnsupported(result,
+              '1Password URLs on non-login items (preserved as custom fields)',
+              uniqueUrls.length);
           }
         }
 
@@ -604,8 +630,12 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               }
               if (fieldId === 'creditCardExpiry' && !txt(card.expMonth) && !txt(card.expYear)) {
                 const { month, year } = parseCardExpiry(fieldValue);
-                card.expMonth = month;
-                card.expYear = year;
+                if (!month && !year) {
+                  processKvp(cipher, fieldTitleLocal || 'expiry', fieldValue, false);
+                } else {
+                  card.expMonth = month;
+                  card.expYear = year;
+                }
                 continue;
               }
             } else if (Number(cipher.type) === 4 && cipher.identity) {

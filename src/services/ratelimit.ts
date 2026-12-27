@@ -111,12 +111,26 @@ export class RateLimitService {
       RateLimitService.strictBudgetTableReadyFor.has(db);
   }
 
-  private static readonly PERIODIC_CLEANUP_PROBABILITY = LIMITS.rateLimit.cleanupProbability;
   private static readonly LOGIN_IP_CLEANUP_INTERVAL_MS = LIMITS.rateLimit.loginIpCleanupIntervalMs;
   private static readonly LOGIN_IP_RETENTION_MS = LIMITS.rateLimit.loginIpRetentionMs;
   private static readonly STRICT_BUDGET_CLEANUP_INTERVAL_MS = LIMITS.rateLimit.loginIpCleanupIntervalMs;
 
   constructor(private db: D1Database) {}
+
+  // deep55440 J8: read-after-write anchor for the record path
+  // below. primary-db.ts imports this module (schema-ready marks),
+  // so importing primaryConsistentDb here would close a cycle; the
+  // session constraint alone is what a read-only probe needs (no
+  // schema-ready marks ride a plain SELECT).
+  private primaryReadDb(): D1Database {
+    const withSession = (this.db as { withSession?: unknown }).withSession;
+    if (typeof withSession !== 'function') return this.db;
+    try {
+      return (this.db as D1Database).withSession('first-primary') as unknown as D1Database;
+    } catch {
+      return this.db;
+    }
+  }
 
   // D1 batch is one round trip; partial test doubles may not
   // implement it, so fall back to sequential execution there.
@@ -703,9 +717,14 @@ export class RateLimitService {
     const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
     await this.maybeCleanupLoginAttemptsIp(now);
 
-    const [insertResult, counterResult] = await this.batch([
+    // deep55440 J8: the denied-path row read rides the reserve
+    // batch (as reserveLoginBudgets already does) instead of a
+    // separate unanchored read-after-write that a lagging replica
+    // could answer with the pre-lock row, understating Retry-After.
+    const [insertResult, counterResult, existingResult] = await this.batch([
       this.loginReserveStatement(key, now),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
+      this.db.prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?').bind(key),
     ]);
     const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
 
@@ -720,10 +739,8 @@ export class RateLimitService {
       };
     }
 
-    const existing = await this.db
-      .prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
-      .bind(key)
-      .first<{ attempts: number; locked_until: number | null; updated_at: number }>();
+    const existing = (existingResult.results?.[0] ?? null) as
+      { attempts: number; locked_until: number | null; updated_at: number } | null;
     let retryAfterSeconds = CONFIG.LOGIN_LOCKOUT_MINUTES * 60;
     if (existing?.locked_until && existing.locked_until > now) {
       retryAfterSeconds = Math.ceil((existing.locked_until - now) / 1000);
@@ -742,7 +759,10 @@ export class RateLimitService {
 
     const key = loginRowKey(ip);
     const now = Date.now();
-    const row = await this.db
+    // deep55440 J8: anchor to the primary — this read reports the
+    // lock the reservation write just tripped; a lagging replica
+    // answered locked:false for a row the primary had locked.
+    const row = await this.primaryReadDb()
       .prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
       .bind(key)
       .first<{ attempts: number; locked_until: number | null; updated_at: number }>();
@@ -797,9 +817,12 @@ export class RateLimitService {
     const key = accountBudgetRowKey(accountKey, options.authenticated);
     const now = Date.now();
     const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
-    const [insertResult, counterResult] = await this.batch([
+    // deep55440 J8: denied-path read rides the reserve batch (see
+    // checkLoginAttempt) — no separate lagging read-after-write.
+    const [insertResult, counterResult, existingResult] = await this.batch([
       this.accountReserveStatement(key, now, options.maxAttempts),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
+      this.db.prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?').bind(key),
     ]);
     const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number; locked_until: number | null } | null;
     if (row && Number(row.version) === 0) {
@@ -809,10 +832,8 @@ export class RateLimitService {
       await this.noteLoginRowCreated(now, key, (counterResult.results?.[0] as any)?.row_count ?? null);
     }
     if (!row) {
-      const existing = await this.db
-        .prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
-        .bind(key)
-        .first<{ locked_until: number | null; updated_at: number }>();
+      const existing = (existingResult.results?.[0] ?? null) as
+        { locked_until: number | null; updated_at: number } | null;
       const windowStart = existing ? (existing.locked_until ?? existing.updated_at) : now;
       const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
       return { allowed: false, retryAfterSeconds };
@@ -1198,9 +1219,10 @@ export async function enforceInstanceDailyLimit(
   const result = await new RateLimitService(db).consumeStrictBudgetWithWindow(`instance:${category}`, max, 86400, units);
   if (reservation && result.allowed) reservation.bucketKey = result.bucketKey;
   if (!result.allowed) {
-    const response = errorResponse(`Daily instance quota exceeded (${category})`, 429);
-    response.headers.set('Retry-After', String(result.retryAfterSeconds));
-    return response;
+    // deep55440 J3: Retry-After rides errorResponse construction.
+    return errorResponse(`Daily instance quota exceeded (${category})`, 429, {
+      'Retry-After': String(result.retryAfterSeconds || 86400),
+    });
   }
   // Only the reservation crossing a threshold logs it, even under concurrent load.
   const used = max - result.remaining;

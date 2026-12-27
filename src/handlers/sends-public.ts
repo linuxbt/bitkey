@@ -15,7 +15,6 @@ import {
 import {
   blobObjectExists,
   getBlobObject,
-  getSendFileObjectKey,
 } from '../services/blob-store';
 import {
   SEND_INACCESSIBLE_MSG,
@@ -36,6 +35,7 @@ import {
   sendPasswordLimitKey,
   sendPasswordLockedErrorResponse,
   sendPasswordLockedOAuthResponse,
+  trySendFileObjectKey,
   sendToAccessResponse,
   validatePublicSendAccess,
   verifySendPassword,
@@ -127,7 +127,10 @@ async function isFileSendReady(env: Env, send: { id: string; type: SendType; fil
       .first<{ file_upload_pending: number | null }>();
     // deep1800: the Send row vanished mid-request; not ready.
     if (!row) return false;
-    return row.file_upload_pending !== 1 && row.file_upload_pending !== 2;
+    // deep55440 C3: only the completed state (0) is ready. An
+    // unknown legacy value (3, NULL, text) used to read as ready
+    // and count accesses against bytes that may not exist.
+    return row.file_upload_pending === 0;
   } catch {
     // State cannot be determined: fail closed rather than count an
     // access that may deliver nothing.
@@ -313,8 +316,11 @@ export async function handleAccessSendFile(
   // deep23040: a ready flag with the blob itself missing (lost object)
   // must not burn maxAccessCount either — check existence before the
   // count, same 404 as unavailable.
-  if (!await isFileSendReady(env, send)
-    || !await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
+  // deep55440 C4: an illegal stored key segment is the same 404
+  // as a missing blob, never a thrown 500 at mint time.
+  const fileObjectKey = trySendFileObjectKey(send.id, fileId);
+  if (!fileObjectKey || !await isFileSendReady(env, send)
+    || !await blobObjectExists(env, fileObjectKey)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   // deep1440: capture the password version that was just verified;
@@ -447,8 +453,11 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
 
   // deep23040: missing blob must not burn maxAccessCount (see the
   // legacy file path); existence is checked before counting.
-  if (!await isFileSendReady(env, send)
-    || !await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
+  // deep55440 C4: an illegal stored key segment is the same 404
+  // as a missing blob, never a thrown 500 at mint time.
+  const fileObjectKey = trySendFileObjectKey(send.id, fileId);
+  if (!fileObjectKey || !await isFileSendReady(env, send)
+    || !await blobObjectExists(env, fileObjectKey)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const updated = await storage.incrementSendAccessCount(send.id);
@@ -539,7 +548,10 @@ export async function handleDownloadSendFile(
   }
   // Fetch the blob before consuming the single-use token: a missing
   // blob must not burn the recipient's only download.
-  const object = await getBlobObject(env, getSendFileObjectKey(sendId, fileId));
+  // deep55440 C4: illegal stored segment -> ordinary 404 (the
+  // single-use token stays unspent, as for a missing blob).
+  const downloadObjectKey = trySendFileObjectKey(sendId, fileId);
+  const object = downloadObjectKey ? await getBlobObject(env, downloadObjectKey) : null;
   if (!object) {
     return errorResponse('Send file not found', 404);
   }

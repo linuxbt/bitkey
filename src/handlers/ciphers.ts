@@ -1144,7 +1144,7 @@ export function normalizeCipherLoginForCompatibility(
 
 function normalizeCipherLoginUrisForCompatibility(
   uris: any,
-  options: { requiresUriChecksum?: boolean; preserveRepairableUris?: boolean } = {}
+  _options: { requiresUriChecksum?: boolean; preserveRepairableUris?: boolean } = {}
 ): any[] | null {
   if (!Array.isArray(uris) || uris.length === 0) return null;
   const out: any[] = [];
@@ -1494,10 +1494,18 @@ export function formatAttachmentSizeName(bytes: number): string {
   return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// deep55440 B1/B2: strict clients model ids as UUIDs; a legacy
+// non-UUID attachment/folder id must not ride into sync (whole
+// parse breaks) or be filed into.
+const CIPHER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isUuidShape(value: unknown): boolean {
+  return typeof value === 'string' && CIPHER_UUID_RE.test(value);
+}
+
 export function formatAttachments(attachments: Attachment[]): any[] | null {
   if (attachments.length === 0) return null;
   const formatted = attachments
-    .filter((a) => isValidEncString(a.fileName))
+    .filter((a) => isUuidShape(a.id) && isValidEncString(a.fileName))
     .map(a => ({
       id: a.id,
       fileName: a.fileName.trim(),
@@ -1771,9 +1779,10 @@ function cipherUpdateProofWording(
   attachmentMetadataChanged: boolean,
   bulkOverwrite = false,
   bulkArchive = false,
-  bulkMove = false
+  bulkMove = false,
+  bulkFavorite = false
 ): { action: string; webVaultHint: string } {
-  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && !bulkArchive && !bulkMove && attachmentMetadataChanged) {
+  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && !bulkArchive && !bulkMove && !bulkFavorite && attachmentMetadataChanged) {
     return ATTACHMENT_METADATA_WORDING;
   }
   const actions: string[] = [];
@@ -1789,6 +1798,10 @@ function cipherUpdateProofWording(
   if (bulkMove) {
     actions.push('moving vault items between folders');
     hints.push('move vault items between folders');
+  }
+  if (bulkFavorite) {
+    actions.push('changing vault item favorites');
+    hints.push('change vault item favorites');
   }
   if (repromptRemoved) {
     actions.push('removing master password reprompt from an item');
@@ -2448,6 +2461,11 @@ export async function handleGetCipher(request: Request, env: Env, userId: string
 
 async function verifyFolderOwnership(storage: StorageService, folderId: string | null | undefined, userId: string): Promise<boolean> {
   if (!folderId) return true;
+  // deep55440 B2: a non-UUID folder id is filtered out of sync
+  // (deep31440), so filing into it — even a legacy owned row with
+  // that id — would strand the item outside folder views. Refuse
+  // like a missing folder, before any lookup.
+  if (!isUuidShape(folderId)) return false;
   const folder = await storage.getFolderForUser(folderId, userId);
   // deep2880: a folder whose stored name is not a valid EncString is
   // filtered out of sync/list responses, so filing an item into it
@@ -2773,6 +2791,17 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // every typed payload.
   const existingTypeValid = Number.isInteger(existingCipher.type)
     && existingCipher.type >= 1 && existingCipher.type <= 8;
+  // deep55440 B5: the typefix preserve below is only for an older
+  // client reporting a downgraded type (< 5) for a newer item. A
+  // client that names a DIFFERENT newer type (>= 5) means a real
+  // conversion — silently keeping the stored type/payload while
+  // reporting success would drop the payload it sent. Refuse like
+  // the 1-4 conversion below.
+  if (existingTypeValid && existingCipher.type >= 5
+    && rawNextType != null && Number(rawNextType) >= 5
+    && Number(rawNextType) !== existingCipher.type) {
+    return errorResponse('Cipher type cannot be changed. Create a new item instead.', 400);
+  }
   const nextType = !existingTypeValid
     ? (rawNextType == null ? 1 : Number(rawNextType))
     : existingCipher.type >= 5
@@ -3110,14 +3139,39 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       bulkMove = false;
     }
   }
+  // deep55440 B4: a favorite flip through this full update draws
+  // on the same bulk budget as the partial endpoint (deep49440
+  // B2); looping full updates could otherwise favorite-scramble
+  // the whole vault session-only. Echoing the stored flag is free.
+  const favoriteTransition = !!cipher.favorite !== !!existingCipher.favorite;
+  let bulkFavorite = false;
+  let bulkFavoriteBucketKey: string | undefined;
+  if (favoriteTransition) {
+    try {
+      const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
+        bulkBudgetKey, CIPHER_BULK_FREE_PER_HOUR, CIPHER_BULK_WINDOW_SECONDS, 1
+      );
+      bulkFavorite = !allowance.allowed;
+      bulkFavoriteBucketKey = allowance.bucketKey;
+      if (allowance.allowed) {
+        budgetReservations.push({
+          key: bulkBudgetKey,
+          windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+          bucketKey: allowance.bucketKey,
+        });
+      }
+    } catch {
+      bulkFavorite = false;
+    }
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (repromptRemoved || keyRewriteNeedsProof || attachmentMetadataChanged || bulkOverwrite || bulkArchive || bulkMove) {
+  if (repromptRemoved || keyRewriteNeedsProof || attachmentMetadataChanged || bulkOverwrite || bulkArchive || bulkMove || bulkFavorite) {
     // alerts6 (#131): body/cipherData were already validated as plain
     // objects above, so the conditional spreads were useless.
     const proofBody = { ...body, ...cipherData };
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, proofBody,
-      cipherUpdateProofWording(repromptRemoved, keyRewriteNeedsProof, attachmentMetadataChanged, bulkOverwrite, bulkArchive, bulkMove),
+      cipherUpdateProofWording(repromptRemoved, keyRewriteNeedsProof, attachmentMetadataChanged, bulkOverwrite, bulkArchive, bulkMove, bulkFavorite),
       stepUpResult
     );
     if (denied) {
@@ -3155,6 +3209,16 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
         settleClearedBudget(bulkMoveBucketKey);
       } catch {
         // Allowance stays exhausted; the next move proves again.
+      }
+    }
+    if (bulkFavorite) {
+      try {
+        await new RateLimitService(env.DB).clearBudgetWithWindow(
+          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkFavoriteBucketKey
+        );
+        settleClearedBudget(bulkFavoriteBucketKey);
+      } catch {
+        // Allowance stays exhausted; the next flip proves again.
       }
     }
   }

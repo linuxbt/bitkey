@@ -28,7 +28,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
-import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget } from '@/lib/import-attachments';
+import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget, sha256HexOfBytes } from '@/lib/import-attachments';
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
 import { getLocale, t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
@@ -628,6 +628,67 @@ export async function readBitwardenZipPayload(
   }
 }
 
+
+// deep55440 E1: a NodeWarden JSON fed to the plain Bitwarden JSON
+// (or ZIP) source carries its attachment bytes in
+// nodewardenAttachments / nodewardenAttachmentsEnc records. Those
+// used to be ignored entirely — the items imported and every
+// attachment silently vanished. Detect the records in
+// runBitwardenJsonImport and mount them like the NodeWarden
+// source does.
+export function hasNodeWardenAttachmentRecords(parsed: unknown): boolean {
+  if (!isRecord(parsed)) return false;
+  return parsed.nodewardenAttachments != null
+    || (typeof parsed.nodewardenAttachmentsEnc === 'string'
+      && parsed.nodewardenAttachmentsEnc.trim() !== '');
+}
+
+// Merge extracted NodeWarden attachments with attachments already
+// bundled by another route (a ZIP's attachments/ entries, or the
+// NodeWarden source's own extraction) without double-mounting the
+// same file: identity is resolved target cipher + content hash.
+// ZIP entries carry no recorded hash, so theirs is computed.
+// Attachments whose target cannot be resolved uniquely keep a
+// coordinate-based identity and are never merged away — they fail
+// loudly downstream instead of being guessed onto an item.
+export async function mergeImportAttachmentsByTargetHash(
+  existing: ImportAttachmentFile[],
+  incoming: ImportAttachmentFile[],
+  ciphers: Array<Record<string, unknown>>
+): Promise<ImportAttachmentFile[]> {
+  const targetKey = (attachment: ImportAttachmentFile): string => {
+    const index = attachment.sourceCipherIndex;
+    if (typeof index === 'number' && Number.isInteger(index) && index >= 0) {
+      return `index:${index}`;
+    }
+    const id = String(attachment.sourceCipherId || '').trim();
+    if (id) {
+      const matches = ciphers
+        .map((cipher, i) => (String(cipher?.id || '').trim() === id ? i : -1))
+        .filter((i) => i >= 0);
+      if (matches.length === 1) return `index:${matches[0]}`;
+      return `id:${id}`;
+    }
+    return 'unresolved';
+  };
+  // Only incoming records dedupe against the existing bundle: two
+  // identical files on one cipher within a single bundle are two
+  // attachments and both mount.
+  const identityOf = async (attachment: ImportAttachmentFile): Promise<string> => {
+    const hash = String(attachment.sha256 || '').trim().toLowerCase()
+      || await sha256HexOfBytes(attachment.bytes);
+    return `${targetKey(attachment)}\n${hash}`;
+  };
+  const existingIdentities = new Set<string>();
+  for (const attachment of existing) existingIdentities.add(await identityOf(attachment));
+  const out: ImportAttachmentFile[] = [...existing];
+  for (const attachment of incoming) {
+    if (existingIdentities.has(await identityOf(attachment))) continue;
+    out.push(attachment);
+  }
+  return out;
+}
+
 // A file that yields zero items (wrong format selected, empty export, or
 // every entry skipped) must fail loudly instead of reporting a successful
 // import of nothing.
@@ -912,8 +973,45 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     parsed: unknown,
     attachments: ImportAttachmentFile[],
     extraSkippedCount: number,
-    options: ImportOptionsSnapshot
+    options: ImportOptionsSnapshot,
+    nodeWardenAlreadyExtracted = false
   ): Promise<ImportResultSummary> {
+    // deep55440 E1: wrong-source NodeWarden records (see
+    // hasNodeWardenAttachmentRecords) are extracted and mounted
+    // here; the NodeWarden source passes
+    // nodeWardenAlreadyExtracted so its records are not read (or
+    // their skipped count charged) twice.
+    let extractedAttachments: ImportAttachmentFile[] = [];
+    let extractedSkippedCount = 0;
+    let unmountedEncryptedAttachments = false;
+    if (!nodeWardenAlreadyExtracted && hasNodeWardenAttachmentRecords(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const hasEncryptedRecords = typeof record.nodewardenAttachmentsEnc === 'string'
+        && record.nodewardenAttachmentsEnc.trim() !== '';
+      if (hasEncryptedRecords && (!accountKeys?.encB64 || !accountKeys?.macB64)) {
+        // No account key to open the encrypted records on this
+        // route: import the items and warn, instead of silently
+        // dropping the attachments or failing the whole import.
+        // Plain records alongside still mount.
+        unmountedEncryptedAttachments = true;
+        const direct = await parseNodeWardenAttachmentArray(record.nodewardenAttachments);
+        extractedAttachments = direct.attachments;
+        extractedSkippedCount = direct.skippedCount;
+      } else {
+        const bundled = await extractNodeWardenAttachments(parsed);
+        extractedAttachments = bundled.attachments;
+        extractedSkippedCount = bundled.skippedCount;
+      }
+    }
+    const noteUnmountedEncrypted = (payload: CiphersImportPayload): void => {
+      if (!unmountedEncryptedAttachments) return;
+      payload.droppedAttachmentCount = (payload.droppedAttachmentCount || 0) + 1;
+      payload.unsupportedSectionCount = (payload.unsupportedSectionCount || 0) + 1;
+      payload.unsupportedSections = [...new Set([
+        ...(payload.unsupportedSections || []),
+        'nodewardenAttachmentsEnc (encrypted attachment records not imported)',
+      ])];
+    };
     if (isRecord(parsed) && parsed.encrypted === true) {
       const accountEncrypted = parsed as BitwardenJsonInput;
       if (!accountKeys?.encB64 || !accountKeys?.macB64) {
@@ -932,7 +1030,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         accountMacKey.fill(0);
       }
       const encryptedPayload = normalizeBitwardenEncryptedAccountImport(accountEncrypted);
-      encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0) + extraSkippedCount;
+      encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0)
+        + extraSkippedCount + extractedSkippedCount;
+      attachments = extractedAttachments.length
+        ? await mergeImportAttachmentsByTargetHash(
+            attachments, extractedAttachments, encryptedPayload.ciphers)
+        : attachments;
       // Attachment metadata only counts as dropped when the bytes are
       // not bundled with this import (ZIP / NodeWarden attachments).
       // Bundled bytes whose cipher index is out of range mount
@@ -942,16 +1045,22 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         (encryptedPayload.droppedAttachmentCount || 0) -
           countMountableBundledAttachments(attachments, encryptedPayload.ciphers.length, encryptedPayload.ciphers)
       );
+      noteUnmountedEncrypted(encryptedPayload);
       assertImportPayloadNotEmpty(encryptedPayload);
       return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments, options);
     }
     const payload = normalizeBitwardenImport(parsed);
-    payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
+    payload.skippedCount = (payload.skippedCount || 0)
+      + extraSkippedCount + extractedSkippedCount;
+    attachments = extractedAttachments.length
+      ? await mergeImportAttachmentsByTargetHash(attachments, extractedAttachments, payload.ciphers)
+      : attachments;
     payload.droppedAttachmentCount = Math.max(
       0,
       (payload.droppedAttachmentCount || 0) -
         countMountableBundledAttachments(attachments, payload.ciphers.length, payload.ciphers)
     );
+    noteUnmountedEncrypted(payload);
     assertImportPayloadNotEmpty(payload);
     return runImportWithChunks(onImport, payload, attachments, options);
   }
@@ -1001,7 +1110,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
   async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[], options: ImportOptionsSnapshot): Promise<ImportResultSummary> {
     const bundled = await extractNodeWardenAttachments(parsed);
-    return runBitwardenJsonImport(parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount, options);
+    return runBitwardenJsonImport(
+      parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount, options, true);
   }
 
   async function processPasswordProtectedImport(ctx: PendingPasswordImportContext): Promise<ImportResultSummary> {

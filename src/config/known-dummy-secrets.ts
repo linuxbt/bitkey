@@ -89,11 +89,57 @@ export function hasPeriodicPattern(value: string | undefined | null): boolean {
   return false;
 }
 
+// deep55440 H2: an arithmetic progression is patterned however
+// diverse it looks — "abcdefgh..." (string char codes), bytes
+// 0,8,16,... (decoded key material), or base32 indices stepping by
+// a constant all clear the distinct/periodic floors with only the
+// start+step guessing cost. The whole sequence must step by one
+// constant non-zero difference; a single deviation breaks it, so a
+// random value matches with negligible probability. Byte/index
+// sequences wrap at their modulus (a generator masking to a byte
+// wraps); string char codes do not wrap. Write/enroll paths only:
+// callers gate sealing/encrypting/setup, never opening/verifying,
+// so an already-deployed patterned value stays readable.
+export function isArithmeticProgression(
+  values: ArrayLike<number>,
+  modulus?: number
+): boolean {
+  if (values.length < 8) return false;
+  const normalize = (diff: number): number => modulus
+    ? ((diff % modulus) + modulus) % modulus
+    : diff;
+  const step = normalize(values[1] - values[0]);
+  if (step === 0) return false;
+  for (let index = 2; index < values.length; index += 1) {
+    if (normalize(values[index] - values[index - 1]) !== step) return false;
+  }
+  return true;
+}
+
+export function hasArithmeticProgressionPattern(
+  value: string | undefined | null
+): boolean {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return false;
+  const charCodes = Array.from(trimmed, (char) => char.codePointAt(0) ?? 0);
+  if (isArithmeticProgression(charCodes)) return true;
+  // The encoded spelling can hide a byte-level progression (stepped
+  // bytes do not step in base64 text), so judge the decoded bytes
+  // of a canonical base64/base64url/hex value too.
+  for (const bytes of decodedSecretRepresentations(trimmed)) {
+    const progression = isArithmeticProgression(bytes, 256);
+    bytes.fill(0);
+    if (progression) return true;
+  }
+  return false;
+}
+
 export function isLowEntropyServerKey(value: string | undefined | null): boolean {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed.length > 0
     && (new Set(trimmed).size < MIN_SERVER_KEY_DISTINCT_CHARS
-      || hasPeriodicPattern(trimmed));
+      || hasPeriodicPattern(trimmed)
+      || hasArithmeticProgressionPattern(trimmed));
 }
 
 // deep49440 F4: the five server secrets must be distinct as bytes,

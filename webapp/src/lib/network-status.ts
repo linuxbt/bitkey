@@ -51,8 +51,16 @@ export function recordNodeWardenUnreachable(): void {
   }
 }
 
-export async function probeNodeWardenService(): Promise<boolean> {
-  if (browserReportsOffline()) {
+export async function probeNodeWardenService(
+  options: { force?: boolean } = {}
+): Promise<boolean> {
+  // deep55440 F5: offline-unlock decisions must rest on a fresh
+  // probe, not on navigator.onLine or a cached result from up to
+  // STATUS_PROBE_CACHE_MS ago — connectivity can return (or drop)
+  // inside that window, and onLine=false is not proof the service
+  // is unreachable. force bypasses both shortcuts and really
+  // fetches; an in-flight probe is already fresh, so it is joined.
+  if (!options.force && browserReportsOffline()) {
     consecutiveProbeFailures = PROBE_FAILURES_BEFORE_OFFLINE;
     setCurrentNetworkStatus('offline');
     return false;
@@ -60,7 +68,7 @@ export async function probeNodeWardenService(): Promise<boolean> {
 
   const now = Date.now();
   if (pendingProbe) return pendingProbe;
-  if (now - lastProbeAt < STATUS_PROBE_CACHE_MS) return lastProbeResult;
+  if (!options.force && now - lastProbeAt < STATUS_PROBE_CACHE_MS) return lastProbeResult;
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller

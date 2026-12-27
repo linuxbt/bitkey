@@ -146,11 +146,22 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
   // vanished on conversion). Map the type, pull the type's native
   // slots out of the flattened columns, and preserve every leftover
   // column as a custom field.
-  const column = (row: Record<string, string>, names: string[]): string => {
+  // deep55440 E5: alias columns for one slot (cardholdername /
+  // cardholder / nameoncard, phone / phonenumber, ...) — the first
+  // non-empty takes the slot and every further distinct value is
+  // preserved as a custom field under its own column name instead
+  // of being consumed and dropped.
+  const column = (
+    row: Record<string, string>, names: string[],
+    cipher?: Record<string, unknown>
+  ): string => {
+    let chosen = '';
     for (const key of Object.keys(row)) {
-      if (names.includes(key.toLowerCase().replace(/[\s_-]+/g, '')) && txt(row[key])) return row[key];
+      if (!names.includes(key.toLowerCase().replace(/[\s_-]+/g, '')) || !txt(row[key])) continue;
+      if (!chosen) { chosen = row[key]; continue; }
+      if (cipher && txt(row[key]) !== txt(chosen)) processKvp(cipher, key, row[key], false);
     }
-    return '';
+    return chosen;
   };
   const consumed = (row: Record<string, string>, names: string[]): Set<string> => {
     const out = new Set<string>();
@@ -164,6 +175,13 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
     const cipher = makeLoginCipher();
     cipher.name = val(row.title, '--');
     cipher.notes = val(row.note || row.Note || row.notes || row.Notes);
+    // deep55440 E5: a second distinct note alias value survives
+    // as a custom field (the notes slot keeps the first).
+    for (const alias of ['note', 'Note', 'notes', 'Notes']) {
+      if (txt(row[alias]) && txt(row[alias]) !== txt(cipher.notes)) {
+        processKvp(cipher, alias, row[alias], false);
+      }
+    }
     const rawType = txt(row['!type']);
     const type = rawType.toLowerCase().replace(/[\s-]+/g, '_');
     let used = new Set<string>();
@@ -176,7 +194,7 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
       const numberNames = ['cardnumber', 'number', 'ccnumber'];
       const codeNames = ['cvc', 'cvv', 'securitycode', 'code'];
       const expiryNames = ['expiry', 'expirydate', 'expiration', 'expirationdate', 'expdate'];
-      const expiry = txt(column(row, expiryNames));
+      const expiry = txt(column(row, expiryNames, cipher));
       const rawMatch = expiry.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/) || expiry.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/);
       const yearFirst = !!rawMatch && rawMatch[1].length === 4;
       // deep43440 E12: invalid month -> no native expiry, the raw
@@ -186,10 +204,10 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
       cipher.type = 3;
       cipher.login = null;
       cipher.card = {
-        cardholderName: val(column(row, holderNames)),
-        number: val(column(row, numberNames)),
+        cardholderName: val(column(row, holderNames, cipher)),
+        number: val(column(row, numberNames, cipher)),
         brand: cardBrand(val(column(row, numberNames))),
-        code: val(column(row, codeNames)),
+        code: val(column(row, codeNames, cipher)),
         expMonth: m ? String(Number(yearFirst ? m[2] : m[1])) : null,
         expYear: m ? ((yearFirst ? m[1] : m[2]).length === 2 ? `20${yearFirst ? m[1] : m[2]}` : (yearFirst ? m[1] : m[2])) : null,
       };
@@ -216,7 +234,7 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
       ];
       const identity: Record<string, unknown> = {};
       for (const [slot, names] of slots) {
-        identity[slot] = val(column(row, names));
+        identity[slot] = val(column(row, names, cipher));
         for (const key of consumed(row, names)) used.add(key);
       }
       cipher.type = 4;
@@ -232,6 +250,12 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
       login.password = secretVal(row.password);
       const uri = normalizeUri(row.URL || row.url || row.Url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
+      // deep55440 E5: second distinct URL alias preserved.
+      for (const alias of ['URL', 'url', 'Url']) {
+        if (txt(row[alias]) && normalizeUri(row[alias]) !== uri) {
+          processKvp(cipher, alias, row[alias], false);
+        }
+      }
       convertToNoteIfNeeded(cipher);
     }
     if (Number(cipher.type) !== 1) {
@@ -412,22 +436,28 @@ export function parseLastPassCsv(textRaw: string): CiphersImportPayload {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const isSecureNote = txt(row.url) === 'http://sn';
     if (isSecureNote) {
-      const idx =
-        result.ciphers.push({
-          type: 2,
-          name: val(row.name, '--'),
-          notes: val(row.extra),
-          favorite: txt(row.fav) === '1',
-          reprompt: 0,
-          key: null,
-          login: null,
-          card: null,
-          identity: null,
-          secureNote: { type: 0 },
-          fields: null,
-          passwordHistory: null,
-          sshKey: null,
-        }) - 1;
+      const noteCipher: Record<string, unknown> = {
+        type: 2,
+        name: val(row.name, '--'),
+        notes: val(row.extra),
+        favorite: txt(row.fav) === '1',
+        reprompt: 0,
+        key: null,
+        login: null,
+        card: null,
+        identity: null,
+        secureNote: { type: 0 },
+        fields: [],
+        passwordHistory: null,
+        sshKey: null,
+      };
+      // deep55440 E4: credential columns on a secure-note (sn)
+      // row have no native slot; preserve them as custom fields,
+      // password/TOTP hidden, instead of dropping them.
+      if (txt(row.username)) processKvp(noteCipher, 'username', row.username, false);
+      if (row.password) processKvp(noteCipher, 'password', row.password, true);
+      if (txt(row.totp)) processKvp(noteCipher, 'totp', row.totp, true);
+      const idx = result.ciphers.push(noteCipher) - 1;
       addFolder(result, txt(row.grouping).replace(/[\x00-\x1F\x7F-\x9F]/g, ''), idx);
       continue;
     }
@@ -695,6 +725,11 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       if (qd(entry, 'AutoType').length) {
         noteUnsupported(result, 'KeePass AutoType (not imported)');
       }
+      // deep55440 E9: entry binaries are warned about once, here,
+      // as a named unsupported section (neutral wording, existing
+      // summary key). The dispatcher no longer also counts them
+      // as dropped attachments, which double-reported the files
+      // and claimed the format cannot carry them.
       for (const binaries of qd(entry, 'Binaries')) {
         const count = qd(binaries, 'Binary').length;
         if (count) noteUnsupported(result, 'KeePass entry binaries (not imported)', count);

@@ -157,7 +157,14 @@ export const STORAGE_QUOTA_TRIGGERS = [
   'CREATE TRIGGER quota_sends_insert BEFORE INSERT ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendInsertGate, sendInsertAllowInvalidSize) + ' END',
   'CREATE TRIGGER quota_sends_update BEFORE UPDATE ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendUpdateGate, sendUpdateAllowInvalidSize) + ' END',
   'CREATE TRIGGER quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + " + (SELECT COALESCE(SUM(MAX(0, CASE WHEN typeof(size) IN ('integer', 'real') THEN size ELSE 0 END)), 0) FROM attachments WHERE cipher_id = OLD.id) > " + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
-  `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
+  // deep55440 J5: existing-id exemption, mirroring the attachment/
+  // Send/vault insert gates above. The upsert save path (INSERT ...
+  // ON CONFLICT(id) DO UPDATE) fires this BEFORE INSERT trigger for
+  // an existing row too; at the account cap every rewrite of an
+  // existing user (profile save, restore re-import) aborted as if
+  // it were a new account. A plain duplicate-id insert still dies
+  // on the PK, so the exemption cannot mint an account past the cap.
+  `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} AND NOT EXISTS (SELECT 1 FROM users WHERE id = NEW.id) BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
   'CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL)',
   'CREATE TRIGGER instance_files_limit BEFORE UPDATE ON instance_file_usage ' +
     `WHEN (NEW.bytes > OLD.bytes AND NEW.bytes > ${LIMITS.storage.maxInstanceFileBytes}) OR (NEW.objects > OLD.objects AND NEW.objects > ${LIMITS.storage.maxInstanceFileObjects}) ` +
@@ -174,6 +181,16 @@ export const STORAGE_QUOTA_TRIGGERS = [
     `UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${newSendBytes} - ${oldSendBytes}), objects = MAX(0, objects + (NEW.type = 1) - (OLD.type = 1)); END`,
   // Derived state, never imported from a backup. Preserve over-limit installations and allow cleanup.
   INSTANCE_FILE_USAGE_RECONCILE_SQL,
+  // deep55440 J6: narrow repair for insane rate-limit counters.
+  // The schema bootstrap only seeds a missing counter row
+  // (ON CONFLICT DO NOTHING), so a text/negative/fractional
+  // row_count survived every ensure rerun the cold probe forced.
+  // Only an insane row is rewritten, from the live table count the
+  // counter tracks; a sane (possibly drifted) counter is left to
+  // the cron reconciliation, and the COUNT subquery runs only for
+  // a row that matches the insanity predicate.
+  "UPDATE rate_limit_counters SET row_count = (SELECT COUNT(*) FROM login_attempts_ip WHERE NOT (substr(ip, 1, 2) = '__')) WHERE name = 'login' AND (typeof(row_count) <> 'integer' OR row_count < 0)",
+  "UPDATE rate_limit_counters SET row_count = (SELECT COUNT(*) FROM rate_limit_buckets WHERE NOT (substr(bucket_key, 1, 2) = '__') AND NOT (substr(bucket_key, 1, 9) = 'instance:')) WHERE name = 'strict' AND (typeof(row_count) <> 'integer' OR row_count < 0)",
 ];
 
 

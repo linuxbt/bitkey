@@ -421,7 +421,10 @@ export async function hydrateLockedSession(
   | { kind: 'expired'; session: null; profile: null }
 > {
   const hasOfflineUnlock = hasOfflineUnlockRecord(session.email);
-  if (hasOfflineUnlock && browserReportsOffline()) {
+  // deep55440 F5: confirm a browser-reported offline state with a
+  // fresh probe before skipping the online refresh entirely.
+  if (hasOfflineUnlock && browserReportsOffline()
+    && !(await probeNodeWardenService({ force: true }))) {
     return {
       kind: 'ready',
       session,
@@ -434,7 +437,7 @@ export async function hydrateLockedSession(
     return { kind: 'expired', session: null, profile: null };
   }
   if (refreshOutcome.kind === 'transient') {
-    if (hasOfflineUnlock && (browserReportsOffline() || !(await probeNodeWardenService()))) {
+    if (hasOfflineUnlock && !(await probeNodeWardenService({ force: true }))) {
       return {
         kind: 'ready',
         session,
@@ -886,7 +889,8 @@ export async function performUnlock(
   // Expired offline material was deleted; say so instead of blaming the
   // password, and require an online sign-in to re-enable offline unlock.
   const offlineExpired = !hasOfflineUnlock && hasOfflineUnlockExpired(normalizedEmail);
-  if (offlineExpired && browserReportsOffline()) {
+  if (offlineExpired && browserReportsOffline()
+    && !(await probeNodeWardenService({ force: true }))) {
     return { kind: 'error', message: t('txt_offline_unlock_expired') };
   }
   let derived;
@@ -896,7 +900,7 @@ export async function performUnlock(
     try { derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations); }
     catch (error) {
       if (!offlineKdf) {
-        if (offlineExpired && !(await probeNodeWardenService())) {
+        if (offlineExpired && !(await probeNodeWardenService({ force: true }))) {
           return { kind: 'error', message: t('txt_offline_unlock_expired') };
         }
         throw error;
@@ -926,7 +930,8 @@ export async function performUnlock(
     }
   };
 
-  if (hasOfflineUnlock && browserReportsOffline()) {
+  if (hasOfflineUnlock && browserReportsOffline()
+    && !(await probeNodeWardenService({ force: true }))) {
     return unlockOffline();
   }
 
@@ -936,12 +941,12 @@ export async function performUnlock(
       useRememberToken: true,
     });
   } catch {
-    if (hasOfflineUnlock && (browserReportsOffline() || !(await probeNodeWardenService()))) {
+    if (hasOfflineUnlock && !(await probeNodeWardenService({ force: true }))) {
       return unlockOffline();
     }
     return {
       kind: 'error',
-      message: offlineExpired && !(await probeNodeWardenService())
+      message: offlineExpired && !(await probeNodeWardenService({ force: true }))
         ? t('txt_offline_unlock_expired')
         : t('txt_unlock_failed_master_password_is_incorrect'),
     };

@@ -28,7 +28,14 @@
  * the script throws rather than reporting success and letting the
  * deploy proceed unpinned.
  *
- * Usage: node scripts/ensure-kv.cjs [config-path]
+ * Usage: node scripts/ensure-kv.cjs <config-path>
+ * The config path is required and must name a gitignored local
+ * copy (wrangler.deploy.toml on the `npm run deploy` path,
+ * wrangler.my.toml for `npm run deploy:local`): with no argument
+ * this script used to default to the tracked wrangler.kv.toml
+ * template and pin the production KV id straight into it, and an
+ * explicit tracked-template path did the same. Both are refused
+ * (deep55440 G4); there is no environment-variable fallback.
  * The resolved id is written back into that config file only.
  */
 const { execFileSync } = require('node:child_process');
@@ -36,25 +43,43 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
-// deep3600: strict argv — at most one config-path argument. Extra
+// deep3600: strict argv — exactly one config-path argument. Extra
 // arguments used to be silently ignored, so a typo'd deploy command
 // pinned the KV id into a different config than the operator named.
-const cliArgs = process.argv ? process.argv.slice(2) : [];
-if (cliArgs.length > 1 || (cliArgs.length === 1 && !String(cliArgs[0]).trim())) {
-  throw new Error('[ensure-kv] usage: node scripts/ensure-kv.cjs [config-path] (at most one argument)');
+// deep55440 G4: zero arguments are refused too — the old default
+// was the tracked wrangler.kv.toml template, so a bare invocation
+// pinned the production KV id into a tracked file. The former
+// BITKEY_WRANGLER_CONFIG env fallback is deleted for the same
+// reason (an ambient variable must not redirect the pin-write);
+// the path comes from argv or not at all. A real Node CLI always
+// has argv[0]/argv[1]; only an embedded harness with no argv at
+// all falls back, and then to the gitignored deploy copy, never
+// to a tracked template.
+const rawArgv = Array.isArray(process.argv) ? process.argv : [];
+const cliArgs = rawArgv.slice(2);
+if (cliArgs.length > 1 || (cliArgs.length === 1 && !String(cliArgs[0]).trim())
+  || (cliArgs.length === 0 && rawArgv.length >= 2)) {
+  throw new Error(
+    '[ensure-kv] usage: node scripts/ensure-kv.cjs <config-path> (exactly one argument; ' +
+    'use wrangler.deploy.toml via `npm run deploy` or wrangler.my.toml via `npm run deploy:local`)');
 }
-const CONFIG = path.resolve(
-  REPO_ROOT,
-  cliArgs[0] ||
-    (process.env && process.env.BITKEY_WRANGLER_CONFIG) ||
-    'wrangler.kv.toml'
-);
+const CONFIG = path.resolve(REPO_ROOT, cliArgs[0] || 'wrangler.deploy.toml');
 // deep1080: config path is confined to a .toml file in the repo root;
-// an argument/env value must not point the pin-write elsewhere.
+// an argument must not point the pin-write elsewhere.
 if (path.dirname(CONFIG) !== REPO_ROOT || !CONFIG.endsWith('.toml')) {
   throw new Error('[ensure-kv] config path must be a .toml file in the repository root');
 }
 const CONFIG_NAME = path.basename(CONFIG);
+// deep55440 G4: the tracked templates must never receive the pin,
+// however the path was spelled (./wrangler.kv.toml, an absolute
+// path into the repo root, ...). Production IDs belong in the
+// gitignored wrangler.deploy.toml / wrangler.my.toml copies.
+if (CONFIG_NAME === 'wrangler.toml' || CONFIG_NAME === 'wrangler.kv.toml') {
+  throw new Error(
+    `[ensure-kv] refusing to pin the KV id into the tracked template ${CONFIG_NAME}; ` +
+    'deploy with `npm run deploy` (wrangler.deploy.toml) or copy it to the gitignored ' +
+    'wrangler.my.toml and use `npm run deploy:local`');
+}
 const BINDING = 'ATTACHMENTS_KV';
 const R2_BINDING = 'ATTACHMENTS';
 const WRANGLER_CLI = path.resolve(__dirname, '../node_modules/wrangler/bin/wrangler.js');
@@ -339,14 +364,8 @@ function main() {
     );
   }
   const updated = pinId(toml, id);
-  if (CONFIG_NAME === 'wrangler.toml' || CONFIG_NAME === 'wrangler.kv.toml') {
-    warn(
-      '[ensure-kv] NOTE: the resolved id was written into the tracked template ' +
-        CONFIG_NAME + '.\n[ensure-kv] Move it to the gitignored wrangler.my.toml ' +
-        '(copy of wrangler.kv.toml) and deploy with `npm run deploy:local` ' +
-        'instead of committing production IDs.'
-    );
-  }
+  // Tracked templates were refused up front (deep55440 G4), so the
+  // pin can only land in a gitignored local/deploy copy here.
   // deep840: atomic write so an interrupted build cannot leave a
   // truncated config behind.
   const tmpConfig = `${CONFIG}.tmp-${process.pid}`;

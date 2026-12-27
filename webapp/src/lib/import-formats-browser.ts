@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isPlainImportRecord, isSecretFieldName, noteUnsupportedSection, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -634,26 +634,61 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parseAvastJson(textRaw: string): CiphersImportPayload {
-  const parsed = JSON.parse(textRaw) as { logins?: any[]; notes?: any[]; cards?: any[] };
+  const parsedRaw: unknown = JSON.parse(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
-  for (const value of parsed.logins || []) {
+  // deep55440 E7: non-object document, non-array sections,
+  // non-object entries and unknown non-empty sections (identities,
+  // ...) are counted and named instead of vanishing or importing
+  // as empty '--' shells.
+  if (!isPlainImportRecord(parsedRaw)) {
+    skipImportItem(result);
+    noteUnsupportedSection(result, 'Avast document (not an object; nothing imported)');
+    return result;
+  }
+  const parsed = parsedRaw as { logins?: unknown; notes?: unknown; cards?: unknown };
+  for (const [section, value] of Object.entries(parsedRaw)) {
+    if (['logins', 'notes', 'cards'].includes(section)) continue;
+    let count = 0;
+    if (Array.isArray(value)) {
+      count = value.filter((entry) => entry != null
+        && (typeof entry !== 'object' || Object.keys(entry as object).length > 0)).length;
+    } else if (value && typeof value === 'object') {
+      count = Object.keys(value).length > 0 ? 1 : 0;
+    } else if (txt(value) !== '') count = 1;
+    if (count > 0) noteUnsupportedSection(result, section, count);
+  }
+  const sectionList = (name: 'logins' | 'notes' | 'cards'): any[] => {
+    const value = parsed[name];
+    if (value == null) return [];
+    if (!Array.isArray(value)) {
+      skipImportItem(result);
+      noteUnsupportedSection(result, `Avast ${name} (not a list; entries not imported)`);
+      return [];
+    }
+    return value;
+  };
+  for (const value of sectionList('logins')) {
+    if (!isPlainImportRecord(value)) { skipImportItem(result); continue; }
+    const entry = value as Record<string, any>;
     if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
-    cipher.name = val(value?.custName, '--');
-    cipher.notes = val(value?.note);
+    cipher.name = val(entry?.custName, '--');
+    cipher.notes = val(entry?.note);
     const login = cipher.login as Record<string, unknown>;
-    const uri = normalizeUri(value?.url || '');
+    const uri = normalizeUri(entry?.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
-    login.password = secretVal(value?.pwd);
-    login.username = val(value?.loginName);
+    login.password = secretVal(entry?.pwd);
+    login.username = val(entry?.loginName);
     result.ciphers.push(cipher);
   }
-  for (const value of parsed.notes || []) {
+  for (const value of sectionList('notes')) {
+    if (!isPlainImportRecord(value)) { skipImportItem(result); continue; }
+    const entry = value as Record<string, any>;
     if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     result.ciphers.push({
       type: 2,
-      name: val(value?.label, '--'),
-      notes: val(value?.text),
+      name: val(entry?.label, '--'),
+      notes: val(entry?.text),
       favorite: false,
       reprompt: 0,
       key: null,
@@ -666,23 +701,25 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
       sshKey: null,
     });
   }
-  for (const value of parsed.cards || []) {
+  for (const value of sectionList('cards')) {
+    if (!isPlainImportRecord(value)) { skipImportItem(result); continue; }
+    const entry = value as Record<string, any>;
     if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     result.ciphers.push({
       type: 3,
-      name: val(value?.custName, '--'),
-      notes: val(value?.note),
+      name: val(entry?.custName, '--'),
+      notes: val(entry?.note),
       favorite: false,
       reprompt: 0,
       key: null,
       login: null,
       card: {
-        cardholderName: val(value?.holderName),
-        number: val(value?.cardNumber),
-        code: val(value?.cvv),
-        brand: cardBrand(val(value?.cardNumber)),
-        expMonth: validCardMonth(value?.expirationDate?.month),
-        expYear: val(value?.expirationDate?.year),
+        cardholderName: val(entry?.holderName),
+        number: val(entry?.cardNumber),
+        code: val(entry?.cvv),
+        brand: cardBrand(val(entry?.cardNumber)),
+        expMonth: validCardMonth(entry?.expirationDate?.month),
+        expYear: val(entry?.expirationDate?.year),
       },
       identity: null,
       secureNote: null,

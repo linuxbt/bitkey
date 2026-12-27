@@ -1204,7 +1204,7 @@ function upsertConfigRow(rows: SqlRow[], key: string, value: string): SqlRow[] {
 async function prepareImportedConfigRows(
   env: Env,
   configRows: SqlRow[],
-  userRows: SqlRow[],
+  _userRows: SqlRow[],
   quiesce?: RestoreQuiesce
 ): Promise<SqlRow[]> {
   let nextConfigRows = cloneRows(configRows || []).filter(
@@ -1585,7 +1585,7 @@ async function prepareRemoteAttachmentPayload(
   env: Env,
   payload: BackupPayload,
   files: Record<string, Uint8Array>,
-  source: RemoteAttachmentSource
+  _source: RemoteAttachmentSource
 ): Promise<PreparedBackupImportPayload> {
   const manifestLookup = buildAttachmentBlobLookup(payload.manifest);
   const storageKind = getBlobStorageKind(env);

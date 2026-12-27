@@ -454,8 +454,35 @@ function wireMaxAccessCount(value: unknown): number | null {
   return Math.min(1_000_000, Math.trunc(parsed));
 }
 
+// deep55440 C4: a file Send's data.id is a blob-key segment, not
+// free text. The rule mirrors assertBlobKeySegment in blob-store
+// (the authority that throws when a key is built): a legacy row
+// whose id is a non-string or an illegal segment can never address
+// a blob, so sync isolates it (isSendSyncCompatible) and responses
+// render it as the empty string instead of a value strict clients
+// cannot parse or a segment no download could ever use.
+export function isValidSendFileId(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)
+    && !value.includes('..');
+}
+
+// deep55440 C4: key construction as a value, not a throw — mint /
+// download / upload paths turn an illegal stored segment (send id
+// or file id) into their ordinary 404/400 instead of a 500.
+export function trySendFileObjectKey(sendId: string, fileId: string): string | null {
+  try {
+    return getSendFileObjectKey(sendId, fileId);
+  } catch {
+    return null;
+  }
+}
+
 function normalizeSendDataSizeField(data: Record<string, unknown>): Record<string, unknown> {
   const normalized = { ...data };
+  if ('id' in normalized) {
+    normalized.id = isValidSendFileId(normalized.id) ? normalized.id : '';
+  }
   // deep18240: hidden is boolean on the wire (a stored "false"
   // string read truthy in clients), size is a decimal string of a
   // non-negative integer, sizeName a string.
@@ -562,7 +589,11 @@ export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boole
   const deletionMs = parseStoredSendDateMs(raw);
   // ISO-shaped but invalid calendar date (2026-99-99T...): do not
   // purge on a typo'd future date; owner can still edit it back.
-  if (Number.isNaN(deletionMs) && /^\d{4}-\d{2}-\d{2}T/.test(raw)) return false;
+  // deep55440 C2: the separator spellings the stored-date parser
+  // accepts (lowercase t, space) get the same spare — the purge
+  // order below already tiers them as not-due, so purging them
+  // here would contradict the batch order.
+  if (Number.isNaN(deletionMs) && /^\d{4}-\d{2}-\d{2}[Tt ]/.test(raw)) return false;
   return Number.isNaN(deletionMs) || nowMs >= deletionMs;
 }
 
@@ -644,11 +675,32 @@ const SEND_PURGE_BATCH_LIMIT = 100;
 // 'now' it actually precedes (and vice versa). GLOB guard stays;
 // an invalid-calendar stamp reads unixepoch NULL, so it never
 // lands in tier 0 and the date() IS NULL tier-2 arm still spares it.
+// deep55440 C2: one normalized reading of the stored deletion
+// date for selection and batch order, matching what
+// parseStoredSendDateMs accepts in JS: surrounding whitespace is
+// trimmed and the lowercase t/z spellings fold to T/Z (SQLite
+// date()/unixepoch() reject both, so a due lowercase/space/
+// date-only row was never selected, while a future one read as
+// garbage and starved the batch from tier 1). The space separator
+// and date-only forms ride the same unixepoch branch. Binds are
+// unchanged in count and order: selection nowIso, tier-0 nowIso,
+// tier-2 nowMs.
+const SEND_DELETION_DATE_NORM =
+  "replace(replace(TRIM(deletion_date, char(9,10,13,32)), 't', 'T'), 'z', 'Z')";
+const SEND_DELETION_DATE_GLOB =
+  "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ]*'";
+const SEND_DELETION_DUE_ISO =
+  `((${SEND_DELETION_DATE_NORM} GLOB ${SEND_DELETION_DATE_GLOB} ` +
+  `OR (length(${SEND_DELETION_DATE_NORM}) = 10 ` +
+  `AND ${SEND_DELETION_DATE_NORM} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')) ` +
+  `AND unixepoch(${SEND_DELETION_DATE_NORM}, 'subsec') <= unixepoch(?, 'subsec'))`;
+const SEND_PURGE_SELECTION =
+  `(${SEND_DELETION_DUE_ISO} OR date(${SEND_DELETION_DATE_NORM}) IS NULL)`;
 const SEND_PURGE_ORDER_BY =
-  "ORDER BY CASE WHEN deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND unixepoch(deletion_date, 'subsec') <= unixepoch(?, 'subsec') THEN 0 " +
-  "WHEN (length(deletion_date) BETWEEN 10 AND 13 AND deletion_date NOT GLOB '*[^0-9]*' " +
-  'AND CASE WHEN length(deletion_date) <= 10 THEN CAST(deletion_date AS INTEGER) * 1000 ELSE CAST(deletion_date AS INTEGER) END > ?) ' +
-  "OR (deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(deletion_date) IS NULL) THEN 2 " +
+  `ORDER BY CASE WHEN ${SEND_DELETION_DUE_ISO} THEN 0 ` +
+  `WHEN (length(${SEND_DELETION_DATE_NORM}) BETWEEN 10 AND 13 AND ${SEND_DELETION_DATE_NORM} NOT GLOB '*[^0-9]*' ` +
+  `AND CASE WHEN length(${SEND_DELETION_DATE_NORM}) <= 10 THEN CAST(${SEND_DELETION_DATE_NORM} AS INTEGER) * 1000 ELSE CAST(${SEND_DELETION_DATE_NORM} AS INTEGER) END > ?) ` +
+  `OR (${SEND_DELETION_DATE_NORM} GLOB ${SEND_DELETION_DATE_GLOB} AND date(${SEND_DELETION_DATE_NORM}) IS NULL) THEN 2 ` +
   'ELSE 1 END, deletion_date ASC';
 export async function purgeExpiredSendsForUser(
   env: Env,
@@ -664,7 +716,7 @@ export async function purgeExpiredSendsForUser(
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND unixepoch(deletion_date, \'subsec\') <= unixepoch(?, \'subsec\')) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND ' + SEND_PURGE_SELECTION + ' ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
     .bind(userId, nowIso, nowIso, nowDate.getTime(), SEND_PURGE_BATCH_LIMIT)
     .all<{ id: string }>();
   const purgedIds: string[] = [];
@@ -816,7 +868,7 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
   // deep4800: unparseable deletion_date rows are purge candidates
   // too (see purgeExpiredSendsForUser); purgeExpiredSend re-checks.
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND unixepoch(deletion_date, \'subsec\') <= unixepoch(?, \'subsec\')) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE ' + SEND_PURGE_SELECTION + ' ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
     .bind(now, now, nowDate.getTime(), Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;
@@ -1054,8 +1106,11 @@ export function extractBearerToken(request: Request): string | null {
 export function isSendSyncCompatible(send: Send): boolean {
   if (!isValidEncString(send.name) || !isValidEncString(send.key)) return false;
   const data = parseStoredSendData(send);
+  // deep55440 C4: a file Send whose data.id is not a usable blob
+  // segment is isolated like a non-EncString payload — syncing it
+  // would hand every client a file reference no download can use.
   return wireSendType(send.type) === SendType.File
-    ? isValidEncString(data.fileName)
+    ? isValidEncString(data.fileName) && isValidSendFileId(data.id)
     : isValidEncString(data.text);
 }
 
@@ -1145,8 +1200,17 @@ function sendPasswordLockMessage(retryAfterSeconds: number): string {
   return `Too many failed send password attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`;
 }
 
+// deep55440 J3: both password-lock 429 shapes carry Retry-After
+// (whole seconds, at least 1) like the identity lockouts, so
+// clients back off for the stated window instead of guessing.
+function sendPasswordRetryAfterHeader(retryAfterSeconds: number): string {
+  return String(Math.max(1, Math.ceil(retryAfterSeconds) || 1));
+}
+
 export function sendPasswordLockedErrorResponse(retryAfterSeconds: number): Response {
-  return errorResponse(sendPasswordLockMessage(retryAfterSeconds), 429);
+  const response = errorResponse(sendPasswordLockMessage(retryAfterSeconds), 429);
+  response.headers.set('Retry-After', sendPasswordRetryAfterHeader(retryAfterSeconds));
+  return response;
 }
 
 export function sendPasswordLockedOAuthResponse(retryAfterSeconds: number): Response {
@@ -1162,7 +1226,8 @@ export function sendPasswordLockedOAuthResponse(retryAfterSeconds: number): Resp
         Object: 'error',
       },
     },
-    429
+    429,
+    { 'Retry-After': sendPasswordRetryAfterHeader(retryAfterSeconds) }
   );
 }
 

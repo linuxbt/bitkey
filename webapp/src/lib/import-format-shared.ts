@@ -26,12 +26,47 @@ export function hasSecretValue(v: unknown): boolean {
   return typeof v === 'string' && v.length > 0;
 }
 
+// deep55440 E10: api/access keys, recovery/backup codes, seed
+// phrases and card codes are secrets too, in English and Chinese
+// spellings. Word-boundary shapes (pin/cvv/cvc) stay bounded so a
+// field like "author" or "shipping" is not masked by accident;
+// no bare "auth" alternative for the same reason.
 const SECRET_FIELD_NAME_PATTERN =
-  /password|passphrase|passwd|passwort|pwd|secret|token|private_?key|totp|otp|credential/i;
+  /password|passphrase|passwd|passwort|pwd|secret|token|private[\s_-]?key|totp|otp|credential|api[\s_-]?key|access[\s_-]?key|recovery[\s_-]?code|backup[\s_-]?code|seed[\s_-]?phrase|mnemonic|密码|密钥|令牌|恢复码|私钥/i;
 
 export function isSecretFieldName(raw: unknown): boolean {
   const name = txt(raw);
-  return SECRET_FIELD_NAME_PATTERN.test(name) || /(^|[\s_-])pin([\s_-]|$)/i.test(name);
+  return SECRET_FIELD_NAME_PATTERN.test(name)
+    || /(^|[\s_-])pin([\s_-]|$)/i.test(name)
+    || /(^|[\s_-])cv[vc]\d?([\s_-]|$)/i.test(name);
+}
+
+export function isPlainImportRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// deep55440: preserved-but-degraded / unsupported source content is
+// counted and named so the import summary warns instead of
+// reporting a clean migration.
+export function noteUnsupportedSection(
+  result: CiphersImportPayload, label: string, count = 1
+): void {
+  if (count <= 0) return;
+  result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+  result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
+}
+
+// deep55440 E3: an explicitly declared folder/vault with no items
+// (or none referencing it) still exists in the source and must be
+// recreated empty instead of vanishing. Same-name folders merge
+// into one here (addFolder does the same); that merge is a known
+// list-only limitation, not changed in this batch.
+export function ensureImportFolder(result: CiphersImportPayload, folderName: unknown): void {
+  const name = txt(folderName).replace(/\\/g, '/');
+  if (!name || name === '(none)') return;
+  if (!result.folders.some((folder) => folder.name === name)) {
+    result.folders.push({ name });
+  }
 }
 
 // Count a source entry the parser could not import (empty, unsupported,

@@ -392,7 +392,19 @@ export async function pruneAuditLogsToMax(
   return total;
 }
 
-export async function clearAuditLogs(db: D1Database): Promise<number> {
+export interface ClearAuditLogsResult {
+  deleted: number;
+  /**
+   * deep55440 I2: the per-call batch cap stopped the clear while
+   * the last batch was still full, so rows may remain — callers
+   * must not report the log as empty; refetch/repeat instead.
+   */
+  truncated: boolean;
+}
+
+export async function clearAuditLogsWithStatus(
+  db: D1Database
+): Promise<ClearAuditLogsResult> {
   let total = 0;
   for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
     const result = await db
@@ -401,9 +413,15 @@ export async function clearAuditLogs(db: D1Database): Promise<number> {
       .run();
     const changes = Number(result.meta.changes ?? 0);
     total += changes;
-    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) {
+      return { deleted: total, truncated: false };
+    }
   }
-  return total;
+  return { deleted: total, truncated: true };
+}
+
+export async function clearAuditLogs(db: D1Database): Promise<number> {
+  return (await clearAuditLogsWithStatus(db)).deleted;
 }
 
 // deep37440 G-L9: same ceiling the admin handler enforces, applied

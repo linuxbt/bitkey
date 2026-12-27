@@ -810,8 +810,9 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule">
                 <label className="field">
                   <span><input autoComplete="off" type="checkbox" checked={offlineUnlock} onChange={(event) => {
-                    setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked);
-                    setOfflineUnlock(event.currentTarget.checked);
+                    // deep55440 F1: render the persisted state, not
+                    // the requested one, when storage is blocked.
+                    setOfflineUnlock(setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked));
                   }} /> {t('txt_offline_unlock_opt_in')}</span>
                 </label>
                 <div className="field-help">{t('txt_offline_unlock_opt_in_help')}</div>
@@ -1127,7 +1128,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                 its QR invites backing up a useless code. */}
             {!totpLocked && (
             <div className="totp-qr">
-              {showTotpQr && <img src={qrDataUrl} alt="TOTP QR" width={220} height={220} />}
+              {showTotpQr && <img src={qrDataUrl} alt={t('txt_totp_qr_code_alt')} width={220} height={220} />}
               <button type="button" className="btn btn-secondary small" aria-expanded={showTotpQr} onClick={() => setShowTotpQr(!showTotpQr)}>
                 <QrCode size={16} /> {showTotpQr ? t('txt_hide') : t('txt_reveal')} QR
               </button>

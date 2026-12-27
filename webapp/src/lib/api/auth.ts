@@ -76,11 +76,53 @@ function randomHex(length: number): string {
   return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, length);
 }
 
+// deep55440 F1: localStorage access itself can throw (blocked
+// storage/cookies, private-mode quota). Session/device/remember
+// bookkeeping must degrade to in-memory behaviour instead of
+// aborting login or, worse, stopping logout cleanup halfway
+// (setSession(null) throwing left profile/phase/offline cleanup
+// unrun). The account-anchor pin below deliberately does NOT use
+// these helpers: it stays fail-closed.
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable: callers keep working from memory.
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // One failing removal must not skip the remaining cleanup.
+  }
+}
+
+// Temporary device id for when storage is unavailable: generated
+// once per page load and reused, so the login request and the
+// device-management page agree on "this device" within the
+// session instead of minting a fresh id per call.
+let ephemeralDeviceIdentifier = '';
+
 function getOrCreateDeviceIdentifier(): string {
-  const current = (localStorage.getItem(DEVICE_IDENTIFIER_KEY) || '').trim();
-  if (current) return current;
+  const current = (safeStorageGet(DEVICE_IDENTIFIER_KEY) || '').trim();
+  if (current) {
+    ephemeralDeviceIdentifier = current;
+    return current;
+  }
+  if (ephemeralDeviceIdentifier) return ephemeralDeviceIdentifier;
   const next = `${randomHex(8)}-${randomHex(4)}-${randomHex(4)}-${randomHex(4)}-${randomHex(12)}`;
-  localStorage.setItem(DEVICE_IDENTIFIER_KEY, next);
+  ephemeralDeviceIdentifier = next;
+  safeStorageSet(DEVICE_IDENTIFIER_KEY, next);
   return next;
 }
 
@@ -93,15 +135,15 @@ function guessDeviceName(): string {
 }
 
 export function clearRememberTwoFactorToken(): void {
-  localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
-  localStorage.removeItem(DEVICE_TRUST_OPT_IN_KEY);
+  safeStorageRemove(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
+  safeStorageRemove(DEVICE_TRUST_OPT_IN_KEY);
 }
 
 export function loadSession(): SessionState | null {
   try {
     // Discard the previous JS-readable token even when there is no saved session.
-    localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
-    localStorage.removeItem(LEGACY_PROFILE_SNAPSHOT_KEY);
+    safeStorageRemove(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
+    safeStorageRemove(LEGACY_PROFILE_SNAPSHOT_KEY);
     // Old builds parked plaintext TOTP setup secrets in localStorage;
     // sweep them on every load, not only when Settings is opened.
     const legacyTotpSecretKeys: string[] = [];
@@ -109,7 +151,7 @@ export function loadSession(): SessionState | null {
       const key = localStorage.key(index);
       if (key?.startsWith('nodewarden.totp.secret.')) legacyTotpSecretKeys.push(key);
     }
-    for (const key of legacyTotpSecretKeys) localStorage.removeItem(key);
+    for (const key of legacyTotpSecretKeys) safeStorageRemove(key);
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SessionState> & Partial<PersistedSessionState>;
@@ -145,7 +187,7 @@ export function loadSession(): SessionState | null {
 export function saveSession(session: PersistedSessionState | null): void {
   if (!session) {
     clearProfileSnapshot();
-    localStorage.removeItem(SESSION_KEY);
+    safeStorageRemove(SESSION_KEY);
     return;
   }
   const persisted: PersistedSessionState = {
@@ -156,8 +198,13 @@ export function saveSession(session: PersistedSessionState | null): void {
   // above; no token, key or password reaches localStorage (see
   // .github/codeql-exclusions.yml). The suppression directive below must
   // stand alone on its own line or the analyzer ignores it.
-  // codeql[js/clear-text-storage-of-sensitive-data]
-  localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
+  try {
+    // codeql[js/clear-text-storage-of-sensitive-data]
+    localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
+  } catch {
+    // deep55440 F1: blocked storage must not abort login/logout;
+    // the in-memory session still applies for this page load.
+  }
 }
 
 export function loadProfileSnapshot(email?: string | null): Profile | null {
@@ -197,7 +244,7 @@ export function stripProfileSecrets(profile: Profile | null): Profile | null {
 }
 
 export function getCurrentDeviceIdentifier(): string {
-  return (localStorage.getItem(DEVICE_IDENTIFIER_KEY) || '').trim();
+  return (safeStorageGet(DEVICE_IDENTIFIER_KEY) || '').trim() || ephemeralDeviceIdentifier;
 }
 
 export async function deriveLoginHash(email: string, password: string, fallbackIterations: number): Promise<PreloginResult> {
@@ -260,7 +307,7 @@ export async function loginWithPassword(
     if (options.rememberDevice) {
       body.set('twoFactorRemember', '1');
     }
-  } else if (options?.useRememberToken && localStorage.getItem(DEVICE_TRUST_OPT_IN_KEY) === '1') {
+  } else if (options?.useRememberToken && safeStorageGet(DEVICE_TRUST_OPT_IN_KEY) === '1') {
     // Logout can clear consent offline. Only the server can read and verify the cookie.
     body.set('twoFactorProvider', '5');
   }
@@ -276,7 +323,7 @@ export async function loginWithPassword(
   });
   const result = (await parseJson<TokenSuccess | TokenError>(resp)) || {};
   if (options?.totpCode && resp.ok && 'access_token' in result) {
-    if (options.rememberDevice) localStorage.setItem(DEVICE_TRUST_OPT_IN_KEY, '1');
+    if (options.rememberDevice) safeStorageSet(DEVICE_TRUST_OPT_IN_KEY, '1');
     else clearRememberTwoFactorToken();
   }
   return result;
@@ -505,6 +552,18 @@ export async function getPasswordHint(email: string): Promise<{ masterPasswordHi
   return { masterPasswordHint: body.masterPasswordHint ?? null };
 }
 
+// deep55440 J4: Retry-After is either delay-seconds or an
+// HTTP-date. Returns null when absent/unparseable.
+export function parseRetryAfterMs(value: string | null, now = Date.now()): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(trimmed);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
 export interface AuthedFetchOptions {
   // Monotonic counter the owner bumps on lock/logout. A 401 refresh that
   // started before the bump must not resurrect the locked/logged-out
@@ -565,6 +624,7 @@ export function createAuthedFetch(
       const maxAttempts = idempotent ? 3 : 1;
       let lastError: unknown;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        let retryDelayMs = 250 * (2 ** attempt) + Math.floor(Math.random() * 120);
         try {
           // deep2760: authenticated responses must not sit in the HTTP
           // cache; an explicit caller cache mode still wins.
@@ -573,6 +633,16 @@ export function createAuthedFetch(
           captureRotatedRecoveryCode(response);
           if (response.status !== 429 && (response.status < 500 || response.status >= 600)) {
             return response;
+          }
+          // deep55440 J4: honour Retry-After on 429. A wait over
+          // 2s is the server asking us to back off properly —
+          // surface the 429 now instead of retrying inside the
+          // window (which only burns the caller's budget and can
+          // extend the lockout). A shorter wait floors the delay.
+          if (response.status === 429) {
+            const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'));
+            if (retryAfterMs !== null && retryAfterMs > 2000) return response;
+            if (retryAfterMs !== null) retryDelayMs = Math.max(retryDelayMs, retryAfterMs);
           }
           lastError = new Error(`HTTP ${response.status}`);
           if (attempt === maxAttempts - 1) {
@@ -585,8 +655,7 @@ export function createAuthedFetch(
             throw error;
           }
         }
-        const delayMs = 250 * (2 ** attempt) + Math.floor(Math.random() * 120);
-        await new Promise((resolve) => globalThis.setTimeout(resolve, delayMs));
+        await new Promise((resolve) => globalThis.setTimeout(resolve, retryDelayMs));
       }
       throw lastError instanceof Error ? lastError : new Error('Request failed');
     };

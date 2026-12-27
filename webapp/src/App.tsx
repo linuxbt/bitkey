@@ -1225,13 +1225,20 @@ export default function App() {
     setDecryptedSends([]);
     setCachedVaultCore(null);
     queryClient.clear();
-    setSession(null);
-    clearProfileSnapshot();
-    clearOfflineUnlockRecord();
-    clearRememberTwoFactorToken();
-    clearPasswordSecurityCache();
-    clearBackupAndGeneratorCaches();
-    clearWebsiteIconCache();
+    // deep55440 F1: storage-touching cleanup steps are isolated —
+    // one throwing (blocked localStorage) must not abort the rest
+    // of logout and leave profile/phase/decrypted state behind.
+    for (const cleanup of [
+      () => setSession(null),
+      () => clearProfileSnapshot(),
+      () => clearOfflineUnlockRecord(),
+      () => clearRememberTwoFactorToken(),
+      () => clearPasswordSecurityCache(),
+      () => clearBackupAndGeneratorCaches(),
+      () => clearWebsiteIconCache(),
+    ]) {
+      try { cleanup(); } catch { /* keep cleaning up */ }
+    }
     // deep960: the encrypted vault snapshot must not outlive logout
     // (lock keeps it for fast unlock; logout drops it entirely).
     // deep2760: vaultCacheKey is profile.id once the profile loads but

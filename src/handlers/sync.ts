@@ -2,7 +2,8 @@ import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse, Use
 import { isSendEnabled } from '../../shared/features';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
-import { cipherToResponse, epochDateMs, isCipherResponseSyncCompatible, isValidEncString, sanitizeResponseDate, shouldPreserveRepairableCipherUris } from './ciphers';
+import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, sanitizeResponseDate, shouldPreserveRepairableCipherUris } from './ciphers';
+import { normalizeRevisionDate } from '../services/storage-revision-repo';
 import { mapUserRow, USER_SELECT_COLUMNS } from '../services/storage-user-repo';
 import { isSendDeletionDue, isSendSyncCompatible, sendToResponse } from './sends';
 import {
@@ -27,21 +28,9 @@ function isSyncUuid(value: unknown): boolean {
   return typeof value === 'string' && SYNC_UUID_RE.test(value);
 }
 
-// deep31440: a garbage/epoch/far-future stored revision must not
-// produce a 0 or pinned-future revisionStamp (clients then believe
-// themselves current forever); normalize epoch/ISO, else fall back
-// to now so the client resyncs.
-function normalizeSyncRevisionDate(value: unknown): string {
-  const epochMs = epochDateMs(value);
-  const parsed = epochMs ?? (typeof value === 'string' && !/^\d+$/.test(value.trim())
-    ? Date.parse(value)
-    : NaN);
-  if (!Number.isFinite(parsed) || parsed <= 0
-    || parsed > Date.now() + 5 * 60 * 1000) {
-    return new Date().toISOString();
-  }
-  return new Date(parsed).toISOString();
-}
+// deep55440 B3/J1: revision normalization is shared with
+// /api/accounts/revision-date (normalizeRevisionDate in
+// storage-revision-repo); sync must not keep its own copy.
 
 export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User): Promise<Response> {
   // stalefix: bootstrap revision and vault payload must come from
@@ -106,7 +95,7 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     if ((!profileMoved && !revisionMoved) || attempt === 1) break;
     vaultData = await storage.getSyncSnapshot(userId, { excludeSends, excludeDomains });
   }
-  const revisionDate = normalizeSyncRevisionDate(vaultData.revisionDate);
+  const revisionDate = normalizeRevisionDate(vaultData.revisionDate);
   const { allPasskeys } = vaultData;
   const accountPasskeys = allPasskeys.filter((credential) => credential.purpose === 'login');
   const hasTwoFactorPasskey = allPasskeys.some((credential) => credential.purpose === 'twoFactor');

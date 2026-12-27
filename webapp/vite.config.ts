@@ -426,6 +426,45 @@ async function connectorNavigation(request) {
   return { response, warming };
 }
 
+// deep55440 F2: connector scripts are network-first with cache
+// fallback, like their documents. They are unhashed protocol code:
+// cache-first paired a fresh connector page with a stale script
+// from the previous deploy until the service worker updated, and
+// the two halves must agree on the postMessage contract. The
+// precached/runtime copy remains the offline fallback, validated
+// by content type like every other static entry.
+async function networkFirstConnectorScript(request) {
+  const pathname = new URL(request.url).pathname;
+  let response;
+  try {
+    response = await fetch(request);
+  } catch {
+    for (const cacheName of [APP_SHELL_CACHE, RUNTIME_CACHE]) {
+      let cache = null;
+      try { cache = await caches.open(cacheName); } catch { cache = null; }
+      if (!cache) continue;
+      let cached = null;
+      try { cached = await cache.match(pathname); } catch { cached = null; }
+      if (cached && isExpectedStaticResponse(pathname, cached)) return cached;
+    }
+    return new Response('WebAuthn connector is unavailable while offline.', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
+    });
+  }
+  if (isExpectedStaticResponse(pathname, response)) {
+    try {
+      const copy = response.clone();
+      void caches.open(RUNTIME_CACHE)
+        .then((cache) => cache.put(pathname, copy))
+        .then(() => caches.open(RUNTIME_CACHE))
+        .then((cache) => trimRuntimeCache(cache, 120))
+        .catch(() => { /* cache write is best-effort */ });
+    } catch { /* cloning failed: serve the response uncached */ }
+  }
+  return response;
+}
+
 async function trimRuntimeCache(cache, maxEntries) {
   // deep37440: trimming is cache housekeeping; its failure must
   // never surface to a navigation or connector page.
@@ -520,6 +559,12 @@ self.addEventListener('fetch', (event) => {
     const navigation = networkFirstNavigation(request);
     event.respondWith(navigation.then((result) => result.response));
     event.waitUntil(navigation.then((result) => result.warming).catch(() => {}));
+    return;
+  }
+
+  if (CONNECTOR_SCRIPT_PATHS.has(url.pathname)
+    && destinationMatchesStaticPath(request, url.pathname)) {
+    event.respondWith(networkFirstConnectorScript(request));
     return;
   }
 
@@ -706,7 +751,10 @@ function assertNoSymlinkedBuildPaths(): void {
         continue;
       }
       const ext = path.extname(entry.name).toLowerCase();
-      const extensionlessLicense = entry.name === 'LICENSE';
+      // deep55440 G5: only the payment-logos license may publish
+      // extensionless; a LICENSE dropped anywhere else in public/
+      // is refused like any other non-allowlisted file.
+      const extensionlessLicense = rel === 'payment-logos/LICENSE';
       // deep43440 G1: a non-directory must be a regular file — a
       // FIFO/socket/device node is not a publishable asset.
       if (!entry.isFile()
@@ -1169,6 +1217,65 @@ export default defineConfig(({ mode }) => {
           '**/*authenticator*.txt',
           '**/*totp*.json',
           '**/*totp*.txt',
+          // deep55440 G1: remaining .gitignore shapes the deny list
+          // had not mirrored — arbitrary SSH key names, agent/IDE
+          // state, logs, tmp trees, renamed exports/recovery files,
+          // underscore backup-settings/destination dumps, XML and
+          // tarball exports, bare credential/secret files and
+          // kubeconfigs. None matches a frontend asset path.
+          '**/id_*',
+          '**/.mcp.json',
+          '**/settings.json',
+          '**/opencode.jsonc',
+          '**/.claude/**',
+          '**/.cursor/**',
+          '**/.vscode/**',
+          '**/.idea/**',
+          '**/.reasonix/**',
+          '**/*.log',
+          '**/tmp/**',
+          '**/.tmp/**',
+          '**/.tmp-bitwarden-clients/**',
+          '**/*-export.zip',
+          '**/bitwarden.csv',
+          '**/my-passwords.txt',
+          '**/*recovery-key*.json',
+          '**/bitkey-recovery*.json',
+          '**/*backup_settings*',
+          '**/*backup_destination*',
+          '**/*-export.xml',
+          '**/*_export.xml',
+          '**/bitwarden*.xml',
+          '**/bitkey*.tar.gz',
+          '**/credentials',
+          '**/secrets',
+          '**/*.kubeconfig',
+          '**/kubeconfig',
+          '**/*kubeconfig*.yaml',
+          '**/*kubeconfig*.yml',
+          '**/*kubeconfig*.json',
+          '**/*kubeconfig*.txt',
+          '**/*.tsbuildinfo',
+          '**/Thumbs.db',
+          '**/.DS_Store',
+          '**/seed-phrase*.json',
+          '**/mnemonic*.json',
+          '**/vault-export*.json',
+          '**/vault-export*.csv',
+          '**/vault-export*.zip',
+          '**/vault-export*.txt',
+          '**/bitkey-backup*.zip',
+          '**/bitkey_backup*.zip',
+          '**/nodewarden_backup*.zip',
+          '**/nodewarden_remote_backup*.zip',
+          '**/backup_*.zip',
+          '**/my_backup.zip',
+          '**/vault_data.json',
+          '**/recovery_codes*.txt',
+          '**/*backup*credential*.json',
+          '**/*backup*credential*.txt',
+          '**/*backup*credential*.env',
+          '**/wrangler.my.toml.*',
         ],
       },
       proxy: {

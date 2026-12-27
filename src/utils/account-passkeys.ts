@@ -12,6 +12,7 @@ import type {
   WebAuthnPrfDecryptionOption,
 } from '../types';
 import { base64UrlToBytes, bytesToBase64Url } from './passkey';
+import { isCanonicalBase64UrlSegment } from './canonical-base64';
 import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from './origins';
 
 const ACCOUNT_PASSKEY_TOKEN_TYPE = 'nodewarden.account-passkey.challenge.v1';
@@ -147,6 +148,17 @@ export async function verifyAccountPasskeyToken(
     if (String(token || '').length > 4096) return null;
     const parts = String(token || '').split('.');
     if (parts.length !== 3) return null;
+    // deep55440 H3: canonical unpadded base64url in every segment
+    // (same rule JWT/UVT already enforce) — padded, standard-
+    // alphabet or nonzero-trailing-bit spellings of the same signed
+    // bytes are refused, not normalized. The header must be exactly
+    // the producer's {alg, typ} set; extra header fields (kid, crit,
+    // ...) are never minted here and must not ride a valid signature.
+    if (!parts.every((part) => isCanonicalBase64UrlSegment(part))) return null;
+    const header = decodeJson<Record<string, unknown>>(parts[0]);
+    if (!header || typeof header !== 'object' || Array.isArray(header)
+      || Object.keys(header).sort().join(',') !== 'alg,typ'
+      || header.alg !== 'HS256' || header.typ !== 'JWT') return null;
     const data = `${parts[0]}.${parts[1]}`;
     const expected = await hmacSha256(env.JWT_SECRET, data);
     const actual = base64UrlToBytes(parts[2]);
@@ -156,8 +168,13 @@ export async function verifyAccountPasskeyToken(
     if (diff !== 0) return null;
 
     const payload = decodeJson<AccountPasskeyTokenPayload>(parts[1]);
-    if (!payload || payload.typ !== ACCOUNT_PASSKEY_TOKEN_TYPE || payload.scope !== scope) return null;
-    if (!payload.challenge || !payload.rpId || !Number.isFinite(payload.exp)) return null;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || Object.keys(payload).sort().join(',') !== 'challenge,exp,iat,rpId,scope,typ,userId'
+      || payload.typ !== ACCOUNT_PASSKEY_TOKEN_TYPE || payload.scope !== scope) return null;
+    if (typeof payload.challenge !== 'string' || !payload.challenge
+      || typeof payload.rpId !== 'string' || !payload.rpId
+      || (payload.userId !== null && typeof payload.userId !== 'string')
+      || !Number.isFinite(payload.exp)) return null;
     // deep1320: iat must exist, not be in the future, and the
     // lifetime must not exceed the scope TTL (+ skew).
     if (!Number.isFinite(payload.iat) || payload.iat > Date.now() + 30_000) return null;

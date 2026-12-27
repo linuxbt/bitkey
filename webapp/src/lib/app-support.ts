@@ -1,6 +1,6 @@
 import { hkdf } from '@/lib/crypto';
 import { cipherFieldMetadata } from './cipher-fields';
-import { uriDedupeKey } from './import-format-shared';
+import { isSecretFieldName, uriDedupeKey } from './import-format-shared';
 import { t } from '@/lib/i18n';
 import type { VaultDraft } from '@/lib/types';
 import type { ImportResultSummary } from '@/components/ImportPage';
@@ -264,6 +264,114 @@ function buildEmptyImportDraft(type: number): VaultDraft {
   };
 }
 
+
+// deep55440 E2: plaintext draft conversion read only the section
+// matching the cipher type and only its known keys, so a
+// non-matching payload (a login item also carrying card data, a
+// card carrying login credentials) and unknown keys at any level
+// were silently dropped on import. Preserve every non-empty such
+// value as a custom field (hidden when secret-shaped) instead of
+// merely counting the loss. Keys handled elsewhere in the import
+// pipeline (ids, folder/collection assignment, attachment
+// metadata, trash/archive/creation stamps) are not duplicated
+// into fields.
+const IMPORT_DRAFT_SECTION_KEYS: Record<string, { type: number; keys: string[] }> = {
+  login: {
+    type: 1,
+    keys: ['username', 'password', 'totp', 'uris', 'uri', 'fido2Credentials',
+      'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate'],
+  },
+  secureNote: { type: 2, keys: ['type'] },
+  card: { type: 3, keys: ['cardholderName', 'number', 'brand', 'expMonth', 'expYear', 'code'] },
+  identity: {
+    type: 4,
+    keys: ['title', 'firstName', 'middleName', 'lastName', 'username', 'company',
+      'ssn', 'passportNumber', 'licenseNumber', 'email', 'phone', 'address1',
+      'address2', 'address3', 'city', 'state', 'postalCode', 'country'],
+  },
+  sshKey: { type: 5, keys: ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'] },
+  bankAccount: {
+    type: 6,
+    keys: ['bankName', 'nameOnAccount', 'accountType', 'accountNumber',
+      'routingNumber', 'branchNumber', 'pin', 'swiftCode', 'iban', 'bankContactPhone'],
+  },
+  driversLicense: {
+    type: 7,
+    keys: ['firstName', 'middleName', 'lastName', 'dateOfBirth', 'licenseNumber',
+      'issuingCountry', 'issuingState', 'issueDate', 'expirationDate',
+      'issuingAuthority', 'licenseClass'],
+  },
+  passport: {
+    type: 8,
+    keys: ['surname', 'givenName', 'dateOfBirth', 'sex', 'birthPlace',
+      'nationality', 'issuingCountry', 'passportNumber', 'passportType',
+      'nationalIdentificationNumber', 'issuingAuthority', 'issueDate', 'expirationDate'],
+  },
+};
+
+const IMPORT_DRAFT_KNOWN_TOP_KEYS = new Set([
+  'type', 'name', 'notes', 'favorite', 'reprompt', 'key', 'fields',
+  'passwordHistory', 'id', 'folderId', 'organizationId', 'collectionIds',
+  'attachments', 'attachments2', 'deletedDate', 'archivedDate',
+  'creationDate', 'revisionDate', 'object',
+  ...Object.keys(IMPORT_DRAFT_SECTION_KEYS),
+]);
+
+function preserveUnmappedImportDraftData(
+  cipher: Record<string, unknown>, draft: VaultDraft
+): void {
+  const sensitiveKey = (label: string): boolean => {
+    const key = label.split('.').pop() || label;
+    return isSecretFieldName(label) || isSecretFieldName(key)
+      || ['number', 'code', 'ssn', 'passportNumber', 'licenseNumber',
+        'accountNumber', 'routingNumber', 'iban'].includes(key);
+  };
+  const addField = (label: string, value: unknown): void => {
+    if (value === null || value === undefined || value === '') return;
+    if (Array.isArray(value) && value.length === 0) return;
+    if (value && typeof value === 'object' && Object.keys(value).length === 0) return;
+    const text = typeof value === 'string' ? value
+      : typeof value === 'number' || typeof value === 'boolean' ? String(value)
+        : JSON.stringify(value);
+    if (!text) return;
+    if (draft.customFields.some((field) => field.label === label && field.value === text)) return;
+    draft.customFields.push({
+      type: sensitiveKey(label) ? 1 : 0,
+      label,
+      value: text,
+    });
+  };
+  for (const [key, value] of Object.entries(cipher)) {
+    if (!IMPORT_DRAFT_KNOWN_TOP_KEYS.has(key)) addField(key, value);
+  }
+  for (const [section, spec] of Object.entries(IMPORT_DRAFT_SECTION_KEYS)) {
+    const raw = cipher[section];
+    if (raw === null || raw === undefined) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      addField(section, raw);
+      continue;
+    }
+    const record = raw as Record<string, unknown>;
+    for (const [key, value] of Object.entries(record)) {
+      // Matching section: known keys already landed in native
+      // slots. Non-matching section: every value is unmapped.
+      if (spec.type === draft.type && spec.keys.includes(key)) continue;
+      addField(`${section}.${key}`, value);
+    }
+  }
+  if (Array.isArray(cipher.fields)) {
+    for (const rawField of cipher.fields) {
+      if (!rawField || typeof rawField !== 'object' || Array.isArray(rawField)) continue;
+      const field = rawField as Record<string, unknown>;
+      const label = asText(field.name).trim() || 'field';
+      for (const [key, value] of Object.entries(field)) {
+        if (['name', 'value', 'type', 'linkedId'].includes(key)) continue;
+        addField(`${label}.${key}`, value);
+      }
+    }
+  }
+}
+
 export function importCipherToDraft(cipher: Record<string, unknown>, folderId: string | null): VaultDraft {
   const type = Number(cipher.type || 1) || 1;
   const draft = buildEmptyImportDraft(type);
@@ -454,6 +562,7 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
       : null;
   }
 
+  preserveUnmappedImportDraftData(cipher, draft);
   return draft;
 }
 
@@ -481,6 +590,10 @@ export async function deriveSendKeyParts(sendKeyMaterial: Uint8Array): Promise<{
     return { enc: sendKeyMaterial.slice(0, 32), mac: sendKeyMaterial.slice(32, 48) };
   }
   const derived = await hkdf(sendKeyMaterial, SEND_KEY_SALT, SEND_KEY_PURPOSE, 48);
-  return { enc: derived.slice(0, 32), mac: derived.slice(32, 48) };
+  try {
+    return { enc: derived.slice(0, 32), mac: derived.slice(32, 48) };
+  } finally {
+    derived.fill(0);
+  }
 }
 

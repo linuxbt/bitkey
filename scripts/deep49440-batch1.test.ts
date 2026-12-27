@@ -233,7 +233,7 @@ test('deep49440 B3: public re-check refuses owner banned / row corrupted mid-req
 test('deep49440 B2: favorite flips count toward the bulk budget, echoes free, move+favorite once', async (ctx) => {
   const f = await fixture(ctx);
   f.seedCipher('c1');
-  f.seedFolder('folder-1');
+  f.seedFolder('11111111-2222-4333-8444-555555555555');
 
   // Same-value echoes never count, however many.
   for (let i = 0; i < 25; i += 1) {
@@ -253,9 +253,9 @@ test('deep49440 B2: favorite flips count toward the bulk budget, echoes free, mo
   // 20th and 21st: it still fits.
   favorite = !favorite;
   const both = await handlePartialUpdateCipher(
-    f.req({ favorite, folderId: 'folder-1' }, 'PUT'), f.env, OWNER, 'c1');
+    f.req({ favorite, folderId: '11111111-2222-4333-8444-555555555555' }, 'PUT'), f.env, OWNER, 'c1');
   assert.equal(both.status, 200, await both.clone().text());
-  assert.equal(f.one('SELECT folder_id, favorite FROM ciphers WHERE id = ?', 'c1').folder_id, 'folder-1');
+  assert.equal(f.one('SELECT folder_id, favorite FROM ciphers WHERE id = ?', 'c1').folder_id, '11111111-2222-4333-8444-555555555555');
   // The next flip is past the allowance and demands proof.
   favorite = !favorite;
   const over = await handlePartialUpdateCipher(

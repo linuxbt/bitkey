@@ -12,7 +12,7 @@ import { readAuthRequestDeviceInfo } from '../utils/device';
 import { recoveryCodeEquals } from '../utils/recovery-code';
 import { generateUUID } from '../utils/uuid';
 import { issueSendAccessToken } from './sends';
-import { persistPushTokenWithRelayRegistration } from '../services/push-relay';
+import { persistPushTokenAndVerify } from './devices';
 import {
   buildAccountKeys,
   buildUserDecryptionOptions,
@@ -220,16 +220,20 @@ async function persistIdentityDevicePushToken(
   // pushUuid nothing references.
   // deep5280: a failed relay registration rolls the stored token
   // back so the next login retries; login itself never fails here.
-  const registered = await persistPushTokenWithRelayRegistration(env, {
+  // deep55440 I1: bind the write to the device incarnation read
+  // above (createdAt) and reuse the device endpoint's re-read
+  // verification — a device deleted/recreated (or banned/re-pointed)
+  // during relay registration must not inherit this login's push
+  // token; the helper unregisters and rolls back on mismatch.
+  const registered = await persistPushTokenAndVerify(env, storage, {
     userId,
     deviceIdentifier: deviceSession.identifier,
     type: device.type || deviceType,
     pushUuid,
     pushToken,
-  },
-  () => storage.updateDevicePushToken(userId, deviceSession.identifier, pushUuid, pushToken),
-  () => storage.restoreDevicePushTokenIfCurrent(
-    userId, deviceSession.identifier, pushUuid, pushToken, device.pushToken ?? null));
+    expectedCreatedAt: device.createdAt ?? null,
+    previousPushToken: device.pushToken ?? null,
+  });
   console.info('Mobile push token updated from identity token request', {
     userId,
     deviceIdentifier: deviceSession.identifier,

@@ -245,6 +245,7 @@ async function initializePage() {
   let stopWebAuthn = false;
   let sentSuccess = false;
   let running = false;
+  let ceremonyAbort = null;
   let clickOnly = false;
 
   const defaultText = 'Read security key';
@@ -256,7 +257,7 @@ async function initializePage() {
       : request?.buttonText || defaultText;
     button.setAttribute('aria-disabled', awaiting ? 'true' : 'false');
     button.setAttribute('aria-busy', awaiting ? 'true' : 'false');
-    button.onclick = awaiting ? null : executeWebAuthn;
+    button.onclick = awaiting ? null : () => void executeWebAuthn(true);
   }
 
   function post(message) {
@@ -268,25 +269,45 @@ async function initializePage() {
     setButton(false);
   }
 
-  async function executeWebAuthn() {
+  // deep55440 F3: 'stop' must take effect during the ceremony, not
+  // only before it. The parent can cancel while the authenticator
+  // prompt is up (timeout, dialog closed); previously the pending
+  // get() still resolved and its success was posted to a parent
+  // that had already given up. Stop now aborts the ceremony via
+  // AbortSignal (as the official connector does) and, where abort
+  // is unsupported or loses the race, suppresses the result.
+  // Only an explicit start/click clears a stop — the initial
+  // auto-execute must not resurrect a ceremony already stopped.
+  async function executeWebAuthn(explicit = false) {
     if (running || sentSuccess) return;
-    if (stopWebAuthn) {
-      stopWebAuthn = false;
+    if (stopWebAuthn && !explicit) {
       setButton(false);
       return;
     }
+    stopWebAuthn = false;
     running = true;
     setButton(true);
+    ceremonyAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
     try {
-      const credential = await navigator.credentials.get({ publicKey });
+      const credential = await navigator.credentials.get({
+        publicKey,
+        ...(ceremonyAbort ? { signal: ceremonyAbort.signal } : {}),
+      });
+      if (stopWebAuthn || sentSuccess) return;
       if (!credential) throw new Error('No security key was selected.');
-      if (sentSuccess) return;
       post(`success|${buildCredentialData(credential)}`);
       sentSuccess = true;
     } catch (error) {
+      // A stop-aborted ceremony is not an error to report back.
+      if (stopWebAuthn || error?.name === 'AbortError') {
+        setButton(false);
+        return;
+      }
       reportError(error);
     } finally {
       running = false;
+      ceremonyAbort = null;
+      if (stopWebAuthn && !sentSuccess) setButton(false);
     }
   }
 
@@ -312,16 +333,17 @@ async function initializePage() {
     if (event.source !== window.parent || event.origin !== channel.eventOrigin) return;
     if (event.data === 'stop') {
       stopWebAuthn = true;
-      setButton(false);
+      try { ceremonyAbort?.abort(); } catch (_error) { /* result suppression still applies */ }
+      if (!running) setButton(false);
     } else if (event.data === 'start' && stopWebAuthn) {
-      stopWebAuthn = false;
       // deep2760/deep31440: a file: parent, or any real cross-origin
       // https ancestor behind a claimed parent, must not trigger
       // the authenticator without a click on the connector button.
       if (clickOnly) {
+        stopWebAuthn = false;
         setButton(false);
       } else {
-        void executeWebAuthn();
+        void executeWebAuthn(true);
       }
     }
   });

@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 /*
- * Supply-chain / packaging gate (no network, no dependencies).
+ * Supply-chain / packaging gate (no dependencies). Every mode is
+ * offline except `--lockfile-registry`, which is the only network
+ * mode: it fetches version metadata from registry.npmjs.org (see
+ * checkLockfileRegistry) and fails closed when metadata cannot be
+ * fetched. The default run includes that mode, so a bare invocation
+ * needs network; the build path's `--lockfile`, `--domains`,
+ * `--gitignore`, `--config-drift` and `--templates-only` modes
+ * never touch the network.
  *
  * 1. package-lock.json: every non-bundled package must resolve to the
  *    exact https tarball for its own name+version on
@@ -102,7 +109,7 @@
  * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -640,6 +647,27 @@ const canonicalJson = (value) =>
   );
 
 /**
+ * deep55440 G3: foreign package-manager keys in package.json.
+ * `pnpm` (pnpm overrides/patchedDependencies), `resolutions`
+ * (yarn), `volta` (Volta toolchain pin) and `devEngines`
+ * (corepack/runtime provisioning) all let another tool reshape
+ * the install or toolchain outside the validated npm lockfile
+ * path, while package.json still looks like a plain npm manifest.
+ * Presence of the key is refused, whatever its value. Exported
+ * for regression tests.
+ */
+export function validatePackageManagerKeys(pkg) {
+  const problems = [];
+  for (const key of ['pnpm', 'resolutions', 'volta', 'devEngines']) {
+    if (pkg && Object.prototype.hasOwnProperty.call(pkg, key)) {
+      problems.push(
+        `package.json: "${key}" is not allowed (only the validated npm lockfile path may drive installs/toolchain)`);
+    }
+  }
+  return problems;
+}
+
+/**
  * Bind the lockfile root entry to package.json: same name/version and
  * exactly the same declared dependencies. Without this, a lockfile
  * could declare (and install) dependencies package.json never asked
@@ -670,6 +698,7 @@ export function validateLockfileRoot(lockRoot, pkg) {
   if (pkg?.workspaces) {
     problems.push('package.json: workspaces are not allowed (link entries install local code)');
   }
+  problems.push(...validatePackageManagerKeys(pkg));
   // deep2040: root lifecycle scripts run on the deploy machine
   // during npm ci/install; this package needs none, so any of them
   // appearing is install-time code smuggled past the dependency
@@ -747,6 +776,50 @@ export function validateNodeVersionBinding(pkg, nodeVersionContent) {
     problems.push(
       `.node-version: pinned Node ${pinned} does not satisfy package.json engines.node "${range}"`
     );
+  }
+  return problems;
+}
+
+/**
+ * deep55440 G3: alternate Node version files must agree with
+ * .node-version. CI/Workers Builds read .node-version, but a
+ * stray .nvmrc (nvm/fnm) or .tool-versions (asdf/mise) silently
+ * selects a different Node for whoever uses that tool, so the
+ * validated toolchain is no longer the one that installs/builds.
+ * Either file may exist only if it pins exactly the .node-version
+ * release (a floating alias like `lts/*` or a bare major is a
+ * disagreement, not a pin). Contents are passed in (null = file
+ * absent) so this stays a pure check. Exported for tests.
+ */
+export function validateNodeVersionFiles(nodeVersionContent, nvmrcContent, toolVersionsContent) {
+  const problems = [];
+  const pinned = String(nodeVersionContent ?? '').trim().replace(/^v/, '');
+  if (nvmrcContent !== null && nvmrcContent !== undefined) {
+    const nvmrc = String(nvmrcContent).trim().replace(/^v/, '');
+    if (!pinned || nvmrc !== pinned) {
+      problems.push(
+        `.nvmrc: ${JSON.stringify(String(nvmrcContent).trim())} does not match .node-version ` +
+        `${JSON.stringify(pinned || '(missing)')} (one Node pin only; remove .nvmrc or align it exactly)`);
+    }
+  }
+  if (toolVersionsContent !== null && toolVersionsContent !== undefined) {
+    const nodeLines = String(toolVersionsContent).split(/\r?\n/)
+      .map((line) => line.replace(/#.*$/, '').trim())
+      .filter(Boolean)
+      .map((line) => line.split(/\s+/))
+      .filter(([tool]) => tool === 'nodejs' || tool === 'node');
+    if (!nodeLines.length) {
+      problems.push(
+        '.tool-versions: present without a nodejs pin (one Node pin only; ' +
+        'remove .tool-versions or pin nodejs to the .node-version release)');
+    }
+    for (const [tool, version] of nodeLines) {
+      if (!pinned || String(version || '').replace(/^v/, '') !== pinned) {
+        problems.push(
+          `.tool-versions: ${tool} ${JSON.stringify(version || '')} does not match .node-version ` +
+          `${JSON.stringify(pinned || '(missing)')} (one Node pin only; remove .tool-versions or align it exactly)`);
+      }
+    }
   }
   return problems;
 }
@@ -875,6 +948,12 @@ export const FOREIGN_PACKAGE_MANAGER_FILES = [
   'deno.jsonc',
   '.pnp.cjs',
   '.pnp.loader.mjs',
+  // deep55440 G3: install-time hook/config entry points — a
+  // .pnpmfile.cjs rewrites dependency resolution during pnpm
+  // install and yarn.config.cjs is executable Yarn configuration;
+  // either one is install code even without its lockfile present.
+  '.pnpmfile.cjs',
+  'yarn.config.cjs',
 ];
 export function foreignPackageManagerProblems(presentFiles) {
   return (presentFiles || []).map((name) =>
@@ -889,6 +968,66 @@ function rejectForeignPackageManagerFiles() {
   return present.length > 0;
 }
 
+// deep55440 G3: nested manifests/lockfiles. The root check above
+// only sees the repository root; a package.json (or any manager's
+// lockfile) in a subdirectory is a second, unvalidated install
+// surface — `npm ci` run there, a workspace glob, or a tool's
+// auto-detection installs a graph this gate never bound. The web
+// vault deliberately has no package.json of its own. Pure problem
+// list over relative paths, exported for tests; the walk below
+// supplies the paths.
+const NESTED_MANIFEST_NAMES = new Set([
+  'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
+  'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
+  'bun.lock', 'bun.lockb', 'deno.lock',
+  '.pnpmfile.cjs', 'yarn.config.cjs',
+]);
+export function nestedManifestProblems(relativePaths) {
+  const problems = [];
+  for (const rel of relativePaths || []) {
+    const normalized = String(rel).split(path.sep).join('/');
+    if (normalized === 'package.json' || normalized === 'package-lock.json') continue;
+    if (NESTED_MANIFEST_NAMES.has(normalized.split('/').pop())) {
+      problems.push(
+        `${normalized}: nested package manifest/lockfile is not allowed ` +
+        '(only the root package.json/package-lock.json may drive installs; remove it)');
+    }
+  }
+  return problems;
+}
+function rejectNestedManifests() {
+  // Build output and local state are not source install surfaces;
+  // everything else (including .github) is scanned. Symlinked
+  // directories are not followed (a symlinked manifest file is
+  // still seen by name); the entry cap fails closed instead of
+  // scanning an unbounded tree on the build path.
+  const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.wrangler']);
+  const found = [];
+  let entries = 0;
+  const walk = (dir, rel) => {
+    let dirents;
+    try { dirents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const dirent of dirents) {
+      entries += 1;
+      if (entries > 20000) return;
+      const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
+      if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
+        if (!SKIP_DIRS.has(dirent.name)) walk(path.join(dir, dirent.name), childRel);
+      } else if (NESTED_MANIFEST_NAMES.has(dirent.name)) {
+        found.push(childRel);
+      }
+    }
+  };
+  walk(ROOT, '');
+  if (entries > 20000) {
+    fail('nested manifest scan: tree too large to scan exhaustively (failing closed)');
+    return true;
+  }
+  const problems = nestedManifestProblems(found);
+  for (const problem of problems) fail(problem);
+  return problems.length > 0;
+}
+
 function rejectShrinkwrap() {
   // deep5760: npm ci prefers npm-shrinkwrap.json over the validated
   // package-lock.json; its mere presence bypasses this gate.
@@ -897,8 +1036,18 @@ function rejectShrinkwrap() {
   return true;
 }
 
+// deep55440 G3: one surface check for both lockfile modes, so the
+// registry mode cannot be run alone to skip the foreign-manager /
+// nested-manifest rejection (and vice versa).
+function rejectPackageManagerSurface() {
+  const shrinkwrap = rejectShrinkwrap();
+  const foreign = rejectForeignPackageManagerFiles();
+  const nested = rejectNestedManifests();
+  return shrinkwrap || foreign || nested;
+}
+
 async function checkLockfileRegistry() {
-  if (rejectShrinkwrap() || rejectForeignPackageManagerFiles()) return 0;
+  if (rejectPackageManagerSurface()) return 0;
   const lock = readJson('package-lock.json');
   const fetchVersion = async (name, version) => {
     // This gate runs before `npm ci` on the deploy/CI path (deep600
@@ -974,7 +1123,7 @@ export function validateLockfileTopLevel(lock, pkg) {
 }
 
 function checkLockfile() {
-  if (rejectShrinkwrap() || rejectForeignPackageManagerFiles()) return 0;
+  if (rejectPackageManagerSurface()) return 0;
   const lock = readJson('package-lock.json');
   const pkg = readJson('package.json');
   // deep49440 E1: a packageManager pin for another manager makes
@@ -1009,6 +1158,14 @@ function checkLockfile() {
   } else {
     for (const p of validateNodeVersionBinding(pkg, nodeVersionContent)) fail(p);
   }
+  // deep55440 G3: .nvmrc/.tool-versions, when present, must pin
+  // exactly the .node-version release (see validateNodeVersionFiles).
+  const readIfPresent = (name) => {
+    const filePath = path.join(ROOT, name);
+    return existsSync(filePath) ? readFileSync(filePath, 'utf8') : null;
+  };
+  for (const p of validateNodeVersionFiles(
+    nodeVersionContent, readIfPresent('.nvmrc'), readIfPresent('.tool-versions'))) fail(p);
   return Object.keys(lock.packages || {}).filter(
     (k) => k !== '' && !lock.packages[k]?.link && !lock.packages[k]?.inBundle
   ).length;
@@ -1091,8 +1248,13 @@ export function validateDomainRules(rules, label) {
       // entry under one only widens autofill to a name anyone can
       // claim locally. Small fixed list, checked by TLD label.
       const tld = domain.split('.').pop();
+      // deep55440 G6: arpa (reverse-DNS/special-use), the
+      // undelegated corp/home/lan/mail/intranet/private/
+      // localdomain names resolvers and home routers claim
+      // locally join the same list for the same reason.
       if (domain === 'localhost'
-        || ['local', 'internal', 'example', 'invalid', 'test', 'localhost', 'onion', 'alt'].includes(tld)) {
+        || ['local', 'internal', 'example', 'invalid', 'test', 'localhost', 'onion', 'alt',
+          'arpa', 'corp', 'home', 'lan', 'mail', 'intranet', 'private', 'localdomain'].includes(tld)) {
         problems.push(`${where}: reserved/local domain must not be an equivalent domain: ${domain}`);
       }
       if (!isCanonicalGlobalDomain(domain)) {
@@ -1612,6 +1774,67 @@ const MUST_IGNORE = [
   'nested/totp-export.txt',
   'nested/credentials/prod.json',
   'nested/secrets/prod.txt',
+  // deep55440 G2: conf/cfg/ini sensitive names, plain csv/tsv,
+  // pdf/docx/jsonl/ndjson dumps, bare zst/xz/bz2 archives,
+  // tfplan, cloud CLI credential dirs, keychain/mobileprovision,
+  // camelCase sensitive names in data extensions.
+  'credential.conf',
+  'nested/token.cfg',
+  'secret.ini',
+  'auth.conf',
+  'nested/session.cfg',
+  'password.conf',
+  'vault.ini',
+  'backup.conf',
+  'nested/export.cfg',
+  'api-key.conf',
+  'secret.csv',
+  'nested/token.tsv',
+  'passwords.tsv',
+  'vault.tsv',
+  'nested/backup.tsv',
+  'export.csv',
+  'auth.csv',
+  'nested/session.csv',
+  'cookies.tsv',
+  'backup.pdf',
+  'nested/export.docx',
+  'vault.pdf',
+  'passwords.docx',
+  'nested/credentials.pdf',
+  'backup.jsonl',
+  'nested/export.ndjson',
+  'vault.jsonl',
+  'dump.jsonl',
+  'nested/dump.ndjson',
+  'backup.zst',
+  'nested/export.xz',
+  'vault.bz2',
+  'foo-backup.zst',
+  'nested/my-export.xz',
+  'plan.tfplan',
+  'nested/tfplan',
+  '.cloudflared/config.yml',
+  'nested/.cloudflared/cert.pem',
+  '.azure/accessTokens.json',
+  'nested/.azure/msal_token_cache.json',
+  'login.keychain',
+  'nested/login.keychain-db',
+  'app.mobileprovision',
+  'nested/app.mobileprovision',
+  'backupCredentials.json',
+  'nested/vaultExport.json',
+  'myPasswords.csv',
+  'apiKey.txt',
+  'nested/authToken.json',
+  'privateKey.json',
+  'recoveryKey.txt',
+  'nested/seedPhrase.json',
+  'masterPassword.txt',
+  'backupSettings.json',
+  'nested/backupCredentials.yaml',
+  'src/backupCredentials.json',
+  'webapp/src/vaultExport.txt',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1658,6 +1881,20 @@ const MUST_NOT_IGNORE = [
   // deep6240: archive-shaped patterns must not swallow source.
   'src/services/backup-archive.ts',
   'webapp/src/lib/password-strength.ts',
+  // deep55440 G2: camelCase/data-extension patterns must not
+  // swallow source, plain docs, or the package-manager surface
+  // files the lockfile gate itself must be able to see/reject.
+  'src/backupCredentials.ts',
+  'webapp/src/lib/vaultExport.ts',
+  'scripts/secretKey-check.ts',
+  'src/services/authToken-refresh.tsx',
+  'docs/guide.pdf',
+  'docs/guide.docx',
+  'webapp/package.json',
+  '.nvmrc',
+  '.tool-versions',
+  '.pnpmfile.cjs',
+  'yarn.config.cjs',
 ];
 
 function isIgnored(relPath) {

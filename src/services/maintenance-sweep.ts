@@ -2,6 +2,7 @@ import type { Env } from '../types';
 import { LIMITS } from '../config/limits';
 import { applyAuditLogRetention } from './audit-events';
 import { isRestoreQuiesceActive } from './backup-import';
+import { primaryConsistentDb } from './primary-db';
 import { cleanupRateLimitTables } from './ratelimit';
 import { StorageService } from './storage';
 import {
@@ -217,7 +218,12 @@ export async function runMaintenanceSweep(
   nowMs: number = Date.now(),
   options: MaintenanceSweepOptions = {}
 ): Promise<MaintenanceSweepResult> {
-  const db = env.DB;
+  // deep55440 J7: anchor the whole sweep at entry — the quiesce
+  // re-checks, cap deletes and counter reconciles below must read
+  // the primary, not a lagging replica that still shows a restore
+  // as inactive or rows the primary already deleted (re-deleting
+  // is harmless, but a stale quiesce read trims a live restore).
+  const db = primaryConsistentDb(env.DB);
   const deleted: Record<string, number> = {};
   const maxDeletes = MAINTENANCE_CAPS.maxDeletesPerStatement;
   // Cron fires every 5 minutes on the clock, so the first tick of an

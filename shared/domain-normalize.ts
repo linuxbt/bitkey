@@ -276,6 +276,14 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'workday.com',
   // deep43440 C2: Bolt / Mintlify tenant hosts.
   'bolt.host', 'mintlify.app', 'mintlify.site',
+  // deep55440 B6: more direct tenant suffixes (<tenant>.<platform>):
+  // support/help-center, commerce/course, site-builder and SaaS
+  // tenants. Listing only narrows equivalent-domain rules.
+  'helpscoutdocs.com', 'gorgias.help', 'hs-sites.com',
+  'hubspotpagebuilder.com', 'mybigcommerce.com', 'gumroad.com',
+  'lemonsqueezy.com', 'teachable.com', 'mykajabi.com', 'ck.page',
+  'sanity.studio', 'base44.app', 'upstash.io', 'psdb.cloud',
+  'instatus.com',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as
@@ -483,11 +491,30 @@ function publicSuffixLength(labels: string[]): number {
     && /^wd\d+$/.test(third || '')) {
     length = Math.max(length, 3);
   }
-  // <endpoint>.<region>.aws.neon.tech (direct <endpoint>.neon.tech
-  // and <endpoint>.<region>.neon.tech are covered by the suffix).
-  if (tld === 'tech' && second === 'neon' && third === 'aws'
-    && labels.length >= 5) {
-    length = Math.max(length, 4);
+  // deep55440 B6: <service>.<region>.run.app and
+  // <function>.<region>.cloudfunctions.net — with only the base
+  // listed every tenant in a region collapsed to
+  // <region>.run.app / <region>.cloudfunctions.net as one root.
+  // Only at 4+ labels, so a direct <tenant>.run.app host
+  // (alice.run.app) keeps its own root via the listed suffix.
+  if (((tld === 'app' && second === 'run')
+    || (tld === 'net' && second === 'cloudfunctions'))
+    && labels.length >= 4) {
+    length = Math.max(length, 3);
+  }
+  // Neon endpoints under aws.neon.tech, graduated by depth:
+  // <endpoint>.aws.neon.tech (4 labels, suffix 3),
+  // <endpoint>.<region>.aws.neon.tech (5, suffix 4) and
+  // <endpoint>.<cell>.<region>.aws.neon.tech (6+, suffix 5) —
+  // the fixed suffix 4 collapsed every endpoint in a cell to
+  // <cell>.<region>.aws.neon.tech. The bare aws.neon.tech host
+  // is the platform suffix itself, never a root. (Direct
+  // <endpoint>.neon.tech and <endpoint>.<region>.neon.tech are
+  // covered by the listed neon.tech suffix.)
+  if (tld === 'tech' && second === 'neon' && third === 'aws') {
+    if (labels.length >= 6) length = Math.max(length, 5);
+    else if (labels.length === 5) length = Math.max(length, 4);
+    else length = Math.max(length, 3);
   }
   // <account>.<region>.<cloud>.snowflakecomputing.com
   if (tld === 'com' && second === 'snowflakecomputing'

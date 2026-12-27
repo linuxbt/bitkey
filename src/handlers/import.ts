@@ -824,7 +824,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         if (Array.isArray(rawUris)) {
           for (const uri of rawUris) {
             if (isPlainRecord(uri)) {
-              checkScalar(readAliasedImportProp(uri, ['match', 'Match']), 'login.uris.match');
+              const match = readAliasedImportProp(uri, ['match', 'Match']);
+              checkScalar(match, 'login.uris.match');
+              // deep55440 E9: an integer match outside the valid
+              // 0-5 range is nulled by normalization just like a
+              // string one is coerced — count it the same way.
+              if (typeof match === 'number' && Number.isInteger(match)
+                && (match < 0 || match > 5)) {
+                coerced.push('login.uris.match');
+              }
             }
           }
         }

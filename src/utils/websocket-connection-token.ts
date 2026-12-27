@@ -1,4 +1,5 @@
 import { generateUUID } from './uuid';
+import { isCanonicalBase64UrlSegment } from './canonical-base64';
 
 const WEBSOCKET_NOTIFICATION_SCOPE = 'notifications.websocket';
 
@@ -62,6 +63,13 @@ export async function verifyWebSocketConnectionToken(
     const parts = token.split('.');
     if (parts.length !== 2) return null;
     const [payload, encodedSignature] = parts;
+    // deep55440 H3: canonical unpadded base64url in both segments,
+    // and the HMAC-SHA256 signature is exactly 43 chars (32 bytes);
+    // padded/standard-alphabet/nonzero-trailing-bit spellings of the
+    // same signed bytes are refused, not normalized.
+    if (encodedSignature.length !== 43
+      || !isCanonicalBase64UrlSegment(payload)
+      || !isCanonicalBase64UrlSegment(encodedSignature)) return null;
     const valid = await crypto.subtle.verify(
       'HMAC',
       await getSigningKey(secret),
@@ -72,8 +80,11 @@ export async function verifyWebSocketConnectionToken(
 
     const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payload))) as Partial<WebSocketConnectionTokenClaims>;
     if (
-      claims.scope !== WEBSOCKET_NOTIFICATION_SCOPE
-      || !String(claims.userId || '').trim()
+      !claims || typeof claims !== 'object' || Array.isArray(claims)
+      || Object.keys(claims).sort().join(',') !== 'expiresAt,nonce,scope,userId'
+      || claims.scope !== WEBSOCKET_NOTIFICATION_SCOPE
+      || typeof claims.userId !== 'string' || !claims.userId.trim()
+      || typeof claims.nonce !== 'string' || !claims.nonce.trim()
       || !Number.isFinite(claims.expiresAt)
       || Number(claims.expiresAt) <= Date.now()
     ) {
