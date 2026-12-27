@@ -71,8 +71,31 @@ test('deep125040 F2: public secret stems cover totp/qr/encryption/jwt/bearer onl
   const vite = read('webapp/vite.config.ts');
   const match = vite.match(/PUBLIC_SECRET_SHAPE_RE =\s*(\/.+\/i);/s);
   assert.ok(match, 'PUBLIC_SECRET_SHAPE_RE literal found');
-  // eslint-disable-next-line no-eval -- evaluating this repo's own literal
-  const re = eval(match[1]) as RegExp;
+  // Parse the regex literal by hand (no eval): scan for the closing
+  // slash honoring escapes and character classes, then rebuild the
+  // RegExp from the extracted source/flags after shape checks.
+  const literal = match[1];
+  let closeAt = -1;
+  let inClass = false;
+  for (let i = 1; i < literal.length; i += 1) {
+    const ch = literal[i];
+    if (ch === '\\') {
+      i += 1;
+    } else if (ch === '[') {
+      inClass = true;
+    } else if (ch === ']') {
+      inClass = false;
+    } else if (ch === '/' && !inClass) {
+      closeAt = i;
+      break;
+    }
+  }
+  assert.ok(closeAt > 1, 'PUBLIC_SECRET_SHAPE_RE literal has a source');
+  const source = literal.slice(1, closeAt);
+  const flags = literal.slice(closeAt + 1);
+  assert.equal(flags, 'i', 'PUBLIC_SECRET_SHAPE_RE stays case-insensitive');
+  assert.ok(!/[\r\n]/.test(source), 'PUBLIC_SECRET_SHAPE_RE source is one line');
+  const re = new RegExp(source, flags);
   for (const name of ['totp.png', 'my-qrcode.svg', 'qr-code.png',
     'encryption.png', 'jwt.png', 'bearer.png', 'TOTP-backup.svg']) {
     assert.equal(re.test(name), true, `${name} must be refused`);

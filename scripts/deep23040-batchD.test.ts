@@ -124,9 +124,17 @@ test('D4: offline-notice title mix reaches AA in both themes', () => {
 
   const tokens = read('webapp/src/styles/tokens.css');
   const pick = (block: string, name: string) => {
-    const match = block.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
-    assert.ok(match, `${name} token missing`);
-    return hexRgb(match[1]);
+    // Manual scan for `name: #rrggbb` (no dynamic RegExp).
+    const needle = `${name}:`;
+    for (let at = block.indexOf(needle); at !== -1;
+      at = block.indexOf(needle, at + 1)) {
+      let pos = at + needle.length;
+      while (pos < block.length && /\s/.test(block[pos])) pos += 1;
+      if (block[pos] !== '#') continue;
+      const hex = block.slice(pos + 1, pos + 7);
+      if (/^[0-9a-fA-F]{6}$/.test(hex)) return hexRgb(`#${hex}`);
+    }
+    assert.fail(`${name} token missing`);
   };
   const darkAt = tokens.indexOf('--panel: #151b24');
   assert.ok(darkAt !== -1, 'dark token block not found');

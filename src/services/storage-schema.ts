@@ -315,6 +315,18 @@ function isCriticalSchemaStatement(statement: string): boolean {
   return /^create unique index|^create trigger/i.test(statement.trim());
 }
 
+// True when `statement` is the CREATE TRIGGER for `triggerName`
+// (the name captured from its DROP TRIGGER counterpart). Parsed
+// with a fixed pattern and an exact name comparison instead of
+// interpolating the name into a RegExp: the greedy \w+ capture
+// gives the same word-boundary semantics (a longer trigger name
+// that merely starts with triggerName does not match), and the
+// comparison is case-insensitive like the SQL keywords.
+function isCreateTriggerFor(statement: string, triggerName: string): boolean {
+  const match = /^CREATE TRIGGER (?:IF NOT EXISTS )?(\w+)/i.exec(statement.trim());
+  return match !== null && match[1].toLowerCase() === triggerName.toLowerCase();
+}
+
 async function ensureAdminUserExists(db: D1Database): Promise<void> {
   const admin = await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first<{ id: string }>();
   if (admin?.id) return;
@@ -488,8 +500,7 @@ export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorage
       if (dropMatch) {
         const createIndex = indexStatements.findIndex((candidate, candidateIndex) =>
           !used.has(candidateIndex) && candidateIndex !== index
-          && new RegExp(`^CREATE TRIGGER (IF NOT EXISTS )?${dropMatch[1]}\\b`, 'i')
-            .test(candidate.trim()));
+          && isCreateTriggerFor(candidate, dropMatch[1]));
         used.add(index);
         if (createIndex >= 0) {
           used.add(createIndex);

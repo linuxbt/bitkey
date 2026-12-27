@@ -151,14 +151,32 @@ for (const [locale, table] of Object.entries(locales)) {
   const templatePrefixRe = new RegExp(`\`((?:${prefixAlternation})_[a-z0-9_]*)\\$\\{`, 'g');
   const referenced = new Map();
   const prefixes = new Map();
-  const walk = (dir) => {
+  // Entry names come from readdirSync, but treat them as untrusted
+  // path segments anyway: a name must be a single component (no
+  // separators, no '.'/'..'), the joined path is built only from
+  // validated segments under the resolved root, and the real path
+  // must stay inside the root (symlink escape) before recursing or
+  // reading.
+  const resolvedRoot = path.resolve(srcRoot);
+  const realRoot = fs.realpathSync(resolvedRoot);
+  const isContained = (full) => {
+    const real = fs.realpathSync(full);
+    return real === realRoot || real.startsWith(realRoot + path.sep);
+  };
+  const walk = (dir, relDir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
+      const name = entry.name;
+      if (!name || name === '.' || name === '..'
+        || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+        continue;
+      }
+      const rel = relDir ? relDir + path.sep + name : name;
+      const full = resolvedRoot + path.sep + rel;
+      if (!full.startsWith(resolvedRoot + path.sep)) continue;
       if (entry.isDirectory()) {
-        if (entry.name !== 'locales') walk(full);
-      } else if (/\.(ts|tsx)$/.test(entry.name)) {
+        if (name !== 'locales' && isContained(full)) walk(full, rel);
+      } else if (/\.(ts|tsx)$/.test(name) && isContained(full)) {
         const text = fs.readFileSync(full, 'utf8');
-        const rel = path.relative(srcRoot, full);
         for (const match of text.matchAll(literalRe)) {
           if (match[1].endsWith('_')) prefixes.set(match[1], rel);
           else if (!referenced.has(match[1])) referenced.set(match[1], rel);
@@ -169,7 +187,7 @@ for (const [locale, table] of Object.entries(locales)) {
       }
     }
   };
-  walk(srcRoot);
+  walk(resolvedRoot, '');
   for (const [key, file] of referenced) {
     if (!baseKeySet.has(key)) errors.push({ referencedKeyMissing: key, file });
   }

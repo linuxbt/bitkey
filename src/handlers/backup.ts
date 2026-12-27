@@ -228,7 +228,8 @@ async function writeAuditBestEffort(
   try {
     await write();
   } catch (error) {
-    console.warn(`${label} completed but its audit log write failed`, {
+    console.warn('audit log write failed', {
+      label,
       error: error instanceof Error ? error.message : String(error),
     });
   }

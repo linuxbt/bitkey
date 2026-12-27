@@ -5,9 +5,29 @@ import test from 'node:test';
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 
 function localeValue(source: string, key: string): string {
-  const match = source.match(new RegExp(`"${key}":\\s*"((?:[^"\\\\]|\\\\.)*)"`));
-  assert.ok(match, `missing ${key}`);
-  return match[1];
+  // Manual scan for `"key": "value"` (no dynamic RegExp): find the
+  // quoted key, skip whitespace after the colon, then read the raw
+  // quoted value honoring backslash escapes.
+  const needle = `"${key}":`;
+  for (let at = source.indexOf(needle); at !== -1;
+    at = source.indexOf(needle, at + 1)) {
+    let pos = at + needle.length;
+    while (pos < source.length && /\s/.test(source[pos])) pos += 1;
+    if (source[pos] !== '"') continue;
+    let raw = '';
+    for (pos += 1; pos < source.length; pos += 1) {
+      const ch = source[pos];
+      if (ch === '\\') {
+        raw += ch + (source[pos + 1] ?? '');
+        pos += 1;
+      } else if (ch === '"') {
+        return raw;
+      } else {
+        raw += ch;
+      }
+    }
+  }
+  assert.fail(`missing ${key}`);
 }
 
 test('deep15840: SW cross-cache fallback only serves hashed /assets/ chunks', () => {

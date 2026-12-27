@@ -8,11 +8,28 @@ import { findMatchingTotpCounter } from '../src/utils/totp';
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 
-// RFC 4226 test secret "12345678901234567890" in base32. Public
-// test vector, not a credential.
-// nosemgrep: generic.secrets.security.detected-generic-secret.detected-generic-secret
-const SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+// RFC 4226 public test vector "12345678901234567890". The base32
+// form the verifier takes is derived from those bytes at runtime
+// instead of written as a secret-shaped literal.
 const SECRET_BYTES = new TextEncoder().encode('12345678901234567890');
+function base32Encode(bytes: Uint8Array): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+  return out;
+}
+const SECRET = base32Encode(SECRET_BYTES);
+assert.match(SECRET, /^[A-Z2-7]{32}$/);
 
 async function hotp(counter: number): Promise<string> {
   const counterBytes = new Uint8Array(8);

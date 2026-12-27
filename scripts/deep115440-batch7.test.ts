@@ -26,10 +26,30 @@ const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'u
 const LOCALES = ['en', 'zh-CN', 'zh-TW', 'de', 'es', 'fi', 'fr', 'it', 'ja', 'ru', 'sv'];
 const localeText = (locale: string) => read(`webapp/src/lib/i18n/locales/${locale}.ts`);
 const localeValue = (locale: string, key: string): string => {
-  const match = localeText(locale).match(
-    new RegExp(`"${key}":\\s*"((?:[^"\\\\]|\\\\.)*)"`));
-  assert.ok(match, `${locale} has ${key}`);
-  return JSON.parse(`"${match[1]}"`) as string;
+  // Manual scan for `"key": "value"` (no dynamic RegExp): find the
+  // quoted key, skip whitespace after the colon, then read the
+  // quoted value honoring backslash escapes.
+  const text = localeText(locale);
+  const needle = `"${key}":`;
+  for (let at = text.indexOf(needle); at !== -1;
+    at = text.indexOf(needle, at + 1)) {
+    let pos = at + needle.length;
+    while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+    if (text[pos] !== '"') continue;
+    let raw = '';
+    for (pos += 1; pos < text.length; pos += 1) {
+      const ch = text[pos];
+      if (ch === '\\') {
+        raw += ch + (text[pos + 1] ?? '');
+        pos += 1;
+      } else if (ch === '"') {
+        return JSON.parse(`"${raw}"`) as string;
+      } else {
+        raw += ch;
+      }
+    }
+  }
+  assert.fail(`${locale} has ${key}`);
 };
 
 test('batch7-1: powershell blocks have no &&; CF build command untouched', () => {
