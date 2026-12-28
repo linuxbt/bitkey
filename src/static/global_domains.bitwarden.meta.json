@@ -1,7 +1,8 @@
 {
   "source": "https://github.com/bitwarden/server",
   "ref": "main",
-  "generatedAt": "2026-10-05T11:35:36.755Z",
+  "resolvedSha": "3b5a919386f22ee9491ca99a6291f0ec45c7bd21",
+  "generatedAt": "2026-12-28T13:16:54.835Z",
   "rulesCount": 22,
   "domainsCount": 186,
   "sourceFiles": [
@@ -9,7 +10,7 @@
     "src/Core/Utilities/StaticStore.cs"
   ],
   "sourceUrls": [
-    "https://raw.githubusercontent.com/bitwarden/server/main/src/Core/Enums/GlobalEquivalentDomainsType.cs",
-    "https://raw.githubusercontent.com/bitwarden/server/main/src/Core/Utilities/StaticStore.cs"
+    "https://raw.githubusercontent.com/bitwarden/server/3b5a919386f22ee9491ca99a6291f0ec45c7bd21/src/Core/Enums/GlobalEquivalentDomainsType.cs",
+    "https://raw.githubusercontent.com/bitwarden/server/3b5a919386f22ee9491ca99a6291f0ec45c7bd21/src/Core/Utilities/StaticStore.cs"
   ]
 }
