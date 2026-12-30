@@ -627,8 +627,15 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
 }
 
 // Step-up is proven at challenge issuance and re-checked at completion
-// against the factor state bound into the challenge: a factor enrolled
-// during the challenge window requires fresh proof in this body.
+// against the factor state bound into the challenge. Any change to
+// that state during the challenge window (factor enrolled/replaced/
+// removed, recovery code rotated, security stamp rotated by a
+// password change) fails the registration outright and the user
+// restarts — the same rule as login-passkey registration. Without it, a
+// challenge issued while no factor existed completed on the
+// no-factor step-up pass even after the owner changed the master
+// password, planting an attacker 2FA passkey (and minting its
+// recovery code) under the new stamp.
 export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, userId: string, user: User): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -684,7 +691,27 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   if (existing) {
     return errorResponse('Passkey is already registered', 409);
   }
-  const freshUser = await storage.getUserById(userId) ?? user;
+  const freshUser = await storage.getUserById(userId);
+  if (!freshUser || freshUser.status !== 'active') {
+    return errorResponse('Passkey challenge has expired or was already used', 400);
+  }
+  // Anchor completion to the account/factor state the challenge was
+  // issued against (the fingerprint binds the security stamp, factor
+  // secrets and enrolled 2FA passkeys): a password change or factor
+  // change during the window must not let this in-flight request
+  // plant a 2FA passkey on the old proof. Mirrors the login-passkey
+  // completion check; unknown (pre-upgrade) state keeps the recheck
+  // path below. Runs before step-up so a doomed completion never
+  // burns a one-time code.
+  if (consumed.factorState) {
+    let currentFingerprint: string | null = null;
+    try {
+      currentFingerprint = await twoFactorStateFingerprint(storage, freshUser, env.JWT_SECRET);
+    } catch { /* fail closed below */ }
+    if (currentFingerprint !== consumed.factorState) {
+      return errorResponse('Account security settings changed during passkey setup. Start passkey registration again.', 400);
+    }
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
     return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);

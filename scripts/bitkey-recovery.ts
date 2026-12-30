@@ -32,7 +32,8 @@ import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { unzipSync, zipSync } from 'fflate';
+import { zipSync } from 'fflate';
+import { unzipSyncCapped } from '../shared/zip-capped.js';
 import {
   decryptBackup,
   decryptRecoveryPrivateKeys,
@@ -832,7 +833,10 @@ export function manifestIntegrityWarnings(
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
   assertZipMagic(options.backupFile);
   assertZipCentralDirectoryBounds(options.backupFile);
-  const files = unzipSync(options.backupFile);
+  // Capped inflate (same helper as the server restore path): an
+  // entry whose actual expansion exceeds its declared size aborts
+  // instead of running the full inflate on a forged declaration.
+  const files = unzipSyncCapped(options.backupFile);
   assertBackupArchiveBounds(files);
   const encryptedDb = files['db.enc'];
   const manifestBytes = files['manifest.json'];
@@ -992,7 +996,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
 }
 
 /**
- * fflate's unzipSync decompresses everything into memory, so the post-inflate
+ * Extraction decompresses everything into memory, so the post-inflate
  * bounds check is too late for a malicious archive. Read the ZIP central
  * directory first (stored uncompressed at the end of the file) and reject
  * archives whose declared uncompressed total or entry count exceed the limits.
@@ -1318,7 +1322,7 @@ async function main(): Promise<void> {
       // unbounded just to learn which external blobs to load.
       assertZipMagic(backupBytes);
       assertZipCentralDirectoryBounds(backupBytes);
-      const sourceFiles = unzipSync(backupBytes, {
+      const sourceFiles = unzipSyncCapped(backupBytes, {
         filter: (file) => file.name === 'manifest.json',
       });
       const declared = sourceFiles['manifest.json']

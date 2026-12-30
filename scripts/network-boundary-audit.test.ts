@@ -256,6 +256,10 @@ test('an administrator with fresh proof and OTP can configure global Yubico cred
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   // No factor enrolled, so step-up passes once the passkey count is known.
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  // Credential replacement revokes sessions like the manual-config path.
+  const saveUser = ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  const deleteRefresh = ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
   const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('Client ID:</th><td><b>123</b> Secret key:</th><td><code>issued-key</code>'));
   let writes = 0;
   const db = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }), batch: async (rows: unknown[]) => { writes += rows.length; } };
@@ -269,6 +273,9 @@ test('an administrator with fresh proof and OTP can configure global Yubico cred
   assert.equal(response.status, 200);
   assert.equal(outbound.mock.callCount(), 1);
   assert.equal(writes, 2);
+  assert.equal(saveUser.mock.callCount(), 1, 'stamp rotation saved');
+  assert.ok((saveUser.mock.calls[0].arguments[0] as User).securityStamp, 'new stamp minted');
+  assert.equal(deleteRefresh.mock.callCount(), 1, 'old refresh tokens revoked');
 });
 
 test('token and signed upload/download routes enforce public budgets before handlers', async () => {

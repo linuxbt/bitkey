@@ -26,7 +26,7 @@ import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
 import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-hub';
 import { readActingDeviceIdentifier } from '../utils/device';
-import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
+import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoCredentialsUsable, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import { freshActorAfterProof } from '../services/sensitive-operation';
 import { isCanonicalBase64, isCanonicalBase64UrlSegment, isCanonicalEncString } from '../utils/canonical-base64';
 import { anyServerSecretsShareBytes, isLowEntropyServerKey } from '../config/known-dummy-secrets';
@@ -2104,6 +2104,29 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   }), stepUpResult, user);
 }
 
+// Replacing the system Yubico validation credentials is a
+// factor-trust change like every other credential replacement in
+// this family: rotate the actor's security stamp (CAS save first,
+// so a write conflict leaves the old credentials in place), clear
+// the API key, then swap the credentials and revoke refresh +
+// trusted-device tokens. It was the one exception — sessions
+// minted under the old validation trust survived the swap.
+async function replaceYubicoCredentialsRevokingSessions(
+  env: Env,
+  storage: StorageService,
+  user: User,
+  credentials: { clientId: string; secretKey: string }
+): Promise<void> {
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
+  user.updatedAt = new Date().toISOString();
+  await storage.saveUser(user);
+  await replaceYubicoCredentials(env.DB, credentials, env.ACCOUNT_ENCRYPTION_KEY);
+  await storage.deleteRefreshTokensByUserId(user.id);
+  await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  notifyUserLogout(env, user.id);
+}
+
 // PUT/POST /api/two-factor/yubikey/config
 export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -2134,11 +2157,24 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  // Usability proof before the swap (after step-up, like the
+  // online OTP check in YubiKey enrollment): unproven credentials
+  // must never replace working ones — a typo'd secret otherwise
+  // persistently breaks YubiKey login for the whole instance.
+  // The probe reuses the configured validation endpoints; on
+  // failure the previous credentials stay in place.
+  if (!await verifyYubicoCredentialsUsable(env, { clientId, secretKey })) {
+    return attachRotatedIfCurrent(
+      errorResponse('Yubico credentials could not be verified; previous credentials were kept.', 400),
+      stepUpResult, user);
+  }
   // deep5040: actor freshness re-check after proof, before the write.
-  if (!await freshActorAfterProof(storage, user)) {
+  const freshActor = await freshActorAfterProof(storage, user);
+  if (!freshActor) {
     return attachRotatedIfCurrent(errorResponse('Account changed during verification; retry', 409), stepUpResult, user);
   }
-  await replaceYubicoCredentials(env.DB, { clientId, secretKey }, env.ACCOUNT_ENCRYPTION_KEY);
+  Object.assign(user, freshActor);
+  await replaceYubicoCredentialsRevokingSessions(env, storage, user, { clientId, secretKey });
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'system.yubico.credentials.update',
@@ -2186,10 +2222,14 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
     return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
   }
   // deep5040: actor freshness re-check after proof + online request.
-  if (!await freshActorAfterProof(storage, user)) {
+  // Credentials issued by Yubico itself need no usability probe;
+  // the session revocation matches the manual-config path.
+  const freshActor = await freshActorAfterProof(storage, user);
+  if (!freshActor) {
     return attachRotatedIfCurrent(errorResponse('Account changed during verification; retry', 409), stepUpResult, user);
   }
-  await replaceYubicoCredentials(env.DB, credentials, env.ACCOUNT_ENCRYPTION_KEY);
+  Object.assign(user, freshActor);
+  await replaceYubicoCredentialsRevokingSessions(env, storage, user, credentials);
 
   await writeAuditEvent(storage, {
     actorUserId: user.id,

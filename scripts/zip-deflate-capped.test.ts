@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deflateSync, strToU8, unzipSync, zipSync, type UnzipFileInfo } from 'fflate';
 import { unzipSyncCapped } from '../shared/zip-capped';
+import { decryptBackupArchive } from './bitkey-recovery';
 import { parseBackupArchive, unzipBackupArchiveEntries } from '../src/services/backup-archive';
 import type { Env } from '../src/types';
 
@@ -308,4 +310,36 @@ test('zip-capped: forged manifest is refused by the backup paths', async () => {
   // selective path.
   const honest = unzipBackupArchiveEntries(archive, { 'manifest.json': 16 * 1024 * 1024 });
   assert.deepEqual(honest['manifest.json'], manifest);
+});
+
+test('zip-capped: recovery CLI aborts a forged declared size', async () => {
+  // The CLI was the last raw unzipSync caller: a planted archive
+  // declaring a tiny db.enc while expanding far past it ran the
+  // full inflate before any bound or signature check. Both CLI
+  // extraction sites (full decrypt + manifest-only external-blob
+  // probe) now go through unzipSyncCapped.
+  const archive = zipSync({
+    'manifest.json': [strToU8('{"exportedAt":"2026-12-30T00:00:00.000Z"}'), { level: 6 }],
+    'db.enc': [repetitive(4 * 1024 * 1024, 0x66), { level: 6 }],
+  });
+  const forged = forgeOriginalSize(archive, 'db.enc', 64);
+  await assert.rejects(
+    decryptBackupArchive({ backupFile: forged, recoveryFile: '{}', passphrase: 'x' }),
+    /expands beyond its declared size/
+  );
+  // Forged manifest (the filtered probe's entry) aborts the same way
+  // on the full-decrypt path.
+  const forgedManifest = forgeOriginalSize(
+    zipSync({
+      'manifest.json': [repetitive(2 * 1024 * 1024, 0x20), { level: 6 }],
+      'db.enc': [strToU8('container'), { level: 6 }],
+    }),
+    'manifest.json', 64);
+  await assert.rejects(
+    decryptBackupArchive({ backupFile: forgedManifest, recoveryFile: '{}', passphrase: 'x' }),
+    /expands beyond its declared size/
+  );
+  const cliSource = readFileSync(new URL('./bitkey-recovery.ts', import.meta.url), 'utf8');
+  assert.ok(!/(?<![A-Za-z])unzipSync\(/.test(cliSource), 'no raw unzipSync left in the recovery CLI');
+  assert.equal((cliSource.match(/unzipSyncCapped\(/g) || []).length, 2, 'both CLI sites capped');
 });

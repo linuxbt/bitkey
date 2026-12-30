@@ -267,14 +267,17 @@ export async function requestYubicoApiCredentials(email: string, otpInput: strin
   return clientId ? { clientId, secretKey } : null;
 }
 
-type YubicoAttemptResult = 'ok' | 'replayed' | 'fail';
+type YubicoAttemptResult = 'ok' | 'replayed' | 'bad-otp' | 'fail';
 
 // One signed verify request against one mirror, with a fresh nonce
 // per attempt (a nonce reused across mirrors reads as
 // REPLAYED_REQUEST on a shared backend). Only a response whose
-// signature verifies may report 'ok' or 'replayed'; anything else
-// (network error, bad signature, other status) is 'fail' and the
-// caller may try the next mirror.
+// signature verifies under the presented secret may report 'ok',
+// 'replayed' or 'bad-otp'; anything else (network error, bad
+// signature, other status) is 'fail' and the caller may try the
+// next mirror. 'bad-otp' therefore proves the mirror recognizes
+// the client id and secret — the credential-usability probe below
+// relies on exactly that.
 async function attemptYubicoVerify(
   baseUrl: URL,
   otp: string,
@@ -294,7 +297,7 @@ async function attemptYubicoVerify(
     if (text === null) return 'fail';
     const parsed = parseYubicoResponse(text);
     if (parsed.otp !== otp || parsed.nonce !== nonce || !parsed.h) return 'fail';
-    if (parsed.status !== 'OK' && parsed.status !== 'REPLAYED_OTP') return 'fail';
+    if (parsed.status !== 'OK' && parsed.status !== 'REPLAYED_OTP' && parsed.status !== 'BAD_OTP') return 'fail';
     const signedParams = new URLSearchParams();
     for (const [key, value] of Object.entries(parsed)) {
       if (key !== 'h') signedParams.set(key, value);
@@ -302,7 +305,8 @@ async function attemptYubicoVerify(
     if (!constantTimeStringEquals(await hmacSha1Base64(secretKey, canonicalQuery(signedParams)), parsed.h)) {
       return 'fail';
     }
-    return parsed.status === 'OK' ? 'ok' : 'replayed';
+    if (parsed.status === 'OK') return 'ok';
+    return parsed.status === 'REPLAYED_OTP' ? 'replayed' : 'bad-otp';
   } catch {
     return 'fail';
   }
@@ -343,5 +347,35 @@ export async function verifyYubicoOtp(
     return !burns.includes('replayed');
   }
 
+  return false;
+}
+
+// Credential-usability probe for manually entered Yubico client
+// credentials, over the exact same validation endpoints/signing as
+// verifyYubicoOtp (no new outbound surface, no OTP field added to
+// the config flow): present a fabricated, syntactically valid OTP.
+// A mirror that recognizes the client id + secret answers BAD_OTP
+// with a response signature that verifies under the presented
+// secret; a wrong secret yields BAD_SIGNATURE (signed under the
+// real secret, so it cannot verify here), an unknown client id
+// yields NO_SUCH_CLIENT, and either way the probe fails. Network
+// failure also fails — the caller keeps the previous credentials
+// rather than storing unproven ones that would break YubiKey login.
+export async function verifyYubicoCredentialsUsable(
+  env: Env,
+  credentials: YubicoApiCredentials | null
+): Promise<boolean> {
+  const clientId = String(credentials?.clientId || '').trim();
+  const secretKey = String(credentials?.secretKey || '').trim();
+  if (!clientId || !secretKey) return false;
+  const alphabet = 'cbdefghijklnrtuv';
+  const probeOtp = Array.from(
+    crypto.getRandomValues(new Uint8Array(44)),
+    (byte) => alphabet[byte % alphabet.length]
+  ).join('');
+  for (const url of validationUrls(env)) {
+    const result = await attemptYubicoVerify(url, probeOtp, clientId, secretKey, YUBICO_FETCH_TIMEOUT_MS);
+    if (result === 'bad-otp' || result === 'ok' || result === 'replayed') return true;
+  }
   return false;
 }

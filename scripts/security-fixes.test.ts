@@ -612,10 +612,21 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.equal(getYubiKey.status, 200);
   const rotated1 = getYubiKey.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated1 && rotated1 !== rotatedAfterSettings);
-  assert.equal((await post(handlePutTwoFactorYubiKeyConfig, { yubicoClientId: '1', yubicoSecretKey: 's' })).status, 400);
+  const yubicoSecret = Buffer.alloc(20, 7).toString('base64');
+  assert.equal((await post(handlePutTwoFactorYubiKeyConfig, { yubicoClientId: '1', yubicoSecretKey: yubicoSecret })).status, 400);
+  // Usability probe: the validation mirror recognizes the submitted
+  // credentials (signed BAD_OTP for the fabricated probe OTP).
+  ctx.mock.method(globalThis, 'fetch', async (input: any) =>
+    signedYubicoVerifyResponse(String(input), yubicoSecret, 'BAD_OTP'));
+  const deleteRefresh = ctx.mock.method(
+    StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
+  const stampBeforeConfig = admin.securityStamp;
   const putConfig = await post(handlePutTwoFactorYubiKeyConfig,
-    { yubicoClientId: '1', yubicoSecretKey: 's', recoveryCode: rotated1 });
+    { yubicoClientId: '1', yubicoSecretKey: yubicoSecret, recoveryCode: rotated1 });
   assert.equal(putConfig.status, 200);
+  assert.notEqual(admin.securityStamp, stampBeforeConfig, 'credential replacement rotates the stamp');
+  assert.equal(deleteRefresh.mock.callCount(), 1, 'credential replacement revokes refresh tokens');
   const rotated2 = putConfig.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated2 && rotated2 !== rotated1);
   // OTP shape is judged before proof: a malformed OTP neither reaches
@@ -636,4 +647,76 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   const rotated3 = bootstrapPassed.headers.get('X-NodeWarden-New-Recovery-Code');
   assert.ok(rotated3 && rotated3 !== rotated2);
   assert.equal(admin.totpRecoveryCode, rotated3);
+});
+
+// Signed Yubico validation response, as the real mirror returns:
+// every parameter except h is HMAC-SHA1-signed with the client
+// secret (base64) over the sorted canonical query.
+function signedYubicoVerifyResponse(url: string, secretBase64: string, status: string): Response {
+  const query = new URL(url).searchParams;
+  const params: Record<string, string> = {
+    nonce: query.get('nonce') || '',
+    otp: query.get('otp') || '',
+    status,
+    t: '2026-12-30T00:00:00Z0000',
+  };
+  const canonical = Object.entries(params).sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`).join('&');
+  const h = createHmac('sha1', Buffer.from(secretBase64, 'base64'))
+    .update(canonical).digest('base64');
+  const text = [...Object.entries(params), ['h', h]]
+    .map(([key, value]) => `${key}=${value}`).join('\r\n');
+  return new Response(text, { status: 200 });
+}
+
+test('Yubico credential replacement: fake credentials refused, usable ones revoke sessions', async (ctx) => {
+  mockAudit(ctx);
+  const { sqlite, db } = stepUpTestDb(ctx);
+  const env = { DB: db, JWT_SECRET, ACCOUNT_ENCRYPTION_KEY } as Env;
+  const admin = baseUser({ role: 'admin', totpSecret: null, totpRecoveryCode: null });
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => admin);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  const deleteRefresh = ctx.mock.method(
+    StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
+  const deleteTrusted = ctx.mock.method(
+    StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
+  // Working credentials already configured.
+  sqlite.prepare('INSERT INTO config(key, value) VALUES(?, ?), (?, ?)')
+    .run('globalSettings__yubico__clientId', '111',
+      'globalSettings__yubico__key', Buffer.alloc(20, 1).toString('base64'));
+  const usableSecret = Buffer.alloc(20, 2).toString('base64');
+  const realSecret = Buffer.alloc(20, 3).toString('base64');
+  ctx.mock.method(globalThis, 'fetch', async (input: any) => {
+    const url = String(input);
+    const clientId = new URL(url).searchParams.get('id');
+    if (clientId === '222') return signedYubicoVerifyResponse(url, usableSecret, 'BAD_OTP');
+    // Unknown client / wrong secret: the mirror signs with the real
+    // secret (or not at all), never with the submitted one.
+    return signedYubicoVerifyResponse(url, realSecret, 'BAD_SIGNATURE');
+  });
+  const post = (body: Record<string, unknown>) => handlePutTwoFactorYubiKeyConfig(
+    new Request('https://vault.example.test/api/two-factor/yubikey/config', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterPasswordHash: 'hash', ...body }),
+    }), env, admin.id);
+  const configuredClientId = () => (sqlite.prepare(
+    'SELECT value FROM config WHERE key = ?').get('globalSettings__yubico__clientId') as any).value;
+
+  const stampBefore = admin.securityStamp;
+  const fake = await post({ yubicoClientId: '999', yubicoSecretKey: Buffer.alloc(20, 9).toString('base64') });
+  assert.equal(fake.status, 400);
+  assert.match(await fake.text(), /could not be verified; previous credentials were kept/);
+  assert.equal(configuredClientId(), '111', 'fake credentials do not replace working ones');
+  assert.equal(admin.securityStamp, stampBefore, 'refused replacement does not rotate the stamp');
+  assert.equal(deleteRefresh.mock.callCount(), 0);
+
+  const replaced = await post({ yubicoClientId: '222', yubicoSecretKey: usableSecret });
+  assert.equal(replaced.status, 200, await replaced.clone().text());
+  assert.equal(configuredClientId(), '222');
+  assert.notEqual(admin.securityStamp, stampBefore, 'replacement rotates the security stamp');
+  assert.equal(admin.apiKey, null, 'replacement clears the API key');
+  assert.equal(deleteRefresh.mock.callCount(), 1, 'old refresh tokens revoked');
+  assert.equal(deleteTrusted.mock.callCount(), 1, 'trusted-device tokens revoked');
 });
