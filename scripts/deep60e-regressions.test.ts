@@ -48,6 +48,7 @@ test('prune registry: forged future archive cannot delete registered history', a
     entry('/bitkey_backup_20990101_030000_forge.zip', 'Fri, 01 Jan 2099 03:00:00 GMT'),
     entry('/bitkey_backup_20261221_030000_abc12.zip', 'Mon, 21 Dec 2026 03:00:00 GMT'),
     entry('/bitkey_backup_20261220_030000_def34.zip', 'Sun, 20 Dec 2026 03:00:00 GMT'),
+    entry('/bitkey_backup_20261219_030000_anc00.zip', 'Sat, 19 Dec 2026 03:00:00 GMT'),
   ].join('');
   ctx.mock.method(globalThis, 'fetch', async (input: unknown, init: RequestInit) => {
     const pathname = decodeURIComponent(new URL(String(input)).pathname);
@@ -60,7 +61,7 @@ test('prune registry: forged future archive cannot delete registered history', a
   record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'test', remotePath: '' } as any;
   const pruned = await pruneRemoteBackupArchives(record, 1, 'backup.example.test',
     'bitkey_backup_20261221_030000_abc12.zip',
-    { registeredArchiveNames: new Set(['bitkey_backup_20261221_030000_abc12.zip', 'bitkey_backup_20261220_030000_def34.zip']) });
+    { registeredArchiveNames: new Set(['bitkey_backup_20261221_030000_abc12.zip', 'bitkey_backup_20261220_030000_def34.zip', 'bitkey_backup_20261219_030000_anc00.zip']) });
   assert.equal(pruned, 1);
   assert.deepEqual(deleted, ['bitkey_backup_20261220_030000_def34.zip'], 'only registered excess deleted; forged file ignored, newest registered kept');
 });

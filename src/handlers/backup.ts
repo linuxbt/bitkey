@@ -60,6 +60,8 @@ import {
 import { LIMITS } from '../config/limits';
 import {
   BackupRunInvalidatedError,
+  type OrphanedAttachmentBlobScanChunkResult,
+  type OrphanedAttachmentBlobScanCursor,
   type PruneRemoteBackupArchivesResult,
   type RemoteBackupTransferSession,
   type RemoteBackupFile,
@@ -1604,6 +1606,55 @@ async function uploadRemoteAttachmentChunk(
 }
 
 /**
+ * One orphan-blob scan chunk in a dedicated Durable Object
+ * instance (remote-backup-prune), so each chunk gets its own
+ * subrequest budget instead of the whole cipher-directory walk
+ * sharing the backup runner request's. pruneRemoteBackupArchives
+ * loops the chunks, touching the runner lease and revalidating
+ * the run (keepAlive/assertStillValid) between them; the chunk
+ * DO revalidates the fencing itself before deleting, like the
+ * attachment upload chunk. A fencing invalidation surfaces as
+ * BackupRunInvalidatedError — never folded into a prune error —
+ * so the run aborts instead of reporting a partial cleanup as a
+ * warning on a successful backup.
+ */
+async function pruneOrphanAttachmentBlobsChunkDelegated(
+  env: Env,
+  destination: BackupDestinationRecord,
+  fencing: BackupRunFencing,
+  referencedBlobNames: ReadonlySet<string>,
+  cursor: OrphanedAttachmentBlobScanCursor | null
+): Promise<OrphanedAttachmentBlobScanChunkResult> {
+  const id = env.BACKUP_TRANSFER_RUNNER.idFromName('remote-backup-prune');
+  const stub = env.BACKUP_TRANSFER_RUNNER.get(id);
+  const response = await stub.fetch(
+    'https://backup-transfer/internal/prune-orphan-attachment-blobs-chunk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({
+        destination,
+        referencedBlobNames: [...referencedBlobNames],
+        cursor,
+        fencing,
+      }),
+    });
+  const payload = await response.json().catch(() => null) as
+    (Partial<OrphanedAttachmentBlobScanChunkResult>
+      & { error?: string; invalidated?: boolean }) | null;
+  if (!response.ok || !payload || !Array.isArray(payload.deleted)
+    || typeof payload.failedCount !== 'number'
+    || !Array.isArray(payload.errors)
+    || !(payload.nextCursor === null
+      || (payload.nextCursor && typeof payload.nextCursor === 'object'))) {
+    const message = payload?.error
+      || `Remote attachment blob cleanup chunk failed: ${response.status}`;
+    if (payload?.invalidated) throw new BackupRunInvalidatedError(message);
+    throw new Error(message);
+  }
+  return payload as OrphanedAttachmentBlobScanChunkResult;
+}
+
+/**
  * Read-back verification of an uploaded archive. Size/metadata alone is
  * not proof: a truncated-then-padded or same-size corrupted object would
  * pass a stat check, and retention pruning (which deletes older backups)
@@ -2047,6 +2098,20 @@ export async function executeConfiguredBackup(
           assertStillValid: async () => {
             await assertRunStillValid('retention pruning delete');
           },
+          // Orphan-blob scan chunks run in the dedicated prune DO
+          // instance (own subrequest budget per chunk); prune loops
+          // them with touchLease/assertRunStillValid between
+          // chunks. No DO binding (fixtures) keeps the inline scan.
+          ...((env as Env & { BACKUP_TRANSFER_RUNNER?: DurableObjectNamespace })
+            .BACKUP_TRANSFER_RUNNER
+            ? {
+              orphanScanChunkRunner: (
+                referencedBlobNames: ReadonlySet<string>,
+                cursor: OrphanedAttachmentBlobScanCursor | null
+              ) => pruneOrphanAttachmentBlobsChunkDelegated(
+                env, destination, fencing, referencedBlobNames, cursor),
+            }
+            : {}),
           onPruned: async (result) => {
             // deep2880: record the deleted-archive count first. The
             // outer assignment only lands when prune returns, so an
@@ -2559,7 +2624,7 @@ export interface RemoteBackupSignaturePrecheck {
  * hash covers bytes inside the outer container, so they report
  * unverified with a warning instead of a false pass.
  */
-export async function verifyRemoteBackupArchiveSignature(
+export async function verifyRemoteBackupArchiveSignatureCore(
   env: Env,
   bytes: Uint8Array
 ): Promise<RemoteBackupSignaturePrecheck> {
@@ -2655,52 +2720,99 @@ export async function verifyRemoteBackupArchiveSignature(
           attachmentNames.map((name) => [name, MAX_BACKUP_ARCHIVE_BYTES])),
       })
       : files;
-    // Dual verification (~10ms CPU) is delegated to the DO on the
-    // free plan; only hashes cross, never archive bytes. Fixtures
-    // without a DO binding verify inline.
-    const stub = backupSignerStub(env);
-    if (stub) {
-      const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
-      const attachmentEntries = [];
-      const attachmentSizes: Record<string, number> = {};
-      for (const name of attachmentNames) {
-        const entryBytes = verifyFiles[name];
-        if (!entryBytes) continue;
-        attachmentEntries.push({ name, sha256Hex: await sha256HexOfBytes(entryBytes) });
-        attachmentSizes[name] = entryBytes.byteLength;
-      }
-      const { bytesToBase64Url } = await import('../crypto/backup-v4/base64');
-      const response = await stub.fetch(
-        'https://backup-transfer/internal/verify-plaintext-restore-signature', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          body: JSON.stringify({
-            signature,
-            manifestBase64Url: bytesToBase64Url(files['manifest.json']),
-            dbJsonHash: signedDbJsonHash,
-            attachmentEntries,
-            attachmentSizes,
-          }),
-        });
-      const payload = await response.json().catch(() => null) as
-        { verified?: boolean; error?: string; warning?: string | null } | null;
-      if (!response.ok || payload?.verified !== true) {
-        throw new Error(payload?.error || 'Backup signature verification failed');
-      }
-      return {
-        signatureVerified: true,
-        warning: typeof payload.warning === 'string' && payload.warning
-          ? payload.warning : null,
-        hasInner,
-      };
+    // Hash inline attachment bytes (they feed the signed
+    // attachmentsHash), then verify both signature legs directly.
+    // This core always runs where CPU allows it — inside the
+    // precheck Durable Object, or inline in fixtures without a DO
+    // binding — and never delegates further.
+    const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
+    const attachmentEntries: Array<{ name: string; sha256Hex: string }> = [];
+    const attachmentSizes: Record<string, number> = {};
+    for (const name of attachmentNames) {
+      const entryBytes = verifyFiles[name];
+      if (!entryBytes) continue;
+      attachmentEntries.push({ name, sha256Hex: await sha256HexOfBytes(entryBytes) });
+      attachmentSizes[name] = entryBytes.byteLength;
     }
-    const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
-    const warning = await assertPlaintextRestoreSignature(env, verifyFiles);
+    const { verifyPlaintextSignatureFromHashes } = await import('../services/backup-v4');
+    const warning = await verifyPlaintextSignatureFromHashes(env, {
+      signature,
+      manifestBytes: files['manifest.json'],
+      dbJsonHash: signedDbJsonHash,
+      attachmentEntries,
+      attachmentSizes,
+    });
     return { signatureVerified: true, warning, hasInner };
   } catch (error) {
     return fail(error instanceof Error && error.message
       ? `Backup signature verification failed: ${error.message}`
       : 'Backup signature verification failed');
+  }
+}
+
+
+/**
+ * Thin wrapper: the whole precheck (selective unzip of a
+ * potentially 64 MiB archive, attachment hashing, dual-leg
+ * verification) exceeds the free-plan ordinary-Worker CPU
+ * budget, so with a DO binding the raw archive bytes go to a
+ * dedicated precheck instance — never the configured-backup
+ * runner, whose job lease a long backup/restore may hold — and
+ * only the verdict comes back. Oversize archives fail locally
+ * without a DO round trip. Fixtures without a DO binding run the
+ * core inline. Any transport failure fails closed: an
+ * unverifiable archive is reported unverified, never passed.
+ */
+export async function verifyRemoteBackupArchiveSignature(
+  env: Env,
+  bytes: Uint8Array
+): Promise<RemoteBackupSignaturePrecheck> {
+  if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
+    return {
+      signatureVerified: false,
+      warning: 'Backup archive is too large; its signature was not verified',
+      hasInner: false,
+    };
+  }
+  const ns = (env as Env & { BACKUP_TRANSFER_RUNNER?: DurableObjectNamespace })
+    .BACKUP_TRANSFER_RUNNER;
+  if (!ns || typeof ns.get !== 'function' || typeof ns.idFromName !== 'function') {
+    return verifyRemoteBackupArchiveSignatureCore(env, bytes);
+  }
+  try {
+    const stub = ns.get(ns.idFromName('backup-archive-precheck'));
+    const response = await stub.fetch(
+      'https://backup-transfer/internal/precheck-backup-archive-signature', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: bytes,
+      });
+    const payload = await response.json().catch(() => null) as
+      Partial<RemoteBackupSignaturePrecheck> & { error?: string } | null;
+    if (!response.ok || !payload
+      || typeof payload.signatureVerified !== 'boolean'
+      || !(payload.warning === null || typeof payload.warning === 'string')
+      || typeof payload.hasInner !== 'boolean') {
+      return {
+        signatureVerified: false,
+        warning: 'Backup signature verification failed: '
+          + (payload?.error || `precheck Durable Object returned ${response.status}`),
+        hasInner: false,
+      };
+    }
+    return {
+      signatureVerified: payload.signatureVerified,
+      warning: payload.warning ?? null,
+      hasInner: payload.hasInner,
+    };
+  } catch (error) {
+    return {
+      signatureVerified: false,
+      warning: error instanceof Error && error.message
+        ? `Backup signature verification failed: ${error.message}`
+        : 'Backup signature verification failed',
+      hasInner: false,
+    };
   }
 }
 

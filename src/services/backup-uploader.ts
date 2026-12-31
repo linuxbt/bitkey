@@ -1383,6 +1383,27 @@ export function backupArchiveFileNameTimeMs(name: string): number {
   return parsed.getTime();
 }
 
+/**
+ * One effective time per archive (deep2760): registration time
+ * when known, else the file-name timestamp, future-clamped to
+ * now (deep6000: a future registeredAt — clock skew / crafted
+ * manifest — pinned that archive as newest until the date
+ * arrived, and retention deleted genuinely new archives as
+ * excess; the rebuild path already clamps, sorting must too).
+ * An unparseable/absent time is 0 (no usable age), never NaN.
+ * Shared by recency ordering and the grandfather-anchor pick so
+ * both judge age identically. Index values are untouched.
+ */
+export function effectiveBackupArchiveTimeMs(
+  name: string,
+  registeredAtMs?: ReadonlyMap<string, number>,
+  nowMs: number = Date.now()
+): number {
+  const raw = registeredAtMs?.get(name) ?? backupArchiveFileNameTimeMs(name);
+  if (!Number.isFinite(raw)) return 0;
+  return Math.min(raw, nowMs);
+}
+
 export function compareBackupItemsByRecency(
   a: RemoteBackupItem,
   b: RemoteBackupItem,
@@ -1394,16 +1415,9 @@ export function compareBackupItemsByRecency(
     const bPreferred = b.name === preferredFileName ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
   }
-  // deep2760: one effective time per item (registered, else filename)
-  // so the order is transitive; mixing sources pairwise was not.
-  // deep6000: clamp future times to now — a future registeredAt
-  // (clock skew / crafted manifest) pinned that archive as
-  // newest until the date arrived, and retention deleted the
-  // genuinely new archives as excess. The rebuild path already
-  // clamps; sorting must too. Index values are untouched.
   const nowMs = Date.now();
-  const aTime = Math.min(registeredAtMs?.get(a.name) ?? backupArchiveFileNameTimeMs(a.name), nowMs);
-  const bTime = Math.min(registeredAtMs?.get(b.name) ?? backupArchiveFileNameTimeMs(b.name), nowMs);
+  const aTime = effectiveBackupArchiveTimeMs(a.name, registeredAtMs, nowMs);
+  const bTime = effectiveBackupArchiveTimeMs(b.name, registeredAtMs, nowMs);
   if (aTime !== bTime) return bTime - aTime;
   return b.name.localeCompare(a.name, 'en');
 }
@@ -1477,11 +1491,53 @@ export interface PruneRemoteBackupArchivesOptions {
    * of deleting from the old destination on stale authority.
    */
   assertStillValid?: () => Promise<void>;
-  /** Cipher directories scanned per batch (tests shrink this). */
+  /** Legacy batching knob, kept for call-site compatibility; the
+   * orphan scan is budget-chunked now (see orphanScanChunkRunner). */
   attachmentScanBatchSize?: number;
+  /**
+   * One bounded chunk of the orphan-blob scan. The caller injects
+   * a delegate that runs the chunk in a separate Durable Object
+   * instance (its own subrequest budget) instead of inline in
+   * this request; prune loops it with keepAlive/assertStillValid
+   * between chunks until the cursor is exhausted. Without it the
+   * scan runs inline (fixtures, no DO binding).
+   */
+  orphanScanChunkRunner?: (
+    referencedBlobNames: ReadonlySet<string>,
+    cursor: OrphanedAttachmentBlobScanCursor | null
+  ) => Promise<OrphanedAttachmentBlobScanChunkResult>;
   /** Called with the outcome so the caller can persist index updates. */
   onPruned?: (result: PruneRemoteBackupArchivesResult) => Promise<void>;
 }
+
+/** Resumable position in the orphan-blob scan: cipher directories
+ * in sorted order, entries within a directory in sorted order.
+ * afterEntry is the last orphan entry already processed (deleted
+ * or failed — failures are counted, never retried in this scan)
+ * in directory dirIndex, or null at a directory boundary. */
+export interface OrphanedAttachmentBlobScanCursor {
+  dirIndex: number;
+  afterEntry: string | null;
+}
+
+export interface OrphanedAttachmentBlobScanChunkResult {
+  deleted: string[];
+  failedCount: number;
+  errors: string[];
+  /** Next position, or null when the scan is complete. Always
+   * strictly ahead of the cursor the chunk was handed. */
+  nextCursor: OrphanedAttachmentBlobScanCursor | null;
+}
+
+/**
+ * External-request budget per orphan-scan chunk: the attachments
+ * root listing counts 1, each cipher-directory listing 1, each
+ * blob delete reserves 2 (delete + stat recheck). 36 keeps one
+ * chunk far inside a Durable Object request's subrequest budget
+ * while still clearing ~17 orphan blobs or ~35 empty directories
+ * per chunk.
+ */
+export const ORPHANED_ATTACHMENT_BLOB_SCAN_CHUNK_BUDGET = 36;
 
 function isSafeRemoteAttachmentBlobName(value: string): boolean {
   const parts = String(value || '').split('/');
@@ -1489,7 +1545,6 @@ function isSafeRemoteAttachmentBlobName(value: string): boolean {
     && parts.every((part) => part !== '.' && part !== '..' && /^[A-Za-z0-9._-]+$/.test(part));
 }
 
-const DEFAULT_ATTACHMENT_SCAN_BATCH_SIZE = 25;
 const MAX_PRUNE_ERROR_SAMPLES = 5;
 
 function pruneErrorMessage(error: unknown, fallback: string): string {
@@ -1497,23 +1552,49 @@ function pruneErrorMessage(error: unknown, fallback: string): string {
 }
 
 /**
- * Delete external attachment blobs (attachments/<cipherId>/<attachmentId>)
- * that no retained archive references. Only the exact two-segment blob
- * shape this instance uploads is a candidate; the index file and any
- * unknown shape are left alone.
+ * One bounded, resumable chunk of the orphan-blob cleanup:
+ * delete external attachment blobs (attachments/<cipherId>/
+ * <attachmentId>) that no retained archive references. Only the
+ * exact two-segment blob shape this instance uploads is a
+ * candidate; the index file and any unknown shape are left alone.
  *
- * The scan is batched by cipher directory with the caller's lease renewed
- * between batches, and failures are collected per directory/blob instead
- * of aborting the whole scan: one unreadable directory must neither stop
- * cleanup of the rest nor be silently reported as success. The result
- * carries the failure count and sample errors so the caller can surface
- * them (audit / run result) rather than claiming a clean prune.
+ * The scan walks cipher directories (sorted) and their entries
+ * (sorted) under an external-request budget — root listing 1,
+ * directory listing 1, delete+stat reserved as 2 — and returns a
+ * cursor the caller feeds back for the next chunk, so a vault
+ * with thousands of cipher directories never has to fit one
+ * request's subrequest budget. A directory is only started when
+ * the remaining budget covers its listing plus one delete pair,
+ * so every chunk either finishes or strictly advances the
+ * cursor. Failures are collected per directory/blob instead of
+ * aborting the scan: one unreadable directory must neither stop
+ * cleanup of the rest nor be silently reported as success, and a
+ * failed delete is counted and skipped past, never retried here.
+ * The result carries the failure count and sample errors so the
+ * caller can surface them (audit / run result) rather than
+ * claiming a clean prune. A root-listing failure throws (the
+ * scan could not even start); assertStillValid aborts propagate.
  */
-async function pruneOrphanedRemoteAttachmentBlobs(
-  adapter: ConfiguredDestinationAdapter,
-  referencedBlobNames: ReadonlySet<string>,
-  options: Pick<PruneRemoteBackupArchivesOptions, 'keepAlive' | 'assertStillValid' | 'attachmentScanBatchSize'>
-): Promise<{ deleted: string[]; failedCount: number; errors: string[] }> {
+export async function pruneOrphanedRemoteAttachmentBlobsChunk(
+  destination: BackupDestinationRecord,
+  allowedHosts: string | undefined,
+  referencedBlobNames: ReadonlySet<string> | readonly string[],
+  cursor: OrphanedAttachmentBlobScanCursor | null,
+  budget: number = ORPHANED_ATTACHMENT_BLOB_SCAN_CHUNK_BUDGET,
+  options: Pick<PruneRemoteBackupArchivesOptions, 'keepAlive' | 'assertStillValid'> = {}
+): Promise<OrphanedAttachmentBlobScanChunkResult> {
+  if (!Number.isSafeInteger(budget) || budget < 4) {
+    // Root listing + directory listing + one delete pair is the
+    // smallest chunk that can guarantee cursor progress.
+    throw new Error('Orphan attachment blob scan chunk budget is too small');
+  }
+  if (cursor !== null && (!Number.isSafeInteger(cursor.dirIndex) || cursor.dirIndex < 0
+    || (cursor.afterEntry !== null && typeof cursor.afterEntry !== 'string'))) {
+    throw new Error('Orphan attachment blob scan cursor is invalid');
+  }
+  const referenced = referencedBlobNames instanceof Set
+    ? referencedBlobNames : new Set(referencedBlobNames);
+  const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const deleted: string[] = [];
   const errors: string[] = [];
   let failedCount = 0;
@@ -1524,52 +1605,148 @@ async function pruneOrphanedRemoteAttachmentBlobs(
     }
   };
 
+  let remaining = budget;
   const top = await adapter.list(adapter.config, 'attachments');
-  const cipherDirs = top.items.filter((item) => item.isDirectory
-    && /^[A-Za-z0-9._-]+$/.test(item.name) && item.name !== '.' && item.name !== '..');
-  const batchSize = Math.max(1, Math.floor(options.attachmentScanBatchSize || DEFAULT_ATTACHMENT_SCAN_BATCH_SIZE));
-  for (let offset = 0; offset < cipherDirs.length; offset += batchSize) {
+  remaining -= 1;
+  // Code-unit order, matching the afterEntry cursor comparison
+  // below: locale order would let the cursor skip or repeat
+  // entries whose names sort differently under locale rules.
+  const byName = (a: RemoteBackupItem, b: RemoteBackupItem) =>
+    (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const cipherDirs = top.items
+    .filter((item) => item.isDirectory
+      && /^[A-Za-z0-9._-]+$/.test(item.name) && item.name !== '.' && item.name !== '..')
+    .sort(byName);
+
+  let dirIndex = cursor?.dirIndex ?? 0;
+  let afterEntry = cursor?.afterEntry ?? null;
+  while (dirIndex < cipherDirs.length) {
+    // Reserve the directory listing plus one delete pair before
+    // starting a directory; otherwise this chunk could spend its
+    // last requests listing and return the cursor it was handed.
+    if (remaining < 3) {
+      return { deleted, failedCount, errors, nextCursor: { dirIndex, afterEntry } };
+    }
+    const item = cipherDirs[dirIndex];
+    let listing;
+    remaining -= 1;
+    try {
+      listing = await adapter.list(adapter.config, `attachments/${item.name}`);
+    } catch (error) {
+      recordFailure(`attachments/${item.name}`, error);
+      dirIndex += 1;
+      afterEntry = null;
+      continue;
+    }
+    // Revalidate once per directory, immediately before its deletes:
+    // a retirement/destination change during the previous directory
+    // must stop this directory's deletes, not just the next chunk's.
+    const orphanEntries = listing.items
+      .filter((entry) => !entry.isDirectory
+        && isSafeRemoteAttachmentBlobName(`${item.name}/${entry.name}`)
+        && !referenced.has(`${item.name}/${entry.name}`)
+        && (afterEntry === null || entry.name > afterEntry))
+      .sort(byName);
+    if (orphanEntries.length) await options.assertStillValid?.();
+    let deletesSinceFencing = 0;
+    let exhausted = false;
+    for (const entry of orphanEntries) {
+      if (remaining < 2) {
+        exhausted = true;
+        break;
+      }
+      // Re-fence every batch of deletes inside one large directory
+      // (deep3240), not only at its start.
+      if (deletesSinceFencing >= 25) {
+        await options.keepAlive?.();
+        await options.assertStillValid?.();
+        deletesSinceFencing = 0;
+      }
+      deletesSinceFencing += 1;
+      remaining -= 2;
+      const blobName = `${item.name}/${entry.name}`;
+      try {
+        await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
+        // deep5760: stat recheck like archive prune — a fake-success
+        // delete must keep the blob tracked in the index.
+        if (await adapter.stat(adapter.config, `attachments/${blobName}`)) {
+          throw new Error('Remote attachment blob still exists after delete');
+        }
+        deleted.push(blobName);
+      } catch (error) {
+        recordFailure(`attachments/${blobName}`, error);
+      }
+      afterEntry = entry.name;
+    }
+    if (exhausted) {
+      return { deleted, failedCount, errors, nextCursor: { dirIndex, afterEntry } };
+    }
+    dirIndex += 1;
+    afterEntry = null;
+  }
+  return { deleted, failedCount, errors, nextCursor: null };
+}
+
+function isOrphanScanCursorAhead(
+  next: OrphanedAttachmentBlobScanCursor,
+  previous: OrphanedAttachmentBlobScanCursor | null
+): boolean {
+  if (!previous) return next.dirIndex > 0 || next.afterEntry !== null;
+  if (next.dirIndex !== previous.dirIndex) return next.dirIndex > previous.dirIndex;
+  return (next.afterEntry ?? '') > (previous.afterEntry ?? '');
+}
+
+/**
+ * Drive the orphan scan to completion chunk by chunk, renewing
+ * the caller's lease and revalidating the run between chunks.
+ * The cursor must strictly advance and the chunk count is capped,
+ * so a buggy/foreign chunk runner can neither loop forever nor
+ * silently re-scan (and re-delete) the same entries.
+ */
+async function pruneOrphanedRemoteAttachmentBlobs(
+  destination: BackupDestinationRecord,
+  allowedHosts: string | undefined,
+  referencedBlobNames: ReadonlySet<string>,
+  options: PruneRemoteBackupArchivesOptions
+): Promise<{ deleted: string[]; failedCount: number; errors: string[] }> {
+  const deleted: string[] = [];
+  const errors: string[] = [];
+  let failedCount = 0;
+  let cursor: OrphanedAttachmentBlobScanCursor | null = null;
+  const maxChunks = 10_000;
+  for (let chunkIndex = 0; ; chunkIndex += 1) {
+    if (chunkIndex >= maxChunks) {
+      throw new Error('Remote attachment blob cleanup exceeded the chunk limit');
+    }
     await options.keepAlive?.();
     await options.assertStillValid?.();
-    for (const item of cipherDirs.slice(offset, offset + batchSize)) {
-      let listing;
-      try {
-        listing = await adapter.list(adapter.config, `attachments/${item.name}`);
-      } catch (error) {
-        recordFailure(`attachments/${item.name}`, error);
-        continue;
-      }
-      // Revalidate once per directory, immediately before its deletes:
-      // a retirement/destination change during the previous directory
-      // must stop this directory's deletes, not just the next batch's.
-      const orphanEntries = listing.items.filter((entry) => !entry.isDirectory
-        && isSafeRemoteAttachmentBlobName(`${item.name}/${entry.name}`)
-        && !referencedBlobNames.has(`${item.name}/${entry.name}`));
-      if (orphanEntries.length) await options.assertStillValid?.();
-      let deletesSinceFencing = 0;
-      for (const entry of orphanEntries) {
-        // deep3240: re-fence every batch of deletes inside one large
-        // directory, not only at its start.
-        if (deletesSinceFencing >= 25) {
-          await options.keepAlive?.();
-          await options.assertStillValid?.();
-          deletesSinceFencing = 0;
-        }
-        deletesSinceFencing += 1;
-        const blobName = `${item.name}/${entry.name}`;
-        try {
-          await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
-          // deep5760: stat recheck like archive prune — a fake-success
-          // delete must keep the blob tracked in the index.
-          if (await adapter.stat(adapter.config, `attachments/${blobName}`)) {
-            throw new Error('Remote attachment blob still exists after delete');
-          }
-          deleted.push(blobName);
-        } catch (error) {
-          recordFailure(`attachments/${blobName}`, error);
-        }
-      }
+    const outcome: OrphanedAttachmentBlobScanChunkResult = options.orphanScanChunkRunner
+      ? await options.orphanScanChunkRunner(referencedBlobNames, cursor)
+      : await pruneOrphanedRemoteAttachmentBlobsChunk(
+        destination, allowedHosts, referencedBlobNames, cursor,
+        ORPHANED_ATTACHMENT_BLOB_SCAN_CHUNK_BUDGET, options);
+    if (!outcome || !Array.isArray(outcome.deleted)
+      || !outcome.deleted.every((name) => typeof name === 'string')
+      || !Number.isSafeInteger(outcome.failedCount) || outcome.failedCount < 0
+      || !Array.isArray(outcome.errors)
+      || !outcome.errors.every((message) => typeof message === 'string')
+      || (outcome.nextCursor !== null
+        && (!Number.isSafeInteger(outcome.nextCursor.dirIndex)
+          || outcome.nextCursor.dirIndex < 0
+          || (outcome.nextCursor.afterEntry !== null
+            && typeof outcome.nextCursor.afterEntry !== 'string')))) {
+      throw new Error('Remote attachment blob cleanup chunk returned an invalid result');
     }
+    deleted.push(...outcome.deleted);
+    failedCount += outcome.failedCount;
+    for (const message of outcome.errors) {
+      if (errors.length < MAX_PRUNE_ERROR_SAMPLES) errors.push(message);
+    }
+    if (!outcome.nextCursor) break;
+    if (!isOrphanScanCursorAhead(outcome.nextCursor, cursor)) {
+      throw new Error('Remote attachment blob cleanup chunk did not advance its cursor');
+    }
+    cursor = outcome.nextCursor;
   }
   await options.keepAlive?.();
   return { deleted, failedCount, errors };
@@ -1621,7 +1798,37 @@ export async function pruneRemoteBackupArchives(
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName, options.archiveRegisteredAtMs));
   const keepCount = retentionCount ?? Number.POSITIVE_INFINITY;
   const retained = backupFiles.slice(0, keepCount);
-  const excess = backupFiles.slice(keepCount);
+  // Grandfather anchor: the oldest countable archive with a
+  // usable age is retained permanently, on top of the retention
+  // count (retention N keeps N+1). Slow poisoning — each new
+  // backup quietly replacing history until every retained
+  // archive postdates the compromise/corruption — can then never
+  // prune away the last pre-incident restore point; only manual
+  // deletion removes the anchor. backupFiles is already the
+  // countable set (registered representatives + the just-uploaded
+  // archive), so an unregistered oldest file never becomes the
+  // anchor and duplicates never count. An archive with no usable
+  // age (effective time 0) cannot anchor: its age is unproven.
+  // Retention null, count within retention, and a single archive
+  // behave exactly as before (the anchor is already retained).
+  if (retentionCount !== null && backupFiles.length > keepCount) {
+    const nowMs = Date.now();
+    let anchor: RemoteBackupItem | null = null;
+    let anchorTimeMs = Number.POSITIVE_INFINITY;
+    for (const item of backupFiles) {
+      const timeMs = effectiveBackupArchiveTimeMs(
+        item.name, options.archiveRegisteredAtMs, nowMs);
+      // <= so equal-age ties resolve to the last in recency order,
+      // deterministically the same archive every run.
+      if (timeMs > 0 && timeMs <= anchorTimeMs) {
+        anchor = item;
+        anchorTimeMs = timeMs;
+      }
+    }
+    if (anchor && !retained.includes(anchor)) retained.push(anchor);
+  }
+  const retainedNames = new Set(retained.map((item) => item.name));
+  const excess = backupFiles.filter((item) => !retainedNames.has(item.name));
 
   // Delete excess archives one by one, collecting failures: a single
   // failed delete must not abort the rest, and a failed archive is still
@@ -1726,7 +1933,8 @@ export async function pruneRemoteBackupArchives(
       }
     }
     try {
-      const outcome = await pruneOrphanedRemoteAttachmentBlobs(adapter, referenced, options);
+      const outcome = await pruneOrphanedRemoteAttachmentBlobs(
+        destination, allowedHosts, referenced, options);
       deletedAttachmentBlobNames = outcome.deleted;
       attachmentPruneFailedCount = outcome.failedCount;
       if (outcome.failedCount) {

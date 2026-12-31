@@ -72,6 +72,21 @@ function normalizeOptionalId(value: unknown): string | null {
   return normalized ? normalized : null;
 }
 
+// Entry stamp for the cipher-create predicate (rotation guard),
+// same narrow read as sends-private's ownerSecurityStamp. Null
+// (legacy row / no user row in a fixture) skips the predicate,
+// like import; a real account always carries a stamp.
+async function ownerSecurityStamp(env: Env, userId: string): Promise<string | null> {
+  if (typeof env.DB?.prepare !== 'function') return null;
+  const row = await env.DB
+    .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ security_stamp: string | null }>()
+    .catch(() => null);
+  const stamp = String(row?.security_stamp || '').trim();
+  return stamp || null;
+}
+
 // Strictly newer than the version just read, so successive writes never
 // share an updated_at and exact-match CAS cannot pass on a same-ms race.
 function nextUpdatedAtAfter(expectedUpdatedAt: string): string {
@@ -2535,6 +2550,19 @@ export function cipherToResponse(
 ): CipherResponse {
   // Strip internal-only fields that must not appear in the API response
   const { userId, createdAt, updatedAt, archivedAt, deletedAt, Login: _loginAlias, ...passthrough } = cipher;
+  // Legacy rows may carry the typed containers only under their
+  // PascalCase spelling (Card/Identity/.../Fields/PasswordHistory):
+  // fold them into camelCase (camel wins when both spellings are
+  // present) so the sanitizers below see the real payload instead
+  // of nulling the item's typed data. Attachments is deliberately
+  // NOT folded — the attachments table is authoritative and a
+  // legacy embedded copy must never resurrect — and the rest of
+  // CIPHER_PASCAL_ALIASES stays delete-only below, as do the
+  // snake_case typed spellings.
+  foldPascalAliases(passthrough as any, [
+    'card', 'identity', 'bankAccount', 'driversLicense', 'passport',
+    'secureNote', 'sshKey', 'fields', 'passwordHistory',
+  ]);
   // deep1320: legacy stored rows must not echo PascalCase aliases,
   // attachments2, decrypted plaintext or proof fields.
   for (const key of CIPHER_PASCAL_ALIASES) {
@@ -2879,6 +2907,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // rebound env carries the session into every helper below.
   env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Entry stamp for the create predicate below (rotation guard).
+  const createStamp = await ownerSecurityStamp(env, userId);
 
   let body: any;
   try {
@@ -3006,8 +3036,20 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // dupfix: a byte-identical replay (client retry after a lost/slow
   // response) returns the original item instead of minting a twin.
   const { cipher: storedCipher, created, revisionDate } =
-    await storage.saveCipherAndBumpRevision(cipher);
-  if (!storedCipher) return errorResponse('Folder not found', 404);
+    await storage.saveCipherAndBumpRevision(cipher, createStamp);
+  if (!storedCipher) {
+    // The insert+bump batch is atomic, so no pre-bump is needed:
+    // a rotation snapshot from before the batch fails its
+    // revision guard, and the stamp predicate refuses the insert
+    // when the rotation committed first. A dedup replay still
+    // returns the existing row above; only a refused insert with
+    // a moved stamp is a 409, not the folder-vanished 404.
+    if (createStamp && await ownerSecurityStamp(env, userId) !== createStamp) {
+      return errorResponse(
+        'Vault changed during cipher creation; sync and retry', 409);
+    }
+    return errorResponse('Folder not found', 404);
+  }
   if (created && revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyCipherCreateForRequest(request, env, storedCipher, revisionDate);

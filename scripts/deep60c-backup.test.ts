@@ -258,6 +258,7 @@ function mockWebDavTree(ctx: test.TestContext, deleted: string[]) {
       entry('/bitkey_backup_20261221_030000_abc12.zip', false, 'Mon, 21 Dec 2026 03:00:00 GMT'),
       entry('/bitkey_backup_20261220_030000_def34.zip', false, 'Sun, 20 Dec 2026 03:00:00 GMT'),
       entry('/bitkey_backup_20261219_030000_98765.zip', false, 'Sat, 19 Dec 2026 03:00:00 GMT'),
+      entry('/bitkey_backup_20261218_030000_anc00.zip', false, 'Fri, 18 Dec 2026 03:00:00 GMT'),
       entry('/attachments/', true),
     ].join(''),
     '/attachments': [
@@ -306,6 +307,8 @@ test('5. retention pruning deletes orphaned remote attachment blobs', async (ctx
         ['bitkey_backup_20261221_030000_abc12.zip', ['c1/a1']],
         ['bitkey_backup_20261220_030000_def34.zip', ['c1/a1']],
         ['bitkey_backup_20261219_030000_98765.zip', ['c1/a-old', 'c2/a2']],
+        // Grandfather anchor (oldest): retained on top of retention 2.
+        ['bitkey_backup_20261218_030000_anc00.zip', []],
       ]),
       onPruned: async (result) => { outcome = result; },
     }

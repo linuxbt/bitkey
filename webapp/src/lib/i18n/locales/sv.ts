@@ -429,7 +429,7 @@ const sv: Record<string, string> = {
   "txt_backup_weekday_sunday": "Söndag",
   "txt_backup_retention_count": "Behåll",
   "txt_backup_retention_count_suffix": "objekt",
-  "txt_backup_retention_count_hint": "Lämna tomt för att behålla alla säkerhetskopior. Nya mål har 30 som standard.",
+  "txt_backup_retention_count_hint": "Lämna tomt för att behålla alla säkerhetskopior. Nya mål har 30 som standard. Det äldsta arkivet behålls alltid som permanent ankare (lagring + 1).",
   "txt_backup_destination_include_attachments": "Inkludera bilagor",
   "txt_backup_include_attachments_help_button": "Hjälp för bilagesäkerhetskopiering",
   "txt_backup_include_attachments_help": "Bilagor sparas inkrementellt i fjärrbilagemappen, så senare säkerhetskopior laddar vanligtvis bara upp nya filer. Att radera en bilaga lokalt tar inte bort tidigare fjärrkopior. Under återställningen läser Bitkey de nödvändiga filerna från bilagemappen och hoppar över eventuella bilagor som inte längre är tillgängliga.",

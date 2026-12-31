@@ -332,6 +332,7 @@ test('retention pruning deletes only bitkey_backup_*.zip, never unrelated zips',
     ['bitkey_backup_20261219_030000_98765.zip', 'Sat, 19 Dec 2026 03:00:00 GMT'],
     ['family-photos.zip', 'Fri, 18 Dec 2026 03:00:00 GMT'],
     ['BITKEY_BACKUP_20261218_030000_11111.ZIP', 'Thu, 17 Dec 2026 03:00:00 GMT'],
+    ['bitkey_backup_20261217_030000_anc00.zip', 'Thu, 17 Dec 2026 03:00:00 GMT'],
     ['bitkey_backup_notes.txt', 'Wed, 16 Dec 2026 03:00:00 GMT'],
   ];
   const deleted: string[] = [];
@@ -359,8 +360,9 @@ test('retention pruning deletes only bitkey_backup_*.zip, never unrelated zips',
   });
   const record = createBackupDestinationRecord('webdav', 0);
   record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'test', remotePath: '' };
-  // Retention 2 over 4 matching archives deletes the 2 oldest matching
-  // ones; family-photos.zip and the .txt are never candidates.
+  // Retention 2 over 5 matching archives deletes the 2 middle ones:
+  // the oldest (20261217) is the grandfather anchor, retained on top
+  // of retention; family-photos.zip and the .txt are never candidates.
   const pruned = await pruneRemoteBackupArchives(record, 2, 'backup.example.test', 'bitkey_backup_20261221_030000_abc12.zip');
   assert.equal(pruned, 2);
   assert.deepEqual(deleted.sort(), [

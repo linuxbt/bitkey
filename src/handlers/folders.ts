@@ -56,6 +56,23 @@ function notifyVaultSyncForRequest(
   notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
 }
 
+// Entry stamp for the folder-create predicate (rotation guard),
+// same narrow read as sends-private's ownerSecurityStamp. Null
+// (legacy row / no user row in a fixture) skips the predicate,
+// like import; a real account always carries a stamp.
+async function ownerSecurityStamp(
+  db: D1Database, userId: string
+): Promise<string | null> {
+  if (typeof db?.prepare !== 'function') return null;
+  const row = await db
+    .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ security_stamp: string | null }>()
+    .catch(() => null);
+  const stamp = String(row?.security_stamp || '').trim();
+  return stamp || null;
+}
+
 async function writeFolderAudit(
   storage: StorageService,
   request: Request,
@@ -180,6 +197,8 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   // folder lists and made rename CAS fail against a version the
   // client had just synced.
   const db = primaryConsistentDb(env.DB);
+  // Entry stamp for the create predicate below (rotation guard).
+  const createStamp = await ownerSecurityStamp(db, userId);
 
   let body: { name?: unknown; Name?: unknown };
   try {
@@ -216,7 +235,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     updatedAt: now,
   };
 
-  const created = await createFolderWithRevision(db, folder, now);
+  const created = await createFolderWithRevision(db, folder, now, createStamp);
   if (!created.stored || !created.revisionDate) {
     return errorResponse('Folder could not be created', 409);
   }

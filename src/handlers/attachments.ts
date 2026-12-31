@@ -54,6 +54,7 @@ function normalizeOptionalId(value: unknown): string | null {
 // security stamp at mint time (see jwt.ts); minting needs the
 // current stamp, read with one narrow query.
 async function ownerSecurityStamp(env: Env, userId: string): Promise<string | null> {
+  if (typeof env.DB?.prepare !== 'function') return null;
   const row = await env.DB
     .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
     .bind(userId)
@@ -338,6 +339,13 @@ export async function handleCreateAttachment(
   // rebound env carries the session into every helper below.
   env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Entry stamp for the create predicate + upload token below
+  // (rotation guard): captured before validation so a rotation
+  // committing mid-create is refused by the INSERT predicate
+  // instead of the late read adopting the new stamp for a row
+  // wrapped under the old user key. The null check stays at the
+  // fail-before-creating gate below (400s still win over 500).
+  const securityStamp = await ownerSecurityStamp(env, userId);
 
   // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -405,7 +413,6 @@ export async function handleCreateAttachment(
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
-  const securityStamp = await ownerSecurityStamp(env, userId);
   if (!securityStamp) {
     return errorResponse('Server configuration error', 500);
   }
@@ -425,7 +432,23 @@ export async function handleCreateAttachment(
   // so a signing failure cannot strand a metadata row the client
   // was told failed to create.
   const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret, securityStamp);
-  if (!await storage.createAttachmentForUpload(attachment, userId, LIMITS.request.cipherMaxAttachments)) {
+  // Pre-bump the revision BEFORE the INSERT (import precedent):
+  // a user-key rotation whose snapshot/id-set precheck ran before
+  // this create must fail its in-batch revision guard instead of
+  // committing a transform set that excludes this row (it would
+  // stay wrapped under the old user key). The stamp predicate in
+  // createAttachmentForUpload covers the other order (rotation
+  // commits first); the post-create bump below stays.
+  await storage.updateRevisionDate(userId);
+  if (!await storage.createAttachmentForUpload(
+    attachment, userId, LIMITS.request.cipherMaxAttachments, securityStamp)) {
+    // A stamp that moved since entry means the predicate refused
+    // an old-key row after a rotation/password change: that is a
+    // 409 sync-and-retry, not the cipher/limit 404.
+    if (await ownerSecurityStamp(env, userId) !== securityStamp) {
+      return errorResponse(
+        'Vault changed during attachment creation; sync and retry', 409);
+    }
     return errorResponse('Cipher not found or attachment limit reached', 404);
   }
 

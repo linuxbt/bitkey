@@ -7,6 +7,22 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- Audit closeout (6 mediums + grandfather anchor): concurrent
+  cipher/folder/send/attachment creation can no longer land old-key
+  rows across a user-key rotation (entry-captured security-stamp
+  predicates + pre-insert revision bump); legacy PascalCase typed
+  containers (Card/Identity/SshKey/Fields/…) fold into sync responses
+  instead of reading as empty; backup build validation now rejects
+  rows a restore insert would refuse, so an unrestorable archive is
+  never built or pruned over; restore signature precheck runs whole
+  in a Durable Object instead of unzipping twice in the plain Worker;
+  remote orphan-blob pruning is chunked across DO calls under the
+  free-plan subrequest cap; the oldest registered remote archive is
+  kept permanently as an anchor on top of the retention count
+  (retention + 1); instance daily budgets are re-sized to D1 free
+  row-write math (vault writes 10000 → 1000/day, import items
+  20000 → 5000/day; vault capacity unchanged, large imports chunk
+  through the Web Vault across days).
 - Supply chain/CI hardening: `ws` is pinned via override to 8.23.4;
   SARIF gates (CodeQL/Semgrep/Scorecard) now skip a result only when
   it carries at least one suppression and every suppression stands

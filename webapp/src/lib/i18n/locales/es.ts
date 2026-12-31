@@ -429,7 +429,7 @@ const es: Record<string, string> = {
   "txt_backup_weekday_sunday": "Domingo",
   "txt_backup_retention_count": "Conservar",
   "txt_backup_retention_count_suffix": "elementos",
-  "txt_backup_retention_count_hint": "Dejar vacío para conservar todos los archivos de copia de seguridad. Los destinos nuevos predeterminan 30.",
+  "txt_backup_retention_count_hint": "Dejar vacío para conservar todos los archivos de copia de seguridad. Los destinos nuevos predeterminan 30. El archivo más antiguo siempre se conserva como ancla permanente (retención + 1).",
   "txt_backup_destination_include_attachments": "Incluir archivos adjuntos",
   "txt_backup_include_attachments_help_button": "Ayuda de copia de seguridad de adjuntos",
   "txt_backup_include_attachments_help": "Los adjuntos se almacenan de forma incremental en la carpeta de adjuntos remotos, por lo que las copias de seguridad posteriores solo suben archivos nuevos. Eliminar un adjunto localmente no elimina las copias remotas anteriores. Durante la restauración, Bitkey lee los archivos necesarios de la carpeta de adjuntos y omite cualquier adjunto que ya no esté disponible.",

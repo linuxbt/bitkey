@@ -6,10 +6,13 @@ import {
   loadBackupSettings,
 } from '../services/backup-config';
 import {
+  BackupRunInvalidatedError,
   createRemoteBackupTransferSession,
   downloadRemoteBackupFile,
+  pruneOrphanedRemoteAttachmentBlobsChunk,
   BACKUP_DOWNLOAD_MAX_BYTES,
   ensureRemoteRestoreCandidate,
+  type OrphanedAttachmentBlobScanCursor,
 } from '../services/backup-uploader';
 import { getBlobObject } from '../services/blob-store';
 import { StorageService } from '../services/storage';
@@ -21,6 +24,7 @@ import {
   importAndAuditLocalExternalBackupFile,
   importAndAuditRemoteBackupFile,
   runImportAndAudit,
+  verifyRemoteBackupArchiveSignatureCore,
   type BackupRunFencing,
   type RemoteAttachmentSyncItem,
 } from '../handlers/backup';
@@ -656,6 +660,99 @@ export class BackupTransferRunner {
           verified: false,
           error: error instanceof Error ? error.message : 'Backup signature verification failed',
         });
+      }
+    }
+
+    if (url.pathname === '/internal/precheck-backup-archive-signature') {
+      // Whole-archive signature precheck, delegated from the
+      // ordinary Worker (free-plan CPU budget) to a dedicated
+      // instance: no job lease is taken, so a long backup/restore
+      // holding the runner lease never blocks inspection/restore
+      // prechecks, and the core verifies inline here instead of
+      // delegating back to a stub. Oversize bodies are refused
+      // from Content-Length before the body is read, and again on
+      // the actual bytes (a lying/absent header cannot smuggle a
+      // larger archive into memory).
+      const declaredLength = Number(request.headers.get('Content-Length'));
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_BACKUP_ARCHIVE_BYTES) {
+        return badRequest('Backup archive is too large', 413);
+      }
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
+        return badRequest('Backup archive is too large', 413);
+      }
+      const result = await verifyRemoteBackupArchiveSignatureCore(this.env, bytes);
+      return Response.json(result);
+    }
+
+    if (url.pathname === '/internal/prune-orphan-attachment-blobs-chunk') {
+      // One bounded orphan-blob scan chunk (see
+      // pruneOrphanedRemoteAttachmentBlobsChunk for the request
+      // budget), delegated to a dedicated instance so each chunk
+      // gets its own subrequest budget. Like the upload chunk,
+      // this DO does not hold the backup job lease, so it
+      // revalidates the run fencing itself — destination identity
+      // must match both the handed snapshot and current settings,
+      // the recovery key/signer must still be the archive's, no
+      // restore may be running — before the chunk and again
+      // before each directory's deletes. An invalidation is
+      // flagged as such so the caller rethrows it instead of
+      // folding it into a prune warning.
+      let body: {
+        destination?: BackupDestinationRecord;
+        referencedBlobNames?: unknown;
+        cursor?: OrphanedAttachmentBlobScanCursor | null;
+        fencing?: BackupRunFencing;
+      };
+      try {
+        body = await request.json();
+      } catch {
+        return badRequest('Orphan blob prune chunk payload is invalid');
+      }
+      if (!body?.destination || !body.fencing
+        || !Array.isArray(body.referencedBlobNames)
+        || !body.referencedBlobNames.every((name) => typeof name === 'string')
+        || !(body.cursor === null || body.cursor === undefined
+          || (typeof body.cursor === 'object'
+            && Number.isSafeInteger(body.cursor.dirIndex)
+            && body.cursor.dirIndex >= 0
+            && (body.cursor.afterEntry === null
+              || typeof body.cursor.afterEntry === 'string')))) {
+        return badRequest('Orphan blob prune chunk payload is invalid');
+      }
+      const fencing = body.fencing;
+      if (fencing.destinationId !== body.destination.id
+        || fencing.destinationIdentity !== backupDestinationIdentity(body.destination)) {
+        return Response.json({
+          error: 'Orphan blob prune chunk fencing does not match the destination',
+          invalidated: true,
+        }, { status: 409 });
+      }
+      const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
+      try {
+        await assertBackupRunStillValid(
+          this.env, storage, fencing, 'retention pruning delete');
+        const result = await pruneOrphanedRemoteAttachmentBlobsChunk(
+          body.destination,
+          this.env.BACKUP_ALLOWED_HOSTS,
+          body.referencedBlobNames as string[],
+          body.cursor ?? null,
+          undefined,
+          {
+            assertStillValid: async () => {
+              await assertBackupRunStillValid(
+                this.env, storage, fencing, 'retention pruning delete');
+            },
+          });
+        return Response.json(result);
+      } catch (error) {
+        if (error instanceof BackupRunInvalidatedError) {
+          return Response.json(
+            { error: error.message, invalidated: true }, { status: 409 });
+        }
+        return badRequest(
+          error instanceof Error ? error.message : 'Remote attachment blob cleanup failed',
+          500);
       }
     }
 

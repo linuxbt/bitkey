@@ -482,7 +482,7 @@ const ja: Record<string, string> = {
   "txt_backup_weekday_sunday": "日曜日",
   "txt_backup_retention_count": "保持数",
   "txt_backup_retention_count_suffix": "件",
-  "txt_backup_retention_count_hint": "空欄にするとすべてのバックアップファイルを保持します。新しい保存先の既定値は 30 です。",
+  "txt_backup_retention_count_hint": "空欄にするとすべてのバックアップファイルを保持します。新しい保存先の既定値は 30 です。最古のアーカイブは恒久アンカーとして常に追加保持されます（保持数 +1）。",
   "txt_backup_destination_include_attachments": "添付ファイルを含める",
   "txt_backup_include_attachments_help_button": "添付ファイルのバックアップについてのヘルプ",
   "txt_backup_include_attachments_help": "添付ファイルはリモートの attachments フォルダーに差分で保存されるため、2 回目以降のバックアップでは通常、新しいファイルだけがアップロードされます。ローカルで添付ファイルを削除しても、過去にリモートへ保存したコピーは削除されません。復元時、Bitkey は attachments フォルダーから必要なファイルを読み込み、すでに存在しない添付ファイルはスキップします。",

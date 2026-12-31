@@ -429,7 +429,7 @@ const de: Record<string, string> = {
   "txt_backup_weekday_sunday": "Sonntag",
   "txt_backup_retention_count": "Behalten",
   "txt_backup_retention_count_suffix": "Elemente",
-  "txt_backup_retention_count_hint": "Leer lassen, um alle Backup-Dateien zu behalten. Neue Ziele standardmäßig auf 30.",
+  "txt_backup_retention_count_hint": "Leer lassen, um alle Backup-Dateien zu behalten. Neue Ziele standardmäßig auf 30. Das älteste Archiv wird immer als permanenter Anker behalten (Aufbewahrung + 1).",
   "txt_backup_destination_include_attachments": "Anhänge einschließen",
   "txt_backup_include_attachments_help_button": "Hilfe zum Backup von Anhängen",
   "txt_backup_include_attachments_help": "Anhänge werden inkrementell im Remote-Anhangsordner gespeichert, sodass spätere Backups in der Regel nur neue Dateien hochladen. Das lokale Löschen eines Anhangs entfernt keine früheren Remote-Kopien. Während der Wiederherstellung liest Bitkey die erforderlichen Dateien aus dem Anhangsordner und überspringt alle Anhänge, die nicht mehr verfügbar sind.",

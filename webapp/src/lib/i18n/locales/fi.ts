@@ -429,7 +429,7 @@ const fi: Record<string, string> = {
   "txt_backup_weekday_sunday": "Sunnuntai",
   "txt_backup_retention_count": "Säilytä",
   "txt_backup_retention_count_suffix": "kpl",
-  "txt_backup_retention_count_hint": "Jätä tyhjäksi säilyttääksesi kaikki varmuuskopiotiedostot. Uudet kohteet käyttävät oletuksena arvoa 30.",
+  "txt_backup_retention_count_hint": "Jätä tyhjäksi säilyttääksesi kaikki varmuuskopiotiedostot. Uudet kohteet käyttävät oletuksena arvoa 30. Vanhin arkisto säilytetään aina pysyvänä ankkurina (säilytys + 1).",
   "txt_backup_destination_include_attachments": "Sisällytä liitteet",
   "txt_backup_include_attachments_help_button": "Ohje liitteiden varmuuskopiointiin",
   "txt_backup_include_attachments_help": "Liitteet tallennetaan inkrementaalisesti etäliitekansioon, joten myöhemmät varmuuskopiot lataavat yleensä vain uudet tiedostot. Liitteen poistaminen paikallisesti ei poista aiempia etäkopioita. Palautuksen aikana Bitkey lukee vaaditut tiedostot liitekansiosta ja ohittaa kaikki liitteet, joita ei ole enää saatavilla.",

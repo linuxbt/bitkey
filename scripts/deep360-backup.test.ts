@@ -321,6 +321,7 @@ test('4: prune ordering ignores remote mtime (touch cannot evict newer history)'
     if (init.method === 'PROPFIND') {
       const body = [
         entry('/bitkey_backup_20261201_030000_old99.zip', 'Wed, 01 Jun 2027 00:00:00 GMT'),
+        entry('/bitkey_backup_20261101_030000_anc99.zip', 'Sun, 01 Nov 2026 03:00:00 GMT'),
         entry('/bitkey_backup_20261215_030000_mid99.zip', 'Tue, 15 Dec 2026 03:00:00 GMT'),
         entry('/bitkey_backup_20261221_030000_new99.zip', 'Mon, 21 Dec 2026 03:00:00 GMT'),
       ].join('');
@@ -337,7 +338,7 @@ test('4: prune ordering ignores remote mtime (touch cannot evict newer history)'
   const record = createBackupDestinationRecord('webdav', 0);
   record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'test', remotePath: '' };
   const pruned = await pruneRemoteBackupArchives(record, 2, 'backup.example.test', newest.name, {
-    registeredArchiveNames: new Set([old.name, mid.name, newest.name]),
+    registeredArchiveNames: new Set([old.name, mid.name, newest.name, 'bitkey_backup_20261101_030000_anc99.zip']),
   });
   assert.equal(pruned, 1);
   assert.deepEqual(deleted, [old.name], 'touched old archive is pruned, newer history kept');

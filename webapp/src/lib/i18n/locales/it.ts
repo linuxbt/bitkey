@@ -429,7 +429,7 @@ const it: Record<string, string> = {
   "txt_backup_weekday_sunday": "Domenica",
   "txt_backup_retention_count": "Conserva",
   "txt_backup_retention_count_suffix": "elementi",
-  "txt_backup_retention_count_hint": "Lascia vuoto per conservare tutti i file di backup. Le nuove destinazioni hanno un valore predefinito di 30.",
+  "txt_backup_retention_count_hint": "Lascia vuoto per conservare tutti i file di backup. Le nuove destinazioni hanno un valore predefinito di 30. L'archivio più vecchio viene sempre conservato come ancora permanente (conservazione + 1).",
   "txt_backup_destination_include_attachments": "Includi allegati",
   "txt_backup_include_attachments_help_button": "Aiuto backup allegati",
   "txt_backup_include_attachments_help": "Gli allegati vengono archiviati in modo incrementale nella cartella degli allegati remota, quindi i backup successivi di solito caricano solo i nuovi file. L'eliminazione locale di un allegato non rimuove le copie remote precedenti. Durante il ripristino, Bitkey legge i file necessari dalla cartella degli allegati e ignora gli allegati non più disponibili.",

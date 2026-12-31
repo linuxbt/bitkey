@@ -205,6 +205,7 @@ test('3: prune revalidates before every delete and aborts on invalidation', asyn
     entry('bitkey_backup_20261221_030000_aaa11.zip', 'Mon, 21 Dec 2026 03:00:00 GMT'),
     entry('bitkey_backup_20261220_030000_bbb22.zip', 'Sun, 20 Dec 2026 03:00:00 GMT'),
     entry('bitkey_backup_20261219_030000_ccc33.zip', 'Sat, 19 Dec 2026 03:00:00 GMT'),
+    entry('bitkey_backup_20261218_030000_anc00.zip', 'Fri, 18 Dec 2026 03:00:00 GMT'),
   ].join('');
   ctx.mock.method(globalThis, 'fetch', async (input: unknown, init: RequestInit) => {
     const pathname = decodeURIComponent(new URL(String(input)).pathname);

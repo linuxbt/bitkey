@@ -127,9 +127,11 @@ test('D7 malformed account_signatures JSON is the unified invalid-archive error'
       config: [],
       users: [{
         id: 'u1', email: 'a@example.test', private_key: '7.AA==',
+        master_password_hash: 'hash', key: '7.AA==',
         account_signatures: '{not json',
         kdf_type: 1, kdf_iterations: 6, kdf_memory: 256, kdf_parallelism: 4,
         role: 'admin', status: 'active',
+        created_at: '2026-12-21T03:00:00.000Z', updated_at: '2026-12-21T03:00:00.000Z',
       }],
       user_revisions: [], domain_settings: [], folders: [], ciphers: [],
       attachments: [], webauthn_credentials: [],

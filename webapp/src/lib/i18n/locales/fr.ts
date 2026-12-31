@@ -429,7 +429,7 @@ const fr: Record<string, string> = {
   "txt_backup_weekday_sunday": "Dimanche",
   "txt_backup_retention_count": "Conserver",
   "txt_backup_retention_count_suffix": "éléments",
-  "txt_backup_retention_count_hint": "Laissez vide pour conserver tous les fichiers de sauvegarde. Les nouvelles destinations sont par défaut à 30.",
+  "txt_backup_retention_count_hint": "Laissez vide pour conserver tous les fichiers de sauvegarde. Les nouvelles destinations sont par défaut à 30. L'archive la plus ancienne est toujours conservée comme ancre permanente (rétention + 1).",
   "txt_backup_destination_include_attachments": "Inclure les pièces jointes",
   "txt_backup_include_attachments_help_button": "Aide sur la sauvegarde des pièces jointes",
   "txt_backup_include_attachments_help": "Les pièces jointes sont stockées de manière incrémentielle dans le dossier des pièces jointes distantes, les sauvegardes ultérieures ne téléchargent donc généralement que de nouveaux fichiers. La suppression locale d'une pièce jointe ne supprime pas les copies distantes antérieures. Lors de la restauration, Bitkey lit les fichiers requis du dossier des pièces jointes et ignore toute pièce jointe qui n'est plus disponible.",

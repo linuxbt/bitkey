@@ -386,10 +386,20 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   // bumps internally — and a crash between them could strand new
   // rules under a stale revision).
   const now = new Date().toISOString();
-  const [, bumpResult] = await env.DB.batch([
+  const [saveResult, bumpResult] = await env.DB.batch([
     env.DB.prepare(
       'INSERT INTO domain_settings(user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at) ' +
-      'VALUES(?, ?, ?, ?, ?) ' +
+      // Stamp predicate bound to the proof-verified snapshot
+      // (freshActorAfterProof above): this upsert has no CAS of
+      // its own, so a rotation/password change committing
+      // between the freshness check and this batch must refuse
+      // the stale-proof write instead of landing it after the
+      // stamp moved. The bump below is conditional on the write.
+      // A null/empty stamp (legacy row) skips the predicate,
+      // like import.
+      (user.securityStamp
+        ? 'SELECT ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+        : 'VALUES(?, ?, ?, ?, ?) ') +
       'ON CONFLICT(user_id) DO UPDATE SET ' +
       'equivalent_domains = excluded.equivalent_domains, ' +
       'custom_equivalent_domains = excluded.custom_equivalent_domains, ' +
@@ -400,10 +410,11 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       JSON.stringify(equivalentDomains),
       JSON.stringify(customEquivalentDomains),
       JSON.stringify(excludedGlobalEquivalentDomains),
-      now
+      now,
+      ...(user.securityStamp ? [userId, user.securityStamp] : [])
     ),
     env.DB.prepare(
-      'INSERT INTO user_revisions(user_id, revision_date) VALUES(?, ?) ' +
+      'INSERT INTO user_revisions(user_id, revision_date) SELECT ?, ? WHERE changes() > 0 ' +
       'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
       'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
       "THEN MAX(excluded.revision_date, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date)) " +
@@ -411,6 +422,10 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       'RETURNING revision_date'
     ).bind(userId, now),
   ]);
+  if (Number(saveResult?.meta?.changes ?? 0) < 1) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Account changed during verification; retry', 409), stepUpResult);
+  }
   const revisionDate = (bumpResult?.results?.[0] as { revision_date?: string } | undefined)
     ?.revision_date ?? now;
   notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));

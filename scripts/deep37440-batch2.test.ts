@@ -198,10 +198,16 @@ test('B1: send file download validates body+size before consuming the token', as
   assert.equal(bodyless.status, 404);
 });
 
-test('B2: send create revision failure is housekeeping; file token pre-signed', async (ctx) => {
+test('B2: send create post-bump failure is housekeeping; file token pre-signed', async (ctx) => {
   const f = await fixture(ctx);
+  // Rotation-race pre-bump (before the INSERT) must succeed or
+  // the create refuses; only the post-create bump is housekeeping.
+  // Fail every second call: pre-bump lands, post-bump throws.
+  let bumpCalls = 0;
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => {
-    throw new Error('D1 unavailable');
+    bumpCalls += 1;
+    if (bumpCalls % 2 === 0) throw new Error('D1 unavailable');
+    return new Date().toISOString();
   });
   const deletionDate = new Date(Date.now() + 86400000).toISOString();
   const post = (body: unknown) => new Request('https://vault.test/api/sends', {
@@ -222,7 +228,19 @@ test('B2: send create revision failure is housekeeping; file token pre-signed', 
   const fileBody: any = await file.json();
   assert.equal(typeof fileBody.url, 'string');
   const count = f.sqlite.prepare('SELECT COUNT(*) AS n FROM sends').get() as any;
-  assert.equal(count.n, 2, 'each create landed exactly once despite the bump failure');
+  assert.equal(count.n, 2, 'each create landed exactly once despite the post-bump failure');
+
+  // A failing PRE-bump refuses the create before anything lands
+  // (fail-closed: landing without it reopens the rotation race).
+  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => {
+    throw new Error('D1 unavailable');
+  });
+  await assert.rejects(handleCreateSend(post({
+    type: 0, name: enc(1), key: enc(2), deletionDate,
+    text: { text: enc(3), hidden: false },
+  }), f.env, 'u1'), /D1 unavailable/);
+  const after = f.sqlite.prepare('SELECT COUNT(*) AS n FROM sends').get() as any;
+  assert.equal(after.n, 2, 'pre-bump failure landed nothing');
 
   const src = read('src/handlers/sends-private.ts');
   const createFile = src.slice(src.indexOf('export async function handleCreateFileSendV2'));

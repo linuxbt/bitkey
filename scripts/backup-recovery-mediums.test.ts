@@ -248,6 +248,7 @@ test('6. prune batches with lease renewal and reports partial failures', async (
       entry('/bitkey_backup_20261221_030000_abc12.zip', false, 'Mon, 21 Dec 2026 03:00:00 GMT'),
       entry('/bitkey_backup_20261220_030000_def34.zip', false, 'Sun, 20 Dec 2026 03:00:00 GMT'),
       entry('/bitkey_backup_20261219_030000_98765.zip', false, 'Sat, 19 Dec 2026 03:00:00 GMT'),
+      entry('/bitkey_backup_20261218_030000_anc00.zip', false, 'Fri, 18 Dec 2026 03:00:00 GMT'),
       entry('/attachments/', true),
     ].join(''),
     '/attachments': [
@@ -302,6 +303,8 @@ test('6. prune batches with lease renewal and reports partial failures', async (
         ['bitkey_backup_20261221_030000_abc12.zip', ['c1/a1']],
         ['bitkey_backup_20261220_030000_def34.zip', ['c2/a2']],
         ['bitkey_backup_20261219_030000_98765.zip', ['c1/a-orphan']],
+        // Grandfather anchor (oldest): retained on top of retention 1.
+        ['bitkey_backup_20261218_030000_anc00.zip', ['c1/a1']],
       ]),
       keepAlive: async () => { keepAliveCalls += 1; },
       attachmentScanBatchSize: 1,

@@ -115,11 +115,48 @@
     maxFileSizeBytes: 100 * 1024 * 1024,
   },
   // Shared by all users of this D1 database. Fixed windows reset at UTC midnight.
+  // Sized against the D1 free plan's 100,000 rows written/day. D1 counts
+  // every table row AND every index row as a row written, so one cipher
+  // insert costs ~11 rows written (1 table row + 9 indexes on ciphers +
+  // 1 usage-counter trigger write), and one regular single-item create
+  // costs ~18 rows written once the revision bump, rate-limit bucket and
+  // audit rows are included. Fully consuming every daily budget below
+  // therefore costs roughly:
+  //   importItems   5,000 x 11 = 55,000
+  //   vaultWrites   1,000 x 18 = 18,000
+  //   fileUploads     800 x  6 =  4,800
+  //   registrations    20 x 25 =    500
+  //   total                      ~78,300 rows written/day
+  // leaving ~20k of headroom for rate-limit buckets, cron sweeps and
+  // audit logs. Do NOT raise vaultWrites/importItems back to
+  // 10,000/20,000: that combination alone converts to ~400k rows
+  // written/day, several times the free allowance, so the application
+  // quotas would stop protecting the free plan. Whole-vault restores,
+  // bulk deletes and hostile floods are outside this guarantee; if the
+  // D1 daily write cap is hit anyway, writes error until UTC midnight.
+  // scripts/d1-write-budget.test.ts pins this arithmetic and the cipher
+  // index count. Note the per-request import cap
+  // (performance.importItemLimit) and the vault capacity
+  // (storage.maxUserCipherRows) stay at 20,000: only how much may land
+  // per day shrank, not how large a vault may be.
+  // 同一 D1 下所有用户共用，固定窗口 UTC 午夜重置。按 D1 免费版每天
+  // 100,000 行写定额：D1 把表行与每个索引行都计为一行写，一条 cipher
+  // 插入 ≈11 行写（表 1 + ciphers 上 9 个索引 + 用量触发器 1），常规
+  // 单条创建加上 revision bump、限流桶与审计行 ≈18 行写。以上每日额度
+  // 全部用满折算 ≈78,300 行写/天（导入 5,000×11 + 常规写 1,000×18 +
+  // 上传 800×6 + 注册 20×25），留约 2 万余量给限流桶/cron/审计。
+  // 不要把 vaultWrites/importItems 改回 10,000/20,000：仅这两项就折算
+  // 约 40 万行写/天，数倍于免费额度，应用配额将不再保护免费版。
+  // 整库恢复/批量删除/恶意洪水不在此保证内；万一触顶 D1 当日行写上限，
+  // 写入报错至 UTC 午夜恢复。scripts/d1-write-budget.test.ts 钉住此
+  // 算术与 cipher 索引数。单请求导入上限（performance.importItemLimit）
+  // 与库容量（storage.maxUserCipherRows）保持 20,000 不变：缩小的只是
+  // 单日落库量，不是库能有多大。
   instanceDaily: {
-    vaultWrites: 10000,
+    vaultWrites: 1000,
     fileUploads: 800,
     imports: 100,
-    importItems: 20000,
+    importItems: 5000,
     registrations: 20,
     restores: 10,
   },

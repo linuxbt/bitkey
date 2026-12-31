@@ -482,7 +482,7 @@ const en: Record<string, string> = {
   "txt_backup_weekday_sunday": "Sunday",
   "txt_backup_retention_count": "Keep",
   "txt_backup_retention_count_suffix": "items",
-  "txt_backup_retention_count_hint": "Leave empty to keep all backup files. New destinations default to 30.",
+  "txt_backup_retention_count_hint": "Leave empty to keep all backup files. New destinations default to 30. The oldest archive is always kept as a permanent anchor (retention + 1).",
   "txt_backup_destination_include_attachments": "Include attachments",
   "txt_backup_include_attachments_help_button": "Attachment backup help",
   "txt_backup_include_attachments_help": "Attachments are stored incrementally in the remote attachments folder, so later backups usually only upload new files. Deleting an attachment locally does not remove earlier remote copies. During restore, Bitkey reads the required files from the attachments folder and skips any attachment that is no longer available.",

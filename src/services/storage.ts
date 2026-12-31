@@ -1094,7 +1094,10 @@ export class StorageService {
   // nothing, bumps nothing, and returns the original item; a
   // deliberate second create re-encrypts, so it never collides.
   // cipher is null only when the folder vanished mid-create.
-  async saveCipherAndBumpRevision(cipher: Cipher): Promise<{
+  async saveCipherAndBumpRevision(
+    cipher: Cipher,
+    expectedSecurityStamp?: string | null
+  ): Promise<{
     cipher: Cipher | null;
     created: boolean;
     revisionDate: string | null;
@@ -1102,7 +1105,8 @@ export class StorageService {
     const date = new Date().toISOString();
     const sinceIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     const [saveResult, revisionResult] = await this.batchStatements([
-      cipherCreateDedupedStatement(this.db, this.safeBind.bind(this), cipher, sinceIso),
+      cipherCreateDedupedStatement(
+        this.db, this.safeBind.bind(this), cipher, sinceIso, expectedSecurityStamp),
       this.db.prepare(
         'INSERT INTO user_revisions(user_id, revision_date) ' +
         'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers WHERE id = ? AND user_id = ?) ' +
@@ -1333,8 +1337,14 @@ export class StorageService {
     return saveStoredAttachment(this.db, this.safeBind.bind(this), attachment, options);
   }
 
-  async createAttachmentForUpload(attachment: Attachment, userId: string, maxPerCipher: number): Promise<boolean> {
-    return createAttachmentForUpload(this.db, attachment, userId, maxPerCipher);
+  async createAttachmentForUpload(
+    attachment: Attachment,
+    userId: string,
+    maxPerCipher: number,
+    expectedSecurityStamp?: string | null
+  ): Promise<boolean> {
+    return createAttachmentForUpload(
+      this.db, attachment, userId, maxPerCipher, expectedSecurityStamp);
   }
 
   async claimAttachmentUpload(attachment: Attachment, userId: string): Promise<boolean> {

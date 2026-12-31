@@ -432,7 +432,7 @@ const zhCN: Record<string, string> = {
   "txt_backup_weekday_sunday": "周日",
   "txt_backup_retention_count": "只保留",
   "txt_backup_retention_count_suffix": "个",
-  "txt_backup_retention_count_hint": "留空表示不限，新建备份地点默认保留 30 个",
+  "txt_backup_retention_count_hint": "留空表示不限，新建备份地点默认保留 30 个最旧的一份始终作为永久锚点额外保留（实际保留份数 +1）。",
   "txt_backup_destination_include_attachments": "包含附件",
   "txt_backup_include_attachments_help_button": "附件备份说明",
   "txt_backup_include_attachments_help": "附件会以增量方式保存在远端的 attachments 文件夹中，后续备份通常只上传新增文件。你在本地删除附件时，已经备份到远端的旧文件不会自动删除。恢复时会按需从 attachments 文件夹读取对应附件，找不到的附件会自动跳过。",

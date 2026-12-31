@@ -1152,6 +1152,48 @@ export interface ValidateBackupPayloadOptions {
   allowExternalAttachmentBlobs?: boolean;
 }
 
+// Restore-insert field gates: every NOT NULL column the restore
+// inserts verbatim (no default/regeneration in backup-import) must
+// already carry a value of the right shape here, or the archive
+// builds/signs/prunes as "successful" and only fails mid-restore
+// on the shadow-table insert. Errors name table.field only, never
+// the value (rows carry hashes/keys). Identity/timestamp text must
+// be exact (no surrounding whitespace): restore and every lookup
+// key off the verbatim string, so a padded id/email would insert
+// as a different identity than the one validation resolved.
+// Deliberately NOT gated: nullable columns (users name/hint/
+// public_key/totp_*, cipher name/notes/key/favorite/reprompt/
+// archived_at/deleted_at, attachment key, custom_equivalent_
+// domains), webauthn purpose null (legacy rows normalize to
+// 'login' on import), and users.security_stamp (regenerated).
+function invalidBackupField(table: string, field: string): Error {
+  return new Error(`Backup archive contains an invalid ${table}.${field} value`);
+}
+
+function requireExactText(row: SqlRow, table: string, field: string): string {
+  const value = row[field];
+  if (typeof value !== 'string' || !value || value.trim() !== value) {
+    throw invalidBackupField(table, field);
+  }
+  return value;
+}
+
+function requireNonEmptyText(row: SqlRow, table: string, field: string): string {
+  const value = row[field];
+  if (typeof value !== 'string' || !value) {
+    throw invalidBackupField(table, field);
+  }
+  return value;
+}
+
+function requireInt(row: SqlRow, table: string, field: string): number {
+  const value = row[field];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw invalidBackupField(table, field);
+  }
+  return value;
+}
+
 export function validateBackupPayloadContents(
   payload: BackupPayload,
   files: Record<string, Uint8Array>,
@@ -1220,9 +1262,24 @@ export function validateBackupPayloadContents(
   const userEmails = new Set<string>();
   let hasActiveAdmin = false;
   for (const row of userRows) {
-    const id = String(row.id || '').trim();
-    const email = String(row.email || '').trim();
-    if (!id || !email) throw new Error('Backup archive contains an invalid user row');
+    const id = requireExactText(row, 'users', 'id');
+    const email = requireExactText(row, 'users', 'email');
+    requireNonEmptyText(row, 'users', 'master_password_hash');
+    requireNonEmptyText(row, 'users', 'key');
+    // Exact enum, no trim: a padded role/status inserts verbatim
+    // and then matches neither admin nor active anywhere.
+    if (row.role !== 'admin' && row.role !== 'user') {
+      throw invalidBackupField('users', 'role');
+    }
+    if (row.status !== 'active' && row.status !== 'banned') {
+      throw invalidBackupField('users', 'status');
+    }
+    // Import defaults these two to 0 when null/absent (legacy
+    // rows); only a present non-integer is unrestorable.
+    if (row.verify_devices != null) requireInt(row, 'users', 'verify_devices');
+    if (row.yubikey_nfc != null) requireInt(row, 'users', 'yubikey_nfc');
+    requireExactText(row, 'users', 'created_at');
+    requireExactText(row, 'users', 'updated_at');
     const invalidKdf = validateKdfConfig({
       kdfType: row.kdf_type as number, kdfIterations: row.kdf_iterations as number,
       kdfMemory: row.kdf_memory as number, kdfParallelism: row.kdf_parallelism as number,
@@ -1259,15 +1316,21 @@ export function validateBackupPayloadContents(
 
   const configKeys = new Set<string>();
   for (const row of configRows) {
-    const key = String(row.key || '').trim();
-    if (!key) throw new Error('Backup archive contains an invalid config row');
+    const key = requireExactText(row, 'config', 'key');
+    // value is NOT NULL; the empty string is a legitimate stored
+    // value, a finite number binds as its text form on restore.
+    if (typeof row.value !== 'string'
+      && !(typeof row.value === 'number' && Number.isFinite(row.value))) {
+      throw invalidBackupField('config', 'value');
+    }
     if (configKeys.has(key)) throw new Error(`Backup archive contains duplicate config key: ${key}`);
     configKeys.add(key);
   }
 
   const revisionUserIds = new Set<string>();
   for (const row of revisionRows) {
-    const userId = String(row.user_id || '').trim();
+    const userId = requireExactText(row, 'user_revisions', 'user_id');
+    requireExactText(row, 'user_revisions', 'revision_date');
     if (!userId || !userIds.has(userId)) {
       throw new Error(`Backup archive contains a revision for an unknown user: ${userId || '(empty)'}`);
     }
@@ -1279,7 +1342,10 @@ export function validateBackupPayloadContents(
 
   const domainSettingUserIds = new Set<string>();
   for (const row of domainSettingsRows) {
-    const userId = String(row.user_id || '').trim();
+    const userId = requireExactText(row, 'domain_settings', 'user_id');
+    requireNonEmptyText(row, 'domain_settings', 'equivalent_domains');
+    requireNonEmptyText(row, 'domain_settings', 'excluded_global_equivalent_domains');
+    requireExactText(row, 'domain_settings', 'updated_at');
     if (!userId || !userIds.has(userId)) {
       throw new Error(`Backup archive contains domain settings for an unknown user: ${userId || '(empty)'}`);
     }
@@ -1292,9 +1358,12 @@ export function validateBackupPayloadContents(
   const folderIds = new Set<string>();
   const folderOwnerById = new Map<string, string>();
   for (const row of folderRows) {
-    const id = String(row.id || '').trim();
-    const userId = String(row.user_id || '').trim();
-    if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid folder row');
+    const id = requireExactText(row, 'folders', 'id');
+    const userId = requireExactText(row, 'folders', 'user_id');
+    requireNonEmptyText(row, 'folders', 'name');
+    requireExactText(row, 'folders', 'created_at');
+    requireExactText(row, 'folders', 'updated_at');
+    if (!userIds.has(userId)) throw new Error('Backup archive contains an invalid folder row');
     if (folderIds.has(id)) throw new Error(`Backup archive contains duplicate folder id: ${id}`);
     folderIds.add(id);
     folderOwnerById.set(id, userId);
@@ -1302,10 +1371,18 @@ export function validateBackupPayloadContents(
 
   const cipherIds = new Set<string>();
   for (const row of cipherRows) {
-    const id = String(row.id || '').trim();
-    const userId = String(row.user_id || '').trim();
-    const folderId = String(row.folder_id || '').trim();
-    if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid cipher row');
+    const id = requireExactText(row, 'ciphers', 'id');
+    const userId = requireExactText(row, 'ciphers', 'user_id');
+    requireInt(row, 'ciphers', 'type');
+    // folder_id is nullable; a present one must be the exact id
+    // (a whitespace-only value is not "no folder", it inserts
+    // verbatim and orphans the cipher from every folder lookup).
+    const folderId = row.folder_id == null
+      ? '' : requireExactText(row, 'ciphers', 'folder_id');
+    requireNonEmptyText(row, 'ciphers', 'data');
+    requireExactText(row, 'ciphers', 'created_at');
+    requireExactText(row, 'ciphers', 'updated_at');
+    if (!userIds.has(userId)) throw new Error('Backup archive contains an invalid cipher row');
     if (folderId && !folderIds.has(folderId)) {
       throw new Error(`Backup archive contains a cipher for an unknown folder: ${folderId}`);
     }
@@ -1321,11 +1398,13 @@ export function validateBackupPayloadContents(
 
   const attachmentIds = new Set<string>();
   for (const row of attachmentRows) {
-    const id = String(row.id || '').trim();
-    const cipherId = String(row.cipher_id || '').trim();
+    const id = requireExactText(row, 'attachments', 'id');
+    const cipherId = requireExactText(row, 'attachments', 'cipher_id');
+    requireNonEmptyText(row, 'attachments', 'file_name');
+    requireNonEmptyText(row, 'attachments', 'size_name');
     if (attachmentIds.has(id)) throw new Error(`Backup archive contains duplicate attachment id: ${id}`);
     attachmentIds.add(id);
-    if (!id || !cipherId || !isSafeBackupPathSegment(id) || !isSafeBackupPathSegment(cipherId) || !cipherIds.has(cipherId)) {
+    if (!isSafeBackupPathSegment(id) || !isSafeBackupPathSegment(cipherId) || !cipherIds.has(cipherId)) {
       throw new Error('Backup archive contains an invalid attachment row');
     }
     const attachmentPath = `attachments/${cipherId}/${id}.bin`;
@@ -1340,12 +1419,17 @@ export function validateBackupPayloadContents(
   const accountPasskeyIds = new Set<string>();
   const accountPasskeyCredentialIds = new Set<string>();
   for (const row of accountPasskeyRows) {
-    const id = String(row.id || '').trim();
-    const userId = String(row.user_id || '').trim();
+    const id = requireExactText(row, 'webauthn_credentials', 'id');
+    const userId = requireExactText(row, 'webauthn_credentials', 'user_id');
     const purpose = row.purpose == null ? 'login' : String(row.purpose || '').trim();
-    const credentialId = String(row.credential_id || '').trim();
-    const publicKey = String(row.public_key || '').trim();
-    if (!id || !userIds.has(userId) || !credentialId || !publicKey || (purpose !== 'login' && purpose !== 'twoFactor')) {
+    requireNonEmptyText(row, 'webauthn_credentials', 'name');
+    requireExactText(row, 'webauthn_credentials', 'public_key');
+    const credentialId = requireExactText(row, 'webauthn_credentials', 'credential_id');
+    requireInt(row, 'webauthn_credentials', 'counter');
+    requireInt(row, 'webauthn_credentials', 'supports_prf');
+    requireExactText(row, 'webauthn_credentials', 'created_at');
+    requireExactText(row, 'webauthn_credentials', 'updated_at');
+    if (!userIds.has(userId) || (purpose !== 'login' && purpose !== 'twoFactor')) {
       throw new Error('Backup archive contains an invalid account passkey row');
     }
     if (accountPasskeyIds.has(id)) throw new Error(`Backup archive contains duplicate account passkey id: ${id}`);

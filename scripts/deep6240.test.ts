@@ -186,10 +186,20 @@ test('deep6240: /share is an explicit 501, not a fake success', async () => {
 });
 
 test('deep6240: file Send with no blob backend fails before persisting', async () => {
-  let dbTouched = false;
+  // The entry security-stamp read (rotation guard) is a SELECT;
+  // any write statement is the persist this gate must precede.
+  const touchedSql: string[] = [];
   const env = {
     DB: {
-      prepare: () => { dbTouched = true; throw new Error('must not persist'); },
+      prepare: (sql: string) => {
+        touchedSql.push(sql);
+        return {
+          bind: () => ({
+            first: async () => ({ security_stamp: 'stamp-a' }),
+            run: async () => { throw new Error('must not persist'); },
+          }),
+        };
+      },
     },
     JWT_SECRET: 'deep6240-test-secret-value-0123456789',
     ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
@@ -205,7 +215,9 @@ test('deep6240: file Send with no blob backend fails before persisting', async (
   }), env, OWNER);
   assert.equal(res.status, 500);
   assert.match(await res.text(), /Attachment storage is not configured/);
-  assert.equal(dbTouched, false, 'no stranded pending file Send is persisted');
+  assert.ok(
+    touchedSql.every((sql) => /^\s*SELECT\b/i.test(sql)),
+    `only the entry stamp SELECT ran, no stranded pending file Send persisted: ${touchedSql}`);
   // The gate sits before saveSend in the handler.
   const sends = read('src/handlers/sends-private.ts');
   const gateAt = sends.indexOf('if (!getBlobStorageKind(env))');

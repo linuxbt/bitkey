@@ -116,5 +116,5 @@ test('cipher save and revision bump share one round trip', async () => {
   const router = readFileSync('src/router.ts', 'utf8');
   assert.match(router, /const \[rateLimitCheck, dailyLimitDenied\] = await Promise\.all\(/);
   const ciphers = readFileSync('src/handlers/ciphers.ts', 'utf8');
-  assert.match(ciphers, /saveCipherAndBumpRevision\(cipher\)/);
+  assert.match(ciphers, /saveCipherAndBumpRevision\(cipher, createStamp\)/);
 });

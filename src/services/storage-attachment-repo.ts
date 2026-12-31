@@ -98,10 +98,19 @@ export async function getAttachmentForUser(db: D1Database, id: string, userId: s
   };
 }
 
-export async function createAttachmentForUpload(db: D1Database, attachment: Attachment, userId: string, maxPerCipher: number): Promise<boolean> {
+export async function createAttachmentForUpload(
+  db: D1Database,
+  attachment: Attachment,
+  userId: string,
+  maxPerCipher: number,
+  expectedSecurityStamp?: string | null
+): Promise<boolean> {
   // D1's change count includes the quota trigger. Check the inserted row itself.
   // The per-cipher attachment count is enforced in the same statement so
   // concurrent creates cannot race past the quota.
+  // Creation stamp predicate (when the caller read the stamp at
+  // entry): an attachment created across a user-key rotation must
+  // not land wrapped under the old key after the rotation commits.
   const result = await db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending, upload_pending_since) ' +
     // deep1680: a trashed cipher takes no new attachments (the
@@ -110,8 +119,16 @@ export async function createAttachmentForUpload(db: D1Database, attachment: Atta
     // (parseCipherRow reads it as null), so it must not block
     // attachment writes either — same in the guards below.
     'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? AND (TRIM(c.deleted_at, char(9,10,13,32)) IS NULL OR TRIM(c.deleted_at, char(9,10,13,32)) = \'\') ' +
-    'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? RETURNING id'
-  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, Date.now(), attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
+    'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? ' +
+    (expectedSecurityStamp
+      ? 'AND EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+      : '') +
+    'RETURNING id'
+  ).bind(
+    attachment.id, attachment.fileName, attachment.size, attachment.sizeName,
+    attachment.key, Date.now(), attachment.cipherId, userId, maxPerCipher,
+    ...(expectedSecurityStamp ? [userId, expectedSecurityStamp] : [])
+  ).first<{ id: string }>();
   return result?.id === attachment.id;
 }
 

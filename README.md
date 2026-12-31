@@ -376,12 +376,14 @@ All accounts on the same D1 database share these defaults. Per-user limits still
 | Accounts | 50, including administrators and disabled accounts |
 | Attachments and file Sends combined | 768 MiB and 3,000 objects, subject to 256 MiB and 1,000 objects per user |
 | Invited registrations (only with `ENABLE_INVITES=1`; off by default) | 20 per day, separate from initial administrator setup |
-| Regular vault item, folder and Send writes | 10,000 requests per day |
+| Regular vault item, folder and Send writes | 1,000 requests per day |
 | Attachment and file Send uploads | 800 per day combined |
-| Bulk vault imports | 100 requests and 20,000 folders and items combined per day |
+| Bulk vault imports | 100 requests and 5,000 folders and items combined per day |
 | Administrator restores from local and remote backups | 10 per day combined |
 
 Daily budgets reset at 00:00 UTC. The Worker logs `Instance daily quota threshold` at 80% and 100% of each daily budget. Requests may count even if they fail after reservation. Requests exceeding a daily limit receive `429` with `Retry-After`. Imports reserve the whole batch before writing. Reads, sync downloads and deletions do not consume the regular write budget.
+
+These daily budgets are sized for the D1 free plan (100,000 rows written/day; D1 counts index rows too, so one imported item costs about 11 rows written and one regular create about 18). Normal single-user use stays inside the free plan. Importing a large vault goes through the Web Vault, which splits the file into chunks of at most 1,000 items: at most 5,000 items land per day, and re-running the same import on a later day resumes where it left off — items already stored are not charged against the daily import budget again. An official client sends an import as one request, so a single official-client import of more than 5,000 items is rejected as a whole batch; use the Web Vault chunked import for vaults that large instead. (Vault capacity is unchanged: a vault may still hold up to 20,000 ciphers.) Whole-vault restores, bulk deletions and hostile request floods are not covered by the free-plan sizing: if the D1 daily rows-written cap is hit anyway, writes return errors for the rest of that UTC day and recover at 00:00 UTC.
 
 Creating file metadata reserves capacity and deleting it releases capacity. Upgrades keep existing data above the limits. Clean up excess usage before adding more. Monitor Cloudflare storage, D1 row operations, traffic and costs separately from these application counters. See [limits.ts](./src/config/limits.ts) for defaults. Changing account or file capacity limits also requires updating the migration and replacing the corresponding D1 triggers on existing databases.
 

@@ -880,6 +880,14 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
     send.emails = null;
   }
 
+  // Pre-bump the revision BEFORE the INSERT (import precedent): a
+  // user-key rotation whose snapshot/id-set precheck ran before
+  // this create must fail its in-batch revision guard instead of
+  // committing a transform set that excludes this row (it would
+  // stay wrapped under the old user key). The stamp predicate
+  // below covers the other order (rotation commits first), and
+  // the post-create bump stays so clients sync the landed row.
+  await storage.updateRevisionDate(userId);
   // Stamp predicate: refuse to land an old-key Send if a rotation
   // or password change committed while this create was in flight.
   if (!(await storage.saveSend(send,
@@ -898,6 +906,14 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   // CAS/budget/owner checks disagree with the write).
   env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Entry stamp for the create predicate + upload token below
+  // (rotation guard): captured before validation so a rotation
+  // committing mid-create is refused by the INSERT predicate
+  // instead of the late read adopting the new stamp for a row
+  // wrapped under the old user key. The null check stays at the
+  // fail-before-persisting gate below, so malformed requests
+  // still answer 400 ahead of the 500.
+  const securityStamp = await ownerSecurityStamp(env, userId);
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.send.maxFileSizeBytes);
 
   let body: unknown;
@@ -1081,7 +1097,6 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
-  const securityStamp = await ownerSecurityStamp(env, userId);
   if (!securityStamp) {
     return errorResponse('Server configuration error', 500);
   }
@@ -1089,6 +1104,10 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   // row (attachment-creation rule), so a signing failure cannot
   // strand a pending file Send the client was told failed.
   const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret, securityStamp);
+  // Pre-bump before the INSERT, like text-Send create/import: a
+  // rotation snapshot taken before this create must fail its
+  // revision guard rather than commit a set excluding this row.
+  await storage.updateRevisionDate(userId);
   if (!(await storage.saveSend(send, { expectedSecurityStamp: securityStamp }))) {
     return errorResponse(
       'Vault changed during Send creation; sync and retry', 409);

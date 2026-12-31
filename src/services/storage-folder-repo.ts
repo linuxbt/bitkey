@@ -127,13 +127,26 @@ function bumpedRevisionDate(
 export async function createFolderWithRevision(
   db: D1Database,
   folder: Folder,
-  revisionDate: string
+  revisionDate: string,
+  expectedSecurityStamp?: string | null
 ): Promise<{ stored: boolean; revisionDate: string | null }> {
   const results = await db.batch([
     db.prepare(
-      'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
+      'INSERT INTO folders(id, user_id, name, created_at, updated_at) ' +
+      // Creation stamp predicate (when the caller read the stamp
+      // at entry, send-repo form): a folder created across a
+      // user-key rotation must not land wrapped under the old
+      // key after the rotation commits. Insert+bump are one
+      // batch, so no pre-bump is needed: a rotation snapshot
+      // from before the batch fails its revision guard.
+      (expectedSecurityStamp
+        ? 'SELECT ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+        : 'VALUES(?, ?, ?, ?, ?) ') +
       'ON CONFLICT(id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at WHERE user_id=excluded.user_id'
-    ).bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt),
+    ).bind(
+      folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt,
+      ...(expectedSecurityStamp ? [folder.userId, expectedSecurityStamp] : [])
+    ),
     conditionalRevisionBumpStatement(db, folder.userId, revisionDate),
   ]);
   const stored = Number(results[0]?.meta?.changes ?? 0) >= 1;

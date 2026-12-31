@@ -531,7 +531,8 @@ export function cipherCreateDedupedStatement(
   db: D1Database,
   safeBind: SafeBind,
   cipher: Cipher,
-  sinceIso: string
+  sinceIso: string,
+  expectedSecurityStamp?: string | null
 ): D1PreparedStatement {
   const folderId = normalizeOptionalId(cipher.folderId);
   const data = buildCipherData(cipher, folderId);
@@ -540,6 +541,14 @@ export function cipherCreateDedupedStatement(
     'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
     'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
     'WHERE (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?)) ' +
+    // Creation stamp predicate (when the caller read the stamp
+    // at entry): a cipher created across a user-key rotation
+    // must not land wrapped under the old key after the rotation
+    // commits. A byte-identical dedup replay inserts nothing
+    // either way and still returns the existing row.
+    (expectedSecurityStamp
+      ? 'AND EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+      : '') +
     `AND NOT EXISTS (SELECT 1 FROM ciphers WHERE ${IDENTICAL_CIPHER_WHERE})`
   );
   return safeBind(
@@ -561,6 +570,7 @@ export function cipherCreateDedupedStatement(
     folderId,
     folderId,
     cipher.userId,
+    ...(expectedSecurityStamp ? [cipher.userId, expectedSecurityStamp] : []),
     ...identicalCipherBinds(cipher, folderId, data, sinceIso)
   );
 }
