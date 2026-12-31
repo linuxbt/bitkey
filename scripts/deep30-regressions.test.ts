@@ -115,7 +115,7 @@ test('pinned signer match is sufficient even when instance signer differs', asyn
   // row proves itself via the sealed pair and is trusted as the
   // instance signer.
   (f.env as any).BACKUP_SIGNER_TEST_HOOKS = '1';
-  const sealedInstanceKey = await sealSignerPrivateKeyForTest(f.env, instanceSigner.privateKey);
+  const sealedInstanceKey = await sealSignerPrivateKeyForTest(f.env, instanceSigner.privateKey, instanceSigner.keyId);
   f.sqlite.prepare('INSERT INTO backup_signer_key(singleton,key_id,alg,public_key,private_key,created_at) VALUES(1,?,?,?,?,?)')
     .run(instanceSigner.keyId, instanceSigner.alg, bytesToBase64Url(instanceSigner.publicKey), sealedInstanceKey, 'now');
 

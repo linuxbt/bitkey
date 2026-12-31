@@ -86,7 +86,10 @@ async function fixture(ctx: test.TestContext) {
 async function pinCurrentSigner(env: Env) {
   const exported = await getBackupSignerPublicKeyExport(env);
   assert.ok(exported, 'current signer export exists');
+  // slh-dual: pin both legs; a dual archive needs both pinned.
   await addTrustedBackupSignerKey(env, exported.keyId, exported.publicKey);
+  assert.ok(exported.slhKeyId && exported.slhPublicKey, 'SLH leg exported');
+  await addTrustedBackupSignerKey(env, exported.slhKeyId, exported.slhPublicKey);
   return exported.keyId;
 }
 
@@ -106,7 +109,7 @@ test('no pins and pinned current signer: precheck passes, backup builds', async 
   // restore can verify them).
   const pinnedId = await pinCurrentSigner(env);
   assert.equal(pinnedId, first.signerKeyId);
-  assert.equal(await backupSignerPinGateError(env, first.signerKeyId), null);
+  assert.equal(await backupSignerPinGateError(env, first.signerKeyId, first.slhSignerKeyId), null);
   assert.equal(await backupRunPrecheckError(env, null), null);
   const second = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   assert.equal(second.signerKeyId, first.signerKeyId);
@@ -125,14 +128,14 @@ test('signer reset pinning only the previous signer: precheck and build refuse',
   // Read-only precheck refuses before step-up, naming the remedy.
   const precheck = await backupRunPrecheckError(env, null);
   assert.match(precheck || '', /not pinned/);
-  assert.match(precheck || '', /Export the current signer public key and pin the current signer/);
+  assert.match(precheck || '', /Export the current signer public keys and pin both signer legs/);
   assert.ok((precheck || '').includes(reset.keyId));
 
   // The build itself aborts (scheduled runs have no precheck), so
   // nothing is uploaded and no older archive is pruned for it.
   await assert.rejects(
     buildBackupArchive(env, new Date(), { includeAttachments: false }),
-    /Export the current signer public key and pin the current signer/);
+    /Export the current signer public keys and pin both signer legs/);
 
   // Exporting and pinning the current signer unblocks backups.
   await pinCurrentSigner(env);
@@ -148,8 +151,8 @@ test('pins exist but no signer yet: precheck refuses without creating one', asyn
   sqlite.prepare('DELETE FROM backup_signer_key').run();
 
   const precheck = await backupSignerPinPrecheckError(env);
-  assert.match(precheck || '', /pin the current signer/);
-  assert.match(precheck || '', /reset the signer first/);
+  assert.match(precheck || '', /pin both signer legs/);
+  assert.match(precheck || '', /run a backup once to create the signer keys/);
   // Read-only: still no signer row after the precheck.
   const rows = sqlite.prepare('SELECT COUNT(*) AS n FROM backup_signer_key').get() as { n: number };
   assert.equal(Number(rows.n), 0);
@@ -157,7 +160,7 @@ test('pins exist but no signer yet: precheck refuses without creating one', asyn
   // A build would create a fresh unpinned signer; it must abort too.
   await assert.rejects(
     buildBackupArchive(env, new Date(), { includeAttachments: false }),
-    /pin the current signer/);
+    /pin both signer legs/);
 });
 
 test('local export revalidates recovery key, signer and pins before delivery', () => {
@@ -169,7 +172,7 @@ test('local export revalidates recovery key, signer and pins before delivery', (
     'activeNow.keyId !== archive.keyId',
     'signerNow?.keyId !== archive.signerKeyId',
     'archive signer is not pinned; retry the export',
-    'backupSignerPinGateError(env, archive.signerKeyId)',
+    'backupSignerPinGateError(',
   ]) {
     const at = localExport.indexOf(marker);
     assert.ok(at > 0 && at < delivery, `${marker} runs before bytes are delivered`);
@@ -180,8 +183,13 @@ test('local export revalidates recovery key, signer and pins before delivery', (
   assert.ok(precheck.indexOf('backupSignerPinPrecheckError(env)') > 0);
   // Build gate sits after ensureBackupSignerKey and before signing.
   const archive = readFileSync(new URL('../src/services/backup-archive.ts', import.meta.url), 'utf8');
-  const ensure = archive.indexOf('const signer = await ensureBackupSignerKey(env);');
-  const gate = archive.indexOf('backupSignerPinGateError(env, signer.keyId)');
-  const sign = archive.indexOf('signBackupDigest(signer.privateKey');
-  assert.ok(ensure > 0 && gate > ensure && sign > gate);
+  const sign = archive.indexOf('signBackupArchiveDual(env,');
+  assert.ok(sign > 0, 'archive signing is dual');
+  // Pin gate for both legs lives inside signBackupArchiveDual
+  // (backup-v4.ts) before either leg signs.
+  const v4 = readFileSync(new URL('../src/services/backup-v4.ts', import.meta.url), 'utf8');
+  const dual = v4.slice(v4.indexOf('export async function signBackupArchiveDual'));
+  const gate = dual.indexOf('pin both signer legs');
+  const signLeg = dual.indexOf('signBackupDualDigest');
+  assert.ok(gate > 0 && signLeg > gate, 'pin gate runs before dual signing');
 });

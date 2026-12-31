@@ -92,8 +92,8 @@ test('V4 backup container round-trips through hybrid ML-KEM-1024+P-384 encapsula
   });
   const container = await encryptBackup({ publicKey, ecdhPublicKey: pair.ecdhPublicKey, manifest, chunks });
   const decoded = decodeContainer(container);
-  assert.equal(decoded.header.formatVersion, 2);
-  assert.equal(decoded.header.suiteId, 'ML-KEM-1024+P-384+XAES-256-GCM');
+  assert.equal(decoded.header.formatVersion, 3);
+  assert.equal(decoded.header.suiteId, 'ML-KEM-1024+P-384+XAES-256-GCM+HKDF-SHA512');
   assert.equal(decoded.header.ecdhCiphertext.length, 120);
   assert.equal(decoded.header.chunkCount, 2);
   assert.equal(decoded.header.keyId, keyId);

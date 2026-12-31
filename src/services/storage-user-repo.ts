@@ -469,6 +469,8 @@ const INSTANCE_CLEANUP_TABLES = [
   // deep25440 E4: the v2 signer table is the same trust anchor;
   // leaving it would hand the signer to the next first admin.
   'backup_signer_key_v2',
+  // slh-dual: the SLH-DSA leg is the same trust anchor.
+  'backup_signer_slh_key',
   'backup_trusted_signer_keys',
   'backup_trust_anchor_state',
 ] as const;

@@ -15,7 +15,7 @@ import { getActiveBackupPublicKey, registerBackupPublicKey } from '../src/servic
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { putBlobObject } from '../src/services/blob-store';
-import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa } from '../src/crypto/backup-signing';
+import { verifyBackupDualSignatureMlDsa, verifyBackupDualSignatureSlh, buildAttachmentsDigestInput } from '../src/crypto/backup-signing';
 import { createHash } from 'node:crypto';
 import { LIMITS } from '../src/config/limits';
 import * as handlers from '../src/handlers/ciphers';
@@ -117,10 +117,10 @@ test('v2 settings migrate once, drop the legacy portable field and survive JWT r
     assert.equal(await read(), raw);
   }
   const settings = await loadBackupSettings(storage, env);
-  assert.equal(JSON.parse((await read())!).version, 3);
+  assert.equal(JSON.parse((await read())!).version, 4);
   assert.equal(settings.destinations[0].schedule.enabled, true);
   const upgraded = (await read())!;
-  assert.equal(JSON.parse(upgraded).version, 3);
+  assert.equal(JSON.parse(upgraded).version, 4);
   assert.equal('portable' in JSON.parse(upgraded), false);
   assert.equal(upgraded.includes('provider-secret'), false);
   const rotated = { ...env, ['JWT_SECRET']: crypto.randomUUID() };
@@ -144,7 +144,7 @@ test('settings migration preserves concurrent writes and rejects unknown or malf
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, concurrent);
   await assert.rejects(work, /changed during migration/);
   assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), concurrent);
-  for (const invalid of ['{', '{"version":3}', JSON.stringify({ ...JSON.parse(raw), version: 4 })]) {
+  for (const invalid of ['{', '{"version":3}', JSON.stringify({ ...JSON.parse(raw), version: 5 })]) {
     await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, invalid);
     await assert.rejects(loadBackupSettings(storage, env), /invalid/);
     assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), invalid);
@@ -292,7 +292,9 @@ test('attachment export embeds blobs before signing so the signature matches the
   for (const chunk of decoded.chunks) { dbPlain.set(chunk, offset); offset += chunk.length; }
   const signerRow = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_key').get() as { key_id: string; public_key: string };
   const signerPublicKey = Buffer.from(signerRow.public_key.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-  const verified = verifyBackupSignature(new Uint8Array(signerPublicKey), signature.signature, {
+  const slhRow = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_slh_key').get() as { key_id: string; public_key: string };
+  const slhPublicKey = Buffer.from(slhRow.public_key.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  const dualFields = {
     keyId: signature.signedFields.keyId,
     signerKeyId: signature.signedFields.signerKeyId,
     exportedAt: signature.signedFields.exportedAt,
@@ -303,8 +305,14 @@ test('attachment export embeds blobs before signing so the signature matches the
         .filter(([name]) => name.startsWith('attachments/'))
         .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
     ))),
-  }, resolveSignatureDsa(signature.alg));
-  assert.equal(verified, true, 'signature must cover the embedded attachment bytes');
+    signatureSuite: signature.signedFields.signatureSuite,
+    slhSignerKeyId: signature.signedFields.slhSignerKeyId,
+  };
+  const verified = verifyBackupDualSignatureMlDsa(
+      new Uint8Array(signerPublicKey), signature.signature, dualFields)
+    && verifyBackupDualSignatureSlh(
+      new Uint8Array(slhPublicKey), signature.secondSignature.signature, dualFields);
+  assert.equal(verified, true, 'dual signature must cover the embedded attachment bytes');
 });
 test('bulk IDs enforce raw count, type and length before storage work in every cipher/folder route', async () => {
   const invalid = [null, { ids: [17] }, { ids: [''] }, { ids: ['x'.repeat(129)] }, { ids: Array(20001).fill('duplicate') }];

@@ -22,6 +22,7 @@ interface SettingsPageProps {
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) => Promise<void>;
+  onRotateUserKey: (currentPassword: string, stepUpCode?: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;
@@ -952,6 +953,24 @@ export default function SettingsPage(props: SettingsPageProps) {
                 >
                   <KeyRound size={14} className="btn-icon" />
                   {t('txt_change_password')}
+                </button>
+              </section>
+
+              <section className="settings-submodule">
+                <h3>{t('txt_rotate_user_key')}</h3>
+                <div className="field-help">{t('txt_rotate_user_key_help')}</div>
+                {stepUpField}
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={changePasswordSubmitting || !currentPassword}
+                  onClick={() => {
+                    if (!window.confirm(t('txt_rotate_user_key_confirm'))) return;
+                    void props.onRotateUserKey(currentPassword, stepUpCode);
+                  }}
+                >
+                  <KeyRound size={14} className="btn-icon" />
+                  {t('txt_rotate_user_key')}
                 </button>
               </section>
 

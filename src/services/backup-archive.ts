@@ -14,7 +14,7 @@ import {
   MAX_BACKUP_DB_JSON_BYTES,
   encryptBackupV4Database,
   getActiveBackupPublicKey,
-  ensureBackupSignerKey,
+  readExistingSlhSignerPublicKey,
   listTrustedBackupSignerKeys,
   readExistingSignerPublicKey,
   assertPlaintextRestoreSignature,
@@ -23,7 +23,7 @@ import {
 // Re-exported for existing importers/tests; the definitions live in
 // backup-v4.ts so the offline recovery CLI shares the exact same caps.
 export { MAX_BACKUP_DB_ENC_BYTES, MAX_BACKUP_DB_JSON_BYTES, backupV4ContainerOverheadBytes } from './backup-v4';
-import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME } from '../crypto/backup-signing';
+import { buildAttachmentsDigestInput, type BackupSignature } from '../crypto/backup-signing';
 import {
   BACKUP_INNER_ENCRYPTION_ID,
   BACKUP_INNER_LOW_ENTROPY_WARNING,
@@ -174,6 +174,8 @@ export interface BackupArchiveBundle {
   keyId: string;
   /** Signer key id that signed this archive. */
   signerKeyId: string;
+  /** SLH-DSA signer key id (dual signature second leg). */
+  slhSignerKeyId: string;
 }
 
 export interface BackupFileIntegrityCheckResult {
@@ -243,6 +245,14 @@ export interface BuildBackupArchiveOptions {
   externalAttachmentsWhenOversized?: boolean;
   progress?: BackupArchiveBuildProgressReporter;
   timeZone?: string;
+  /**
+   * Delegate the dual signing to the BackupTransferRunner Durable
+   * Object (slh-dual): SLH-DSA signing costs ~250ms CPU, over the
+   * free-plan ordinary-Worker 10ms budget but trivial inside a DO
+   * (30s/request). Worker-context callers (local export) MUST set
+   * this; callers already inside the DO sign inline.
+   */
+  signInDurableObject?: boolean;
 }
 
 export interface ParseBackupArchiveOptions {
@@ -1275,28 +1285,43 @@ export function validateBackupPayloadContents(
  */
 export async function backupSignerPinGateError(
   env: Env,
-  signerKeyId: string | null
+  signerKeyId: string | null,
+  slhSignerKeyId?: string | null
 ): Promise<string | null> {
   const pins = await listTrustedBackupSignerKeys(env);
   if (!pins.length) return null;
-  const wanted = String(signerKeyId || '').trim().toLowerCase();
-  if (wanted && pins.some((pin) => pin.keyId.toLowerCase() === wanted)) return null;
+  const pinnedIds = new Set(pins.map((pin) => pin.keyId.toLowerCase()));
+  const wanted = [signerKeyId, slhSignerKeyId]
+    .map((id) => String(id || '').trim().toLowerCase());
+  const missing = wanted.filter((id) => !id || !pinnedIds.has(id));
+  if (!missing.length) return null;
   return 'Trusted backup signer pins are configured, but the current backup signer '
-    + (wanted ? `(${wanted}) ` : '')
+    + `(${missing.filter(Boolean).join(', ') || 'not created yet'}) `
     + 'is not pinned: a restore would reject every archive it signs. '
-    + 'Export the current signer public key and pin the current signer before running a backup'
-    + (wanted ? '' : ' (reset the signer first if none exists yet, then export and pin it)');
+    + 'Export the current signer public keys and pin both signer legs before running a backup'
+    + (wanted.every(Boolean) ? '' : ' (run a backup once to create the signer keys, then export and pin them)');
 }
 
 /**
  * Read-only form for the pre-step-up check: never creates a signer.
- * With pins configured and no signer yet, the signer a backup would
- * create cannot be pinned either, so that is the same guaranteed
- * failure and must not burn the single-use step-up proof.
+ * With pins configured and either leg missing/unpinned, the archive
+ * a backup would produce cannot restore either, so that is the same
+ * guaranteed failure and must not burn the single-use step-up proof.
  */
 export async function backupSignerPinPrecheckError(env: Env): Promise<string | null> {
   const existing = await readExistingSignerPublicKey(env);
-  return backupSignerPinGateError(env, existing?.keyId || null);
+  const existingSlh = await readExistingSlhSignerPublicKey(env);
+  // A not-yet-created SLH leg (first dual backup after upgrade) must
+  // not deadlock here: signing creates it and the in-signing pin
+  // gate then reports the exact key to export and pin. Only an
+  // existing-but-unpinned leg is a guaranteed failure worth
+  // blocking before step-up.
+  if (!existingSlh) {
+    const pins = await listTrustedBackupSignerKeys(env);
+    if (!pins.length) return null;
+    return backupSignerPinGateError(env, existing?.keyId || null, existing?.keyId || null);
+  }
+  return backupSignerPinGateError(env, existing?.keyId || null, existingSlh.keyId);
 }
 
 export async function buildBackupArchive(
@@ -1533,14 +1558,15 @@ export async function buildBackupArchive(
   const declaredAttachmentBytes = includeAttachments
     ? attachmentBlobs.reduce((sum, item) => sum + item.sizeBytes, 0)
     : 0;
-  // db.enc is db.json plus a small container overhead; manifest/signature
-  // add a few KiB. Estimate conservatively so the hard check below and the
+  // db.enc is db.json plus a small container overhead; manifest plus
+  // the dual signature.json (SLH-DSA leg ~66 KiB base64url) add
+  // ~80 KiB. Estimate conservatively so the hard check below and the
   // final extracted-total check agree.
   // deep2640: manifest grows ~384B per attachment blob; without it
   // many-attachment archives near the cap estimated inline, then
   // failed the hard check every run instead of going external.
   // deep2760: +~192B per attachment for ZIP local/central headers.
-  const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024
+  const estimatedExtractedBytes = dbJsonByteLength + 192 * 1024
     + (includeAttachments ? attachmentBlobs.length * (384 + 192) : 0)
     + declaredAttachmentBytes;
   // Envelope alignment: one attachment may be 100 MiB and the file quota
@@ -1809,18 +1835,6 @@ export async function buildBackupArchive(
   // its source. The signature covers the encrypted payload, the outer manifest,
   // the V4 key and the timestamp, and is written as a separate entry so the
   // encrypted container stays bound to the exact manifest it was created with.
-  const signer = await ensureBackupSignerKey(env);
-  // deep125040: abort before signing/upload/prune when pins exist
-  // but this signer is not among them (see backupSignerPinGateError).
-  const signerPinError = await backupSignerPinGateError(env, signer.keyId)
-    .catch((error) => {
-      signer.privateKey.fill(0);
-      throw error;
-    });
-  if (signerPinError) {
-    signer.privateKey.fill(0);
-    throw new Error(signerPinError);
-  }
   const attachmentDigestEntries: Array<{ name: string; sha256Hex: string }> = [];
   if (externalAttachments) {
     // Bind attachmentsHash to the manifest's external blob hashes
@@ -1841,29 +1855,50 @@ export async function buildBackupArchive(
       attachmentDigestEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
     }
   }
-  const signedFields = {
+  const baseSignedFields = {
     keyId: activeKeyRecord.keyId,
-    signerKeyId: signer.keyId,
     exportedAt: manifestBase.exportedAt,
     dbJsonHash: await sha256Hex(dbPayloadBytes),
     archiveManifestHash: await sha256Hex(files['manifest.json']),
     attachmentsHash: await sha256Hex(encoder.encode(buildAttachmentsDigestInput(attachmentDigestEntries))),
   };
-  // deep43440 D10: the unsealed signer private key is a per-run
-  // copy; wipe it once the signature exists (success or throw).
-  let archiveSignature: string;
-  try {
-    archiveSignature = signBackupDigest(signer.privateKey, signedFields, signer.alg);
-  } finally {
-    signer.privateKey.fill(0);
+  // Dual-sign (ML-DSA-87 + SLH-DSA-SHA2-256f). Signing runs inside
+  // the BackupTransferRunner DO: inline when this build already runs
+  // there (remote/scheduled backups), delegated over the internal
+  // stub from ordinary-Worker callers (local export) so the ~250ms
+  // SLH-DSA signing never runs under the free-plan 10ms Worker CPU
+  // budget. Private keys never leave the DO on the delegated path —
+  // only the hashes to sign and the finished signature cross.
+  let dualSigned: {
+    signature: BackupSignature; signerKeyId: string; slhSignerKeyId: string;
+  };
+  if (options.signInDurableObject) {
+    const stub = env.BACKUP_TRANSFER_RUNNER.get(
+      env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner'));
+    const response = await stub.fetch('https://backup-transfer/internal/sign-backup-archive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(baseSignedFields),
+    });
+    const payload = await response.json().catch(() => null) as {
+      signature?: BackupSignature; signerKeyId?: string; slhSignerKeyId?: string; error?: string;
+    } | null;
+    if (!response.ok || !payload?.signature || !payload.signerKeyId || !payload.slhSignerKeyId) {
+      throw new Error(payload?.error || `Backup signing failed in Durable Object: ${response.status}`);
+    }
+    dualSigned = {
+      signature: payload.signature,
+      signerKeyId: payload.signerKeyId,
+      slhSignerKeyId: payload.slhSignerKeyId,
+    };
+  } else {
+    const { signBackupArchiveDual } = await import('./backup-v4');
+    dualSigned = await signBackupArchiveDual(env, baseSignedFields);
   }
-  files['signature.json'] = encoder.encode(JSON.stringify({
-    scheme: BACKUP_SIGNATURE_SCHEME,
-    alg: signer.alg,
-    signerKeyId: signer.keyId,
-    signature: archiveSignature,
-    signedFields,
-  }, null, BACKUP_JSON_INDENT));
+  const signerKeyId = dualSigned.signerKeyId;
+  const slhSignerKeyId = dualSigned.slhSignerKeyId;
+  files['signature.json'] = encoder.encode(JSON.stringify(
+    dualSigned.signature, null, BACKUP_JSON_INDENT));
 
   await options.progress?.({
     step: 'package_archive',
@@ -1904,6 +1939,7 @@ export async function buildBackupArchive(
     fileName,
     manifest: manifestBase,
     keyId: activeKeyRecord.keyId,
-    signerKeyId: signer.keyId,
+    signerKeyId,
+    slhSignerKeyId,
   };
 }

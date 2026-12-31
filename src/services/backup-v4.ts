@@ -16,11 +16,22 @@ import {
   verifyBackupSignature,
   normalizeBackupDsa,
   resolveSignatureDsa,
+  normalizeBackupSlh,
+  generateBackupSlhSignerKey,
+  signBackupDualDigestMlDsa,
+  signBackupDualDigestSlh,
+  verifyBackupDualSignatureMlDsa,
+  verifyBackupDualSignatureSlh,
   BACKUP_DSA_PARAMS,
+  BACKUP_SLH_ALG,
+  BACKUP_SLH_PARAMS,
   BACKUP_SIGNATURE_SCHEME,
+  BACKUP_SIGNATURE_SCHEME_V5,
+  BACKUP_SIGNATURE_SUITE,
   type BackupDsaAlg,
   type BackupSignature,
   type BackupSignerKey,
+  type BackupSlhSignerKey,
 } from '../crypto/backup-signing.js';
 import {
   BACKUP_V4,
@@ -770,6 +781,15 @@ export async function getBackupPublicKeyExport(env: Env): Promise<ExportPublicKe
  */
 const BACKUP_SIGNER_KEY_TABLE = 'backup_signer_key';
 const SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX = 'aesgcm:v2:';
+// aad-binding: new seals are aesgcm:v3 with AAD binding the envelope
+// to its signer leg (algorithm + key id), so a sealed private key
+// transplanted into another leg/row cannot unseal there. Legacy
+// v2/v1 envelopes still open and are lazily resealed as v3 on load.
+const SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX_V3 = 'aesgcm:v3:';
+
+function signerSealContext(alg: string, keyId: string): string {
+  return `bitkey.backup-signer-seal.v3:${alg}:${keyId.toLowerCase()}`;
+}
 const SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX = 'aesgcm:v1:';
 
 async function deriveSignerKeyEncryptionKey(rootSecret: string | undefined, salt: string): Promise<CryptoKey> {
@@ -792,7 +812,11 @@ async function deriveSignerKeyEncryptionKey(rootSecret: string | undefined, salt
 // The signer key is sealed with the stable ACCOUNT_ENCRYPTION_KEY, not
 // JWT_SECRET: the README allows rotating JWT_SECRET after migration, and a
 // rotation must not make the stored signer key unreadable.
-async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<string> {
+async function sealSignerPrivateKey(
+  env: Env, privateKey: Uint8Array,
+  options: { salt?: string; alg: string; keyId: string },
+): Promise<string> {
+  const salt = options.salt || 'bitkey.backup-signer.private-key.v2';
   // deep49440 F1: sealing (encrypt direction) requires the same
   // canonical, non-low-entropy ACCOUNT_ENCRYPTION_KEY every other
   // encrypt path demands — HKDF over a hand-typed or constant-byte
@@ -815,31 +839,40 @@ async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<s
       'Existing sealed signer keys stay readable; replace the key and reset the signer ' +
       'via POST /api/admin/backup/signer-key/reset.');
   }
-  const key = await deriveSignerKeyEncryptionKey(accountKey, 'bitkey.backup-signer.private-key.v2');
+  const key = await deriveSignerKeyEncryptionKey(accountKey, salt);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+    {
+      name: 'AES-GCM', iv,
+      additionalData: new TextEncoder().encode(signerSealContext(options.alg, options.keyId)),
+    },
     key,
     privateKey
   );
-  return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
+  return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX_V3 + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
 }
 
 /** Test-only helper: let audit fixtures seed a signer row that unseals with the real code path. */
 // Test-only helper, gated on a test flag so it is inert in production builds.
-export async function sealSignerPrivateKeyForTest(env: Env, privateKey: Uint8Array): Promise<string> {
+export async function sealSignerPrivateKeyForTest(
+  env: Env, privateKey: Uint8Array, keyId = '0'.repeat(64),
+): Promise<string> {
   if (!(env as Env & { BACKUP_SIGNER_TEST_HOOKS?: string }).BACKUP_SIGNER_TEST_HOOKS) {
     throw new Error('sealSignerPrivateKeyForTest is only available in tests');
   }
-  return sealSignerPrivateKey(env, privateKey);
+  return sealSignerPrivateKey(env, privateKey, { alg: 'ML-DSA-87', keyId });
 }
 
 async function openSignerPrivateKey(
   env: Env,
   stored: string,
+  options: { salt?: string; privateKeyBytes?: number; alg: string; keyId: string },
 ): Promise<{ privateKey: Uint8Array; needsRewrap: boolean }> {
   const legacy = stored.startsWith(SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX);
-  const prefix = legacy ? SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX : SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX;
+  const v3 = stored.startsWith(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX_V3);
+  const prefix = legacy
+    ? SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX
+    : v3 ? SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX_V3 : SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX;
   if (!stored.startsWith(prefix)) throw new Error('Backup signer key envelope is malformed');
   const envelopeParts = stored.slice(prefix.length).split('.');
   if (envelopeParts.length !== 2) throw new Error('Backup signer key envelope is malformed'); // deep1080: exactly iv.ciphertext
@@ -856,7 +889,7 @@ async function openSignerPrivateKey(
     throw new Error('Backup signer key envelope is malformed');
   }
   if (ivBytes.length !== 12
-    || ciphertextBytes.length !== BACKUP_DSA_PARAMS['ML-DSA-87'].privateKeyBytes + 16) {
+    || ciphertextBytes.length !== (options.privateKeyBytes ?? BACKUP_DSA_PARAMS['ML-DSA-87'].privateKeyBytes) + 16) {
     throw new Error('Backup signer key envelope is malformed');
   }
   // deep120240 L1: sealing now derives from the trimmed secret,
@@ -867,7 +900,7 @@ async function openSignerPrivateKey(
   const rawSecret = legacy ? env.JWT_SECRET : env.ACCOUNT_ENCRYPTION_KEY;
   const salt = legacy
     ? 'bitkey.backup-signer.private-key.v1'
-    : 'bitkey.backup-signer.private-key.v2';
+    : (options.salt || 'bitkey.backup-signer.private-key.v2');
   const candidates: string[] = [];
   if (typeof rawSecret === 'string') {
     const trimmed = rawSecret.trim();
@@ -883,7 +916,13 @@ async function openSignerPrivateKey(
     try {
       const key = await deriveSignerKeyEncryptionKey(candidate, salt);
       plaintext = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: ivBytes },
+        v3
+          ? {
+            name: 'AES-GCM', iv: ivBytes,
+            additionalData: new TextEncoder().encode(
+              signerSealContext(options.alg, options.keyId)),
+          }
+          : { name: 'AES-GCM', iv: ivBytes },
         key,
         ciphertextBytes
       );
@@ -905,7 +944,7 @@ async function openSignerPrivateKey(
       'and pin the previous signer public key if old archives must still restore.'
     );
   }
-  return { privateKey: new Uint8Array(plaintext), needsRewrap: legacy };
+  return { privateKey: new Uint8Array(plaintext), needsRewrap: !v3 };
 }
 
 const BACKUP_SIGNER_KEY_TABLE_V2 = `${BACKUP_SIGNER_KEY_TABLE}_v2`;
@@ -1135,7 +1174,9 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
   if (hasMac && !await signerRowAuthenticated(env, row)) {
     throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
   }
-  const opened = await openSignerPrivateKey(env, row.private_key);
+  const opened = await openSignerPrivateKey(env, row.private_key, {
+    alg: 'ML-DSA-87', keyId: row.key_id,
+  });
   // deep49440 F11: a load that fails after unsealing (proof,
   // rewrap, upgrade CAS, alg resolution) wipes the unsealed copy;
   // only a successful return transfers ownership to the caller.
@@ -1145,7 +1186,9 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
     }
     let privateKeyEnvelope = row.private_key;
     if (opened.needsRewrap) {
-      privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey);
+      privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey, {
+        alg: 'ML-DSA-87', keyId: row.key_id,
+      });
     }
     // Upgrade legacy rows in place: assign an epoch + MAC (and record
     // the state) once the pair has proved itself.
@@ -1209,7 +1252,9 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   let epoch: number;
   let mac: string | null;
   try {
-    sealed = await sealSignerPrivateKey(env, signer.privateKey);
+    sealed = await sealSignerPrivateKey(env, signer.privateKey, {
+      alg: signer.alg, keyId: signer.keyId,
+    });
     epoch = await nextTrustAnchorEpoch(
       env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0);
     mac = await signerRowMac(env, {
@@ -1271,6 +1316,255 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   throw lastError instanceof Error ? lastError : new Error('Backup signer key initialization did not converge');
 }
 
+
+/**
+ * SLH-DSA leg of the dual backup signer (slh-dual). Independent
+ * keypair in its own singleton table with the SAME protections as
+ * the ML-DSA signer: sealed private key (distinct HKDF salt), row
+ * MAC over every field, anti-rollback epoch/state anchor
+ * ('signer-slh'), CAS claim so concurrent first backups converge.
+ * Generated lazily on the first dual-signed backup after upgrade;
+ * existing instances need no manual step.
+ */
+const BACKUP_SIGNER_SLH_KEY_TABLE = 'backup_signer_slh_key';
+const TRUST_ANCHOR_STATE_SIGNER_SLH = 'signer-slh';
+const SLH_SIGNER_SEAL_SALT = 'bitkey.backup-signer-slh.private-key.v1';
+
+async function ensureSlhSignerTable(env: Env): Promise<void> {
+  await env.DB.prepare(createSignerTableSql(BACKUP_SIGNER_SLH_KEY_TABLE)).run();
+}
+
+async function slhSignerRowMac(env: Env, row: Omit<BackupSignerRow, 'mac'>): Promise<string | null> {
+  return trustAnchorMac(env, 'bitkey.backup-signer-slh-key.v1', [
+    row.key_id, row.alg || '', row.public_key, row.private_key, row.created_at,
+    String(Number(row.epoch) || 0),
+  ]);
+}
+
+async function slhSignerRowAuthenticated(env: Env, row: BackupSignerRow): Promise<boolean> {
+  return trustAnchorMacAuthenticated(env, 'bitkey.backup-signer-slh-key.v1', [
+    row.key_id, row.alg || '', row.public_key, row.private_key, row.created_at,
+    String(Number(row.epoch) || 0),
+  ], String(row.mac || ''));
+}
+
+const UNAUTHENTICATED_SLH_SIGNER_ERROR =
+  'Backup SLH-DSA signer key row is not authenticated (invalid MAC): the stored signer '
+  + 'may have been tampered with in D1. Refusing to sign or trust it. '
+  + 'Reset the signer key via POST /api/admin/backup/signer-key/reset '
+  + '(master password + step-up); pin the previous signer public keys only if '
+  + 'you can confirm them out of band.';
+
+async function loadAuthenticatedSlhSigner(env: Env, row: BackupSignerRow): Promise<BackupSlhSignerKey> {
+  if (!await trustAnchorStateMatches(
+    env, TRUST_ANCHOR_STATE_SIGNER_SLH, Number(row.epoch) || 0, row.key_id)) {
+    throw new Error(UNAUTHENTICATED_SLH_SIGNER_ERROR);
+  }
+  if (!String(row.mac || '').trim() || !await slhSignerRowAuthenticated(env, row)) {
+    throw new Error(UNAUTHENTICATED_SLH_SIGNER_ERROR);
+  }
+  const publicKey = base64UrlToBytes(row.public_key);
+  if (normalizeBackupSlh(row.alg) !== BACKUP_SLH_ALG
+      || publicKey.byteLength !== BACKUP_SLH_PARAMS.publicKeyBytes
+      || await sha256Hex(publicKey) !== row.key_id.toLowerCase()) {
+    throw new Error(UNAUTHENTICATED_SLH_SIGNER_ERROR);
+  }
+  const opened = await openSignerPrivateKey(env, row.private_key, {
+    salt: SLH_SIGNER_SEAL_SALT,
+    privateKeyBytes: BACKUP_SLH_PARAMS.privateKeyBytes,
+    alg: BACKUP_SLH_ALG,
+    keyId: row.key_id,
+  });
+  try {
+    if (opened.needsRewrap) {
+      // Lazy reseal of a pre-AAD envelope, CAS on the old MAC so a
+      // concurrent reset wins and this copy is discarded.
+      const resealed = await sealSignerPrivateKey(env, opened.privateKey, {
+        salt: SLH_SIGNER_SEAL_SALT, alg: BACKUP_SLH_ALG, keyId: row.key_id,
+      });
+      const epoch = Number(row.epoch) || 0;
+      const mac = await slhSignerRowMac(env, { ...row, private_key: resealed, epoch });
+      if (mac) {
+        await env.DB.prepare(
+          `UPDATE ${BACKUP_SIGNER_SLH_KEY_TABLE} SET private_key = ?, mac = ?
+           WHERE singleton = 1 AND key_id = ? AND mac = ?`
+        ).bind(resealed, mac, row.key_id, String(row.mac || '')).run()
+          .catch(() => null);
+      }
+    }
+  } catch {
+    // Reseal is best-effort migration; the opened key stays usable.
+  }
+  return {
+    keyId: row.key_id,
+    alg: BACKUP_SLH_ALG,
+    publicKey,
+    privateKey: opened.privateKey,
+  };
+}
+
+export async function ensureBackupSlhSignerKey(env: Env): Promise<BackupSlhSignerKey> {
+  await ensureSlhSignerTable(env);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_SLH_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac) VALUES (1, '', '', '', '', ?, '')`
+  ).bind(new Date().toISOString()).run();
+  const existing = await env.DB.prepare(
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>();
+  if (!existing) throw new Error('Backup SLH-DSA signer key row is missing after initialization');
+  if (existing.key_id) return loadAuthenticatedSlhSigner(env, existing);
+  const signer = await generateBackupSlhSignerKey();
+  const createdAt = new Date().toISOString();
+  let sealed: string;
+  let epoch: number;
+  let mac: string | null;
+  try {
+    sealed = await sealSignerPrivateKey(env, signer.privateKey, {
+      salt: SLH_SIGNER_SEAL_SALT, alg: signer.alg, keyId: signer.keyId,
+    });
+    epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_SIGNER_SLH, Number(existing.epoch) || 0);
+    mac = await slhSignerRowMac(env, {
+      key_id: signer.keyId, alg: signer.alg,
+      public_key: bytesToBase64Url(signer.publicKey),
+      private_key: sealed, created_at: createdAt, epoch,
+    });
+  } catch (error) {
+    signer.privateKey.fill(0);
+    throw error;
+  }
+  if (!mac) {
+    signer.privateKey.fill(0);
+    throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+  }
+  let stateError: unknown = null;
+  try {
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER_SLH, epoch, signer.keyId);
+  } catch (error) {
+    stateError = error;
+  }
+  if (!stateError) {
+    const update = await env.DB.prepare(
+      `UPDATE ${BACKUP_SIGNER_SLH_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ? WHERE singleton = 1 AND key_id = ''`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run()
+      .catch((error) => { signer.privateKey.fill(0); throw error; });
+    if (Number(update.meta?.changes ?? 0) !== 0) return signer;
+  }
+  signer.privateKey.fill(0);
+  let lastError: unknown = stateError;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const winner = await env.DB.prepare(
+      `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+    ).first<BackupSignerRow>();
+    if (winner?.key_id) {
+      try {
+        return await loadAuthenticatedSlhSigner(env, winner);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (attempt < 39) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw lastError instanceof Error ? lastError : new Error('Backup SLH-DSA signer key initialization did not converge');
+}
+
+/** Read-only SLH signer public key; null when not created yet or unauthenticated. */
+export async function readExistingSlhSignerPublicKey(
+  env: Env
+): Promise<{ keyId: string; publicKey: string } | null> {
+  const table = await env.DB.prepare(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
+  ).bind(BACKUP_SIGNER_SLH_KEY_TABLE).first<{ sql: string | null }>().catch(() => null);
+  if (!table?.sql) return null;
+  const row = await env.DB.prepare(
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>().catch(() => null);
+  const keyId = String(row?.key_id || '').trim();
+  const publicKey = String(row?.public_key || '').trim();
+  if (!row || !keyId || !publicKey) return null;
+  if (!await trustAnchorStateMatches(
+    env, TRUST_ANCHOR_STATE_SIGNER_SLH, Number(row.epoch) || 0, keyId)) {
+    console.warn('Ignoring rolled-back backup SLH-DSA signer row (stale epoch); pin the signer key or reset it', { keyId });
+    return null;
+  }
+  if (!await slhSignerRowAuthenticated(env, row)) {
+    console.warn('Ignoring unauthenticated backup SLH-DSA signer row (invalid MAC); pin the signer key or reset it', { keyId });
+    return null;
+  }
+  try {
+    const publicKeyBytes = base64UrlToBytes(publicKey);
+    if (normalizeBackupSlh(row.alg) !== BACKUP_SLH_ALG
+        || publicKeyBytes.byteLength !== BACKUP_SLH_PARAMS.publicKeyBytes
+        || await sha256Hex(publicKeyBytes) !== keyId.toLowerCase()) return null;
+  } catch {
+    return null;
+  }
+  return { keyId, publicKey };
+}
+
+/**
+ * Dual-sign one archive's signed fields with both signer legs.
+ * Callers must run this inside the BackupTransferRunner Durable
+ * Object (free-plan CPU budget); see handlers/backup.ts delegation.
+ */
+export async function signBackupArchiveDual(
+  env: Env,
+  baseFields: {
+    keyId: string;
+    exportedAt: string;
+    dbJsonHash: string;
+    archiveManifestHash: string;
+    attachmentsHash: string;
+  }
+): Promise<{ signature: BackupSignature; signerKeyId: string; slhSignerKeyId: string }> {
+  const signer = await ensureBackupSignerKey(env);
+  try {
+    const slhSigner = await ensureBackupSlhSignerKey(env);
+    try {
+      // Pin gate (deep125040, extended to both legs): with pins
+      // configured, restore is pins-only, so an archive whose ML-DSA
+      // or SLH-DSA signer is unpinned could never restore. Refuse to
+      // produce it. Both signers exist by now, so the admin can
+      // export and pin the missing leg, then retry.
+      const pins = await listTrustedBackupSignerKeys(env);
+      if (pins.length) {
+        const pinnedIds = new Set(pins.map((pin) => pin.keyId.toLowerCase()));
+        const missing = [signer.keyId, slhSigner.keyId]
+          .filter((id) => !pinnedIds.has(id.toLowerCase()));
+        if (missing.length) {
+          throw new Error(
+            'Trusted backup signer pins are configured, but the current backup signer '
+            + `(${missing.join(', ')}) is not pinned: a restore would reject every archive it signs. `
+            + 'Export the current signer public keys and pin both signer legs before running a backup');
+        }
+      }
+      const signedFields: BackupSignature['signedFields'] = {
+        ...baseFields,
+        signerKeyId: signer.keyId,
+        signatureSuite: BACKUP_SIGNATURE_SUITE,
+        slhSignerKeyId: slhSigner.keyId,
+      };
+      const signature: BackupSignature = {
+        scheme: BACKUP_SIGNATURE_SCHEME_V5,
+        alg: signer.alg,
+        signerKeyId: signer.keyId,
+        signature: signBackupDualDigestMlDsa(signer.privateKey, signedFields),
+        secondSignature: {
+          alg: slhSigner.alg,
+          signerKeyId: slhSigner.keyId,
+          signature: signBackupDualDigestSlh(slhSigner.privateKey, signedFields),
+        },
+        signedFields,
+      };
+      return { signature, signerKeyId: signer.keyId, slhSignerKeyId: slhSigner.keyId };
+    } finally {
+      slhSigner.privateKey.fill(0);
+    }
+  } finally {
+    signer.privateKey.fill(0);
+  }
+}
+
 /**
  * Public export only, for the admin to pin locally before restores.
  * Read-only: returns null when no signer exists yet instead of creating
@@ -1285,6 +1579,106 @@ export interface BackupSignerResetResult {
   previousKeyId: string | null;
   previousPublicKey: string | null;
   pinnedPreviousSigner: boolean;
+  // SLH-DSA leg (slh-dual), reset together with the ML-DSA leg.
+  slhKeyId: string;
+  slhPublicKey: string;
+  slhAlg: string;
+  previousSlhKeyId: string | null;
+  previousSlhPublicKey: string | null;
+  pinnedPreviousSlhSigner: boolean;
+}
+
+/**
+ * Reset the SLH-DSA signer leg. Same proof discipline as the ML-DSA
+ * reset: the previous key is returned/pinned only when its row is
+ * MAC-authenticated, state-matched, and fingerprint-bound.
+ */
+async function resetBackupSlhSignerKey(
+  env: Env,
+  options: { pinPreviousSigner?: boolean } = {}
+): Promise<{
+  slhKeyId: string; slhPublicKey: string; slhAlg: string;
+  previousSlhKeyId: string | null; previousSlhPublicKey: string | null;
+  pinnedPreviousSlhSigner: boolean;
+}> {
+  await ensureSlhSignerTable(env);
+  const existing = await env.DB.prepare(
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>();
+  let previousSlhKeyId: string | null = null;
+  let previousSlhPublicKey: string | null = null;
+  if (existing?.key_id && existing.public_key) {
+    const proven = await trustAnchorStateMatches(
+      env, TRUST_ANCHOR_STATE_SIGNER_SLH, Number(existing.epoch) || 0, existing.key_id)
+      && await slhSignerRowAuthenticated(env, existing)
+      && normalizeBackupSlh(existing.alg) === BACKUP_SLH_ALG
+      && await sha256Hex(base64UrlToBytes(existing.public_key)).catch(() => '')
+        === existing.key_id.toLowerCase();
+    if (proven) {
+      previousSlhKeyId = existing.key_id;
+      previousSlhPublicKey = existing.public_key;
+    }
+  }
+  const signer = await generateBackupSlhSignerKey();
+  try {
+    const sealed = await sealSignerPrivateKey(env, signer.privateKey, {
+      salt: SLH_SIGNER_SEAL_SALT, alg: signer.alg, keyId: signer.keyId,
+    });
+    const now = new Date().toISOString();
+    const epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_SIGNER_SLH, Number(existing?.epoch) || 0);
+    const mac = await slhSignerRowMac(env, {
+      key_id: signer.keyId, alg: signer.alg,
+      public_key: bytesToBase64Url(signer.publicKey),
+      private_key: sealed, created_at: now, epoch,
+    });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER_SLH, epoch, signer.keyId);
+    let changes: number;
+    if (existing) {
+      const update = await env.DB.prepare(
+        `UPDATE ${BACKUP_SIGNER_SLH_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ?
+         WHERE singleton = 1 AND key_id = ?`
+      ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch,
+        String(existing.key_id || '')).run();
+      changes = Number(update.meta?.changes ?? 0);
+    } else {
+      const insert = await env.DB.prepare(
+        `INSERT OR IGNORE INTO ${BACKUP_SIGNER_SLH_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac, epoch)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch).run();
+      changes = Number(insert.meta?.changes ?? 0);
+    }
+    if (changes !== 1) {
+      throw new Error('Backup SLH-DSA signer key changed concurrently; retry the reset');
+    }
+    let pinnedPreviousSlhSigner = false;
+    if (options.pinPreviousSigner && previousSlhKeyId && previousSlhPublicKey
+        && previousSlhKeyId !== signer.keyId) {
+      try {
+        await addTrustedBackupSignerKey(env, previousSlhKeyId, previousSlhPublicKey);
+        pinnedPreviousSlhSigner = true;
+      } catch (error) {
+        if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
+          throw new Error(
+            `SLH-DSA signer key was reset to ${signer.keyId}, but pinning the previous SLH-DSA signer failed: ${
+              error instanceof Error ? error.message : String(error)}. `
+            + `Previous SLH-DSA signer keyId=${previousSlhKeyId} publicKey=${previousSlhPublicKey} — pin it manually to keep old archives restorable`);
+        }
+        pinnedPreviousSlhSigner = true;
+      }
+    }
+    return {
+      slhKeyId: signer.keyId,
+      slhPublicKey: bytesToBase64Url(signer.publicKey),
+      slhAlg: signer.alg,
+      previousSlhKeyId,
+      previousSlhPublicKey,
+      pinnedPreviousSlhSigner,
+    };
+  } finally {
+    signer.privateKey.fill(0);
+  }
 }
 
 /**
@@ -1345,7 +1739,9 @@ export async function resetBackupSignerKey(
         proven = true;
       } else if (!String(existing.mac || '').trim()) {
         try {
-          const opened = await openSignerPrivateKey(env, existing.private_key);
+          const opened = await openSignerPrivateKey(env, existing.private_key, {
+            alg: 'ML-DSA-87', keyId: existing.key_id,
+          });
           try {
             proven = await proveLegacySignerRow(existing, opened.privateKey);
           } finally {
@@ -1375,7 +1771,9 @@ export async function resetBackupSignerKey(
   // the generated private key is wiped on every path (sealed copy
   // in D1 is unaffected).
   try {
-    const sealed = await sealSignerPrivateKey(env, signer.privateKey);
+    const sealed = await sealSignerPrivateKey(env, signer.privateKey, {
+      alg: signer.alg, keyId: signer.keyId,
+    });
     const now = new Date().toISOString();
     const epoch = await nextTrustAnchorEpoch(
       env, TRUST_ANCHOR_STATE_SIGNER, Number(existing?.epoch) || 0);
@@ -1453,6 +1851,9 @@ export async function resetBackupSignerKey(
       targetId: signer.keyId,
       metadata: { keyId: signer.keyId, previousKeyId, pinnedPreviousSigner },
     });
+    // Reset the SLH-DSA leg together with the ML-DSA leg so a reset
+    // never leaves one leg on the old (possibly compromised) key.
+    const slhReset = await resetBackupSlhSignerKey(env, options);
     return {
       keyId: signer.keyId,
       publicKey: bytesToBase64Url(signer.publicKey),
@@ -1460,6 +1861,7 @@ export async function resetBackupSignerKey(
       previousKeyId,
       previousPublicKey,
       pinnedPreviousSigner,
+      ...slhReset,
     };
   } finally {
     signer.privateKey.fill(0);
@@ -1468,11 +1870,20 @@ export async function resetBackupSignerKey(
 
 export async function getBackupSignerPublicKeyExport(
   env: Env
-): Promise<{ keyId: string; publicKey: string; alg: BackupDsaAlg } | null> {
+): Promise<{
+  keyId: string; publicKey: string; alg: BackupDsaAlg;
+  slhKeyId: string | null; slhPublicKey: string | null; slhAlg: string;
+} | null> {
   const existing = await readExistingSignerPublicKey(env);
   if (!existing) return null;
   const alg = resolveStoredDsa(null, base64UrlToBytes(existing.publicKey).byteLength);
-  return { keyId: existing.keyId, publicKey: existing.publicKey, alg };
+  const slh = await readExistingSlhSignerPublicKey(env);
+  return {
+    keyId: existing.keyId, publicKey: existing.publicKey, alg,
+    slhKeyId: slh?.keyId ?? null,
+    slhPublicKey: slh?.publicKey ?? null,
+    slhAlg: BACKUP_SLH_ALG,
+  };
 }
 
 // Locally pinned signer public keys. When pins exist, matching ANY pinned
@@ -1597,9 +2008,9 @@ export async function validateTrustedBackupSignerPin(
     throw new Error('Signer public key is not valid base64url');
   }
   const dsa = dsaForPublicKeyLength(publicKeyBytes.byteLength);
-  if (!dsa) {
+  if (!dsa && publicKeyBytes.byteLength !== BACKUP_SLH_PARAMS.publicKeyBytes) {
     const allowed = Object.entries(BACKUP_DSA_PARAMS).map(([alg, p]) => `${alg}=${p.publicKeyBytes}`).join(', ');
-    throw new Error(`Signer public key must be one of: ${allowed} bytes`);
+    throw new Error(`Signer public key must be one of: ${allowed}, ${BACKUP_SLH_ALG}=${BACKUP_SLH_PARAMS.publicKeyBytes} bytes`);
   }
   // The keyId is defined as the SHA-256 fingerprint of the public key and
   // is recomputed server-side: a pin whose keyId does not bind to its key
@@ -1695,6 +2106,11 @@ export async function tombstoneAllBackupTrustAnchors(env: Env): Promise<void> {
     `SELECT key_id, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
   ).first<{ key_id: string; epoch: number }>();
   if (signer?.key_id) await tombstone(TRUST_ANCHOR_STATE_SIGNER, Number(signer.epoch) || 0);
+  await ensureSlhSignerTable(env);
+  const slhSigner = await env.DB.prepare(
+    `SELECT key_id, epoch FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; epoch: number }>();
+  if (slhSigner?.key_id) await tombstone(TRUST_ANCHOR_STATE_SIGNER_SLH, Number(slhSigner.epoch) || 0);
   await ensureBackupPublicKeysTable(env);
   const recovery = await env.DB.prepare(
     `SELECT MAX(epoch) AS epoch, COUNT(*) AS count FROM ${BACKUP_PUBLIC_KEY_TABLE}`
@@ -1776,6 +2192,56 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
  * archives while pins are configured, because pins are then the only
  * accepted source. Fails closed.
  */
+
+/**
+ * Signature scheme dispatch (slh-dual). Returns 'v4' for legacy
+ * single ML-DSA archives, 'v5' for dual-signed archives, null for
+ * anything malformed/confused. v5 requires the exact suite, both
+ * legs present with matching key ids, and strict field shapes (no
+ * legacy empty-value tolerance). v4 must NOT carry v5 fields.
+ */
+function backupSignatureSchemeKind(signature: BackupSignature): 'v4' | 'v5' | null {
+  if (!signature || typeof signature !== 'object') return null;
+  const fields = signature.signedFields;
+  if (!fields || typeof fields !== 'object') return null;
+  if (signature.scheme === BACKUP_SIGNATURE_SCHEME) {
+    if (signature.secondSignature !== undefined) return null;
+    if (fields.signatureSuite !== undefined || fields.slhSignerKeyId !== undefined) return null;
+    return 'v4';
+  }
+  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME_V5) return null;
+  if (resolveSignatureDsa(signature.alg) !== 'ML-DSA-87') return null;
+  if (fields.signatureSuite !== BACKUP_SIGNATURE_SUITE) return null;
+  const second = signature.secondSignature;
+  if (!second || typeof second !== 'object') return null;
+  if (normalizeBackupSlh(second.alg) !== BACKUP_SLH_ALG) return null;
+  const slhKeyId = String(second.signerKeyId || '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(slhKeyId)) return null;
+  if (String(fields.slhSignerKeyId ?? '') !== slhKeyId) return null;
+  if (!String(second.signature || '').trim()) return null;
+  if (!/^[0-9a-f]{64}$/i.test(String(fields.keyId ?? ''))) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(String(fields.exportedAt ?? ''))) return null;
+  for (const hashField of ['dbJsonHash', 'archiveManifestHash', 'attachmentsHash'] as const) {
+    if (!/^[0-9a-f]{64}$/i.test(String(fields[hashField] ?? ''))) return null;
+  }
+  return 'v5';
+}
+
+async function trustedKeyBytes(
+  key: { keyId: string; publicKey: string },
+  wantedKeyId: string
+): Promise<Uint8Array | null> {
+  if (key.keyId.toLowerCase() !== wantedKeyId.toLowerCase()) return null;
+  let publicKeyBytes: Uint8Array;
+  try {
+    publicKeyBytes = base64UrlToBytes(String(key.publicKey || ''));
+  } catch {
+    return null;
+  }
+  if (await sha256Hex(publicKeyBytes) !== key.keyId.toLowerCase()) return null;
+  return publicKeyBytes;
+}
+
 export async function assertPlaintextRestoreSignature(
   env: Env,
   files: Record<string, Uint8Array>
@@ -1798,7 +2264,8 @@ export async function assertPlaintextRestoreSignature(
   } catch {
     throw new Error('Backup signature is malformed');
   }
-  if (signature?.scheme !== BACKUP_SIGNATURE_SCHEME) {
+  const schemeKind = backupSignatureSchemeKind(signature);
+  if (!schemeKind) {
     throw new Error('Unsupported backup signature scheme');
   }
   const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
@@ -1809,6 +2276,39 @@ export async function assertPlaintextRestoreSignature(
   for (const [name, bytes] of Object.entries(files)) {
     if (!name.startsWith('attachments/')) continue;
     attachmentEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
+  }
+  await verifyPlaintextSignatureFromHashes(env, {
+    signature,
+    manifestBytes,
+    dbJsonHash: await sha256Hex(dbBytes),
+    attachmentEntries,
+    attachmentSizes: Object.fromEntries(
+      attachmentEntries.map((entry) => [entry.name, files[entry.name].byteLength])),
+  });
+}
+
+/**
+ * Hash-level core of assertPlaintextRestoreSignature: manifest
+ * external-blob binding, attachmentsHash candidates, and dual-leg
+ * trust verification. Split out so ordinary-Worker callers (restore
+ * precheck/inspect on the free plan) can delegate JUST this
+ * CPU-heavy verification (~10ms of ML-DSA+SLH-DSA verify) to the
+ * BackupTransferRunner DO, sending hashes instead of archive bytes.
+ */
+export async function verifyPlaintextSignatureFromHashes(
+  env: Env,
+  input: {
+    signature: BackupSignature;
+    manifestBytes: Uint8Array;
+    dbJsonHash: string;
+    attachmentEntries: Array<{ name: string; sha256Hex: string }>;
+    attachmentSizes: Record<string, number>;
+  }
+): Promise<void> {
+  const { signature, manifestBytes, attachmentEntries } = input;
+  const schemeKind = backupSignatureSchemeKind(signature);
+  if (!schemeKind) {
+    throw new Error('Unsupported backup signature scheme');
   }
   // External-attachment archives (deep360 MH2): the signed manifest
   // carries each external blob's SHA-256, and new exports bind
@@ -1852,7 +2352,7 @@ export async function assertPlaintextRestoreSignature(
       if (!declared) {
         throw new Error(`Backup archive contains an attachment not declared in the signed manifest: ${entry.name}`);
       }
-      if (files[entry.name].byteLength !== declared.sizeBytes) {
+      if (input.attachmentSizes[entry.name] !== declared.sizeBytes) {
         throw new Error(`Backup attachment size does not match the signed manifest: ${entry.name}`);
       }
       if (declared.sha256Hex && entry.sha256Hex !== declared.sha256Hex) {
@@ -1889,7 +2389,7 @@ export async function assertPlaintextRestoreSignature(
   attachmentsHashCandidates.push(
     await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
       isExternal ? [] : attachmentEntries))));
-  const dbJsonHash = await sha256Hex(dbBytes);
+  const dbJsonHash = input.dbJsonHash;
   const archiveManifestHash = await sha256Hex(manifestBytes);
   const signedFieldsCandidates = attachmentsHashCandidates.map((attachmentsHash) => ({
     keyId: signature.signedFields?.keyId ?? '',
@@ -1898,43 +2398,63 @@ export async function assertPlaintextRestoreSignature(
     dbJsonHash,
     archiveManifestHash,
     attachmentsHash,
+    ...(schemeKind === 'v5' ? {
+      signatureSuite: signature.signedFields?.signatureSuite ?? '',
+      slhSignerKeyId: signature.signedFields?.slhSignerKeyId ?? '',
+    } : {}),
   }));
-  const verifyAgainst = async (key: { keyId: string; publicKey: string }): Promise<boolean> => {
-    if (key.keyId.toLowerCase() !== signatureKeyId.toLowerCase()) return false;
-    let publicKeyBytes: Uint8Array;
-    try {
-      publicKeyBytes = base64UrlToBytes(String(key.publicKey || ''));
-    } catch {
-      return false;
+  // Both legs must verify against the SAME signed-fields candidate
+  // (same attachmentsHash); mixing candidates across legs is refused.
+  const verifyLegs = async (
+    mlKeys: Array<{ keyId: string; publicKey: string }>,
+    slhKeys: Array<{ keyId: string; publicKey: string }>
+  ): Promise<boolean> => {
+    for (const signedFields of signedFieldsCandidates) {
+      let mlOk = false;
+      for (const key of mlKeys) {
+        const publicKeyBytes = await trustedKeyBytes(key, signatureKeyId);
+        if (!publicKeyBytes) continue;
+        if (schemeKind === 'v5'
+          ? verifyBackupDualSignatureMlDsa(publicKeyBytes, signatureBytesValue, signedFields)
+          : verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg))) {
+          mlOk = true;
+          break;
+        }
+      }
+      if (!mlOk) continue;
+      if (schemeKind === 'v4') return true;
+      const second = signature.secondSignature!;
+      for (const key of slhKeys) {
+        const publicKeyBytes = await trustedKeyBytes(key, second.signerKeyId);
+        if (!publicKeyBytes) continue;
+        if (verifyBackupDualSignatureSlh(publicKeyBytes, second.signature, signedFields)) {
+          return true;
+        }
+      }
     }
-    // keyId must be the fingerprint of the key it names, including for
-    // rows pinned before registration enforced the binding.
-    if (await sha256Hex(publicKeyBytes) !== key.keyId.toLowerCase()) return false;
-    return signedFieldsCandidates.some((signedFields) =>
-      verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg)));
+    return false;
   };
 
-  const ownSigner = await readExistingSignerPublicKey(env);
   const pinnedKeys = (await listTrustedBackupSignerKeys(env)).map((row) => ({
     keyId: row.keyId,
     publicKey: row.publicKey,
   }));
-  if (!ownSigner && !pinnedKeys.length) {
-    throw new Error('No trusted backup signer key is configured; pin the signer public key before restoring');
-  }
   if (pinnedKeys.length) {
-    // Pinned keys are the admin-held offline trust anchor: any one match is
-    // sufficient, regardless of this instance's own signer.
-    let pinnedVerified = false;
-    for (const pinnedKey of pinnedKeys) {
-      if (await verifyAgainst(pinnedKey)) { pinnedVerified = true; break; }
-    }
-    if (!pinnedVerified) {
+    // Pinned keys are the admin-held offline trust anchor. Legacy v4:
+    // any one pinned ML-DSA key. Dual v5: BOTH legs must verify
+    // against pinned keys (one per leg) — a pinned ML-DSA key alone
+    // never authorizes a dual archive, and vice versa.
+    if (!await verifyLegs(pinnedKeys, pinnedKeys)) {
       throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
     }
     return;
   }
-  if (!ownSigner || !await verifyAgainst(ownSigner)) {
+  const ownSigner = await readExistingSignerPublicKey(env);
+  const ownSlhSigner = schemeKind === 'v5' ? await readExistingSlhSignerPublicKey(env) : null;
+  if (!ownSigner) {
+    throw new Error('No trusted backup signer key is configured; pin the signer public key before restoring');
+  }
+  if (!await verifyLegs([ownSigner], ownSlhSigner ? [ownSlhSigner] : [])) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
 }
@@ -1973,7 +2493,8 @@ export async function verifyBackupArchiveManifestSignature(
   } catch {
     return null;
   }
-  if (signature?.scheme !== BACKUP_SIGNATURE_SCHEME) return null;
+  const schemeKind = backupSignatureSchemeKind(signature);
+  if (!schemeKind) return null;
   const signerKeyId = String(signature.signerKeyId || '').trim();
   const signatureValue = String(signature.signature || '').trim();
   const signedFields = signature.signedFields;
@@ -2007,21 +2528,36 @@ export async function verifyBackupArchiveManifestSignature(
   const pinnedKeys = (await listTrustedBackupSignerKeys(env).catch(() => []))
     .map((row) => ({ keyId: row.keyId, publicKey: row.publicKey }));
   const ownSigner = pinnedKeys.length ? null : await readExistingSignerPublicKey(env).catch(() => null);
-  const candidates = pinnedKeys.length ? pinnedKeys : (ownSigner ? [ownSigner] : []);
-  for (const candidate of candidates) {
-    if (candidate.keyId.toLowerCase() !== signerKeyId.toLowerCase()) continue;
-    let publicKeyBytes: Uint8Array;
-    try {
-      publicKeyBytes = base64UrlToBytes(candidate.publicKey);
-    } catch {
-      continue;
-    }
-    if (await sha256Hex(publicKeyBytes) !== candidate.keyId.toLowerCase()) continue;
-    if (verifyBackupSignature(publicKeyBytes, signatureValue, signedFields, resolveSignatureDsa(signature.alg))) {
-      return { exportedAt, signerKeyId };
+  const ownSlhSigner = !pinnedKeys.length && schemeKind === 'v5'
+    ? await readExistingSlhSignerPublicKey(env).catch(() => null) : null;
+  const mlCandidates = pinnedKeys.length ? pinnedKeys : (ownSigner ? [ownSigner] : []);
+  const slhCandidates = pinnedKeys.length ? pinnedKeys : (ownSlhSigner ? [ownSlhSigner] : []);
+  let mlOk = false;
+  for (const candidate of mlCandidates) {
+    const publicKeyBytes = await trustedKeyBytes(candidate, signerKeyId);
+    if (!publicKeyBytes) continue;
+    if (schemeKind === 'v5'
+      ? verifyBackupDualSignatureMlDsa(publicKeyBytes, signatureValue, signedFields)
+      : verifyBackupSignature(publicKeyBytes, signatureValue, signedFields, resolveSignatureDsa(signature.alg))) {
+      mlOk = true;
+      break;
     }
   }
-  return null;
+  if (!mlOk) return null;
+  if (schemeKind === 'v5') {
+    const second = signature.secondSignature!;
+    let slhOk = false;
+    for (const candidate of slhCandidates) {
+      const publicKeyBytes = await trustedKeyBytes(candidate, second.signerKeyId);
+      if (!publicKeyBytes) continue;
+      if (verifyBackupDualSignatureSlh(publicKeyBytes, second.signature, signedFields)) {
+        slhOk = true;
+        break;
+      }
+    }
+    if (!slhOk) return null;
+  }
+  return { exportedAt, signerKeyId };
 }
 
 /**
@@ -2039,6 +2575,11 @@ export interface RemoteAttachmentIndexSignature {
   signerKeyId: string;
   signedAt: string;
   signature: string;
+  // Dual-signature leg (slh-dual). Absent on indexes written before
+  // the upgrade; those verify under the legacy single-signature
+  // digest and are rewritten dual-signed on the next save.
+  slhSignerKeyId?: string;
+  slhSignature?: string;
 }
 
 const REMOTE_ATTACHMENT_INDEX_DOMAIN = 'remote-attachment-index-v1';
@@ -2100,17 +2641,25 @@ export async function signRemoteAttachmentIndex(
 ): Promise<RemoteAttachmentIndexSignature> {
   const signer = await ensureBackupSignerKey(env);
   try {
-    const signedAt = new Date().toISOString();
-    const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
-    return {
-      signerKeyId: signer.keyId,
-      signedAt,
-      signature: signBackupDigest(
-        signer.privateKey,
-        remoteAttachmentIndexSignedFields(signer.keyId, signedAt, payloadSha256Hex),
-        signer.alg
-      ),
-    };
+    const slhSigner = await ensureBackupSlhSignerKey(env);
+    try {
+      const signedAt = new Date().toISOString();
+      const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
+      const signedFields: BackupSignature['signedFields'] = {
+        ...remoteAttachmentIndexSignedFields(signer.keyId, signedAt, payloadSha256Hex),
+        signatureSuite: BACKUP_SIGNATURE_SUITE,
+        slhSignerKeyId: slhSigner.keyId,
+      };
+      return {
+        signerKeyId: signer.keyId,
+        signedAt,
+        signature: signBackupDualDigestMlDsa(signer.privateKey, signedFields),
+        slhSignerKeyId: slhSigner.keyId,
+        slhSignature: signBackupDualDigestSlh(slhSigner.privateKey, signedFields),
+      };
+    } finally {
+      slhSigner.privateKey.fill(0);
+    }
   } finally {
     // deep43440 D10: per-run unsealed copy, wipe after signing.
     signer.privateKey.fill(0);
@@ -2126,25 +2675,40 @@ export async function verifyRemoteAttachmentIndexSignature(
   const signedAt = String(signature?.signedAt || '').trim();
   const signatureValue = String(signature?.signature || '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signedAt || !signatureValue) return false;
+  const slhSignerKeyId = String(signature?.slhSignerKeyId || '').trim();
+  const slhSignatureValue = String(signature?.slhSignature || '').trim();
+  const dual = !!(slhSignerKeyId || slhSignatureValue);
+  if (dual && (!/^[0-9a-f]{64}$/i.test(slhSignerKeyId) || !slhSignatureValue)) return false;
   const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
-  const signedFields = remoteAttachmentIndexSignedFields(signerKeyId, signedAt, payloadSha256Hex);
+  const signedFields: BackupSignature['signedFields'] = {
+    ...remoteAttachmentIndexSignedFields(signerKeyId, signedAt, payloadSha256Hex),
+    ...(dual ? { signatureSuite: BACKUP_SIGNATURE_SUITE, slhSignerKeyId } : {}),
+  };
   const candidates: Array<{ keyId: string; publicKey: string }> = [];
   const ownSigner = await readExistingSignerPublicKey(env).catch(() => null);
   if (ownSigner) candidates.push(ownSigner);
+  const ownSlhSigner = dual ? await readExistingSlhSignerPublicKey(env).catch(() => null) : null;
+  if (ownSlhSigner) candidates.push(ownSlhSigner);
   for (const pinned of await listTrustedBackupSignerKeys(env).catch(() => [])) {
     candidates.push({ keyId: pinned.keyId, publicKey: pinned.publicKey });
   }
+  let mlOk = false;
   for (const candidate of candidates) {
-    if (candidate.keyId.toLowerCase() !== signerKeyId.toLowerCase()) continue;
-    let publicKeyBytes: Uint8Array;
-    try {
-      publicKeyBytes = base64UrlToBytes(candidate.publicKey);
-    } catch {
-      continue;
+    const publicKeyBytes = await trustedKeyBytes(candidate, signerKeyId);
+    if (!publicKeyBytes) continue;
+    if (dual
+      ? verifyBackupDualSignatureMlDsa(publicKeyBytes, signatureValue, signedFields)
+      : verifyBackupSignature(publicKeyBytes, signatureValue, signedFields)) {
+      mlOk = true;
+      break;
     }
-    // keyId must be the fingerprint of the key it names.
-    if (await sha256Hex(publicKeyBytes) !== candidate.keyId.toLowerCase()) continue;
-    if (verifyBackupSignature(publicKeyBytes, signatureValue, signedFields)) return true;
+  }
+  if (!mlOk) return false;
+  if (!dual) return true;
+  for (const candidate of candidates) {
+    const publicKeyBytes = await trustedKeyBytes(candidate, slhSignerKeyId);
+    if (!publicKeyBytes) continue;
+    if (verifyBackupDualSignatureSlh(publicKeyBytes, slhSignatureValue, signedFields)) return true;
   }
   return false;
 }

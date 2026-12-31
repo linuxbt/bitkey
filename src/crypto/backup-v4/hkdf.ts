@@ -1,10 +1,22 @@
 /*
- * HKDF-SHA256 adapter with domain separation for Backup V4
+ * HKDF adapter with domain separation for Backup V4 (SHA512 v3 / SHA256 legacy v2)
  * RFC 5869 - HMAC-based Extract-and-Expand Key Derivation Function
  */
 import { extract as hkdfExtract, expand as hkdfExpandFn } from '@noble/hashes/hkdf.js';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { BACKUP_V4 } from './suite.js';
+import { sha256, sha512 } from '@noble/hashes/sha2.js';
+import { BACKUP_CONTAINER_FORMAT_VERSION, BACKUP_V4 } from './suite.js';
+
+/**
+ * Container v3 (new backups) derives with HKDF-SHA512: 64-byte
+ * combined secret, PRK and header binding. Legacy v2 containers
+ * keep the exact HKDF-SHA256 derivation so old backups restore.
+ * The variant is selected only by the authenticated formatVersion
+ * (bound into the header binding and the archive signature via the
+ * manifest/db hashes), never by caller preference on read.
+ */
+function isV3(formatVersion: number): boolean {
+  return formatVersion === BACKUP_CONTAINER_FORMAT_VERSION;
+}
 
 /**
  * Compute the header binding hash used in HKDF info strings.
@@ -75,7 +87,8 @@ export async function computeHeaderBinding(header: {
     offset += part.length;
   }
 
-  const hash = await crypto.subtle.digest('SHA-256', combined);
+  const hash = await crypto.subtle.digest(
+    isV3(header.formatVersion) ? 'SHA-512' : 'SHA-256', combined);
   return new Uint8Array(hash);
 }
 
@@ -83,28 +96,40 @@ export async function computeHeaderBinding(header: {
  * HKDF-Extract: derive PRK from shared secret and salt
  * PRK = HKDF-Extract(salt = kdfSalt, IKM = sharedSecret)
  */
-export async function extractPrk(sharedSecret: Uint8Array, kdfSalt: Uint8Array): Promise<Uint8Array> {
-  if (sharedSecret.length !== BACKUP_V4.kemSharedSecretBytes) {
+export async function extractPrk(
+  sharedSecret: Uint8Array, kdfSalt: Uint8Array, formatVersion: number
+): Promise<Uint8Array> {
+  const expectedSecret = isV3(formatVersion) ? 64 : BACKUP_V4.kemSharedSecretBytes;
+  if (sharedSecret.length !== expectedSecret) {
     throw new Error('Invalid shared secret length for HKDF extract');
   }
   if (kdfSalt.length !== BACKUP_V4.kdfSaltBytes) {
     throw new Error('Invalid kdfSalt length for HKDF extract');
   }
-  return hkdfExtract(sha256, sharedSecret, kdfSalt);
+  return hkdfExtract(isV3(formatVersion) ? sha512 : sha256, sharedSecret, kdfSalt);
 }
 
 /**
  * HKDF-Expand with domain separation for manifest key
  * K_manifest = HKDF-Expand(PRK, "BitkeyBackup/V4/manifest" || headerBinding, 32)
  */
-export async function deriveManifestKey(prk: Uint8Array, headerBinding: Uint8Array): Promise<Uint8Array> {
-  if (prk.length !== 32 || headerBinding.length !== 32) throw new Error('Invalid HKDF input length');
-  const info = new Uint8Array(
-    new TextEncoder().encode(BACKUP_V4.manifestLabel).length + headerBinding.length
-  );
-  info.set(new TextEncoder().encode(BACKUP_V4.manifestLabel), 0);
-  info.set(headerBinding, new TextEncoder().encode(BACKUP_V4.manifestLabel).length);
-  return hkdfExpandFn(sha256, prk, info, BACKUP_V4.xaesKeyBytes);
+const LEGACY_MANIFEST_LABEL = 'BitkeyBackup/V4/manifest';
+const LEGACY_CHUNK_LABEL_PREFIX = 'BitkeyBackup/V4/chunk';
+
+export async function deriveManifestKey(
+  prk: Uint8Array, headerBinding: Uint8Array, formatVersion: number
+): Promise<Uint8Array> {
+  const v3 = isV3(formatVersion);
+  const expected = v3 ? 64 : 32;
+  if (prk.length !== expected || headerBinding.length !== expected) {
+    throw new Error('Invalid HKDF input length');
+  }
+  const label = v3 ? BACKUP_V4.manifestLabel : LEGACY_MANIFEST_LABEL;
+  const labelBytes = new TextEncoder().encode(label);
+  const info = new Uint8Array(labelBytes.length + headerBinding.length);
+  info.set(labelBytes, 0);
+  info.set(headerBinding, labelBytes.length);
+  return hkdfExpandFn(v3 ? sha512 : sha256, prk, info, BACKUP_V4.xaesKeyBytes);
 }
 
 /**
@@ -114,13 +139,17 @@ export async function deriveManifestKey(prk: Uint8Array, headerBinding: Uint8Arr
 export async function deriveChunkKey(
   prk: Uint8Array,
   headerBinding: Uint8Array,
-  chunkIndex: number
+  chunkIndex: number,
+  formatVersion: number
 ): Promise<Uint8Array> {
-  if (prk.length !== 32 || headerBinding.length !== 32
+  const v3 = isV3(formatVersion);
+  const expected = v3 ? 64 : 32;
+  if (prk.length !== expected || headerBinding.length !== expected
     || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
     throw new Error('Invalid HKDF input');
   }
-  const labelBytes = new TextEncoder().encode(BACKUP_V4.chunkLabelPrefix);
+  const labelBytes = new TextEncoder().encode(
+    v3 ? BACKUP_V4.chunkLabelPrefix : LEGACY_CHUNK_LABEL_PREFIX);
   const indexBytes = new Uint8Array(4);
   indexBytes[0] = (chunkIndex >> 24) & 0xff;
   indexBytes[1] = (chunkIndex >> 16) & 0xff;
@@ -132,5 +161,5 @@ export async function deriveChunkKey(
   info.set(headerBinding, labelBytes.length);
   info.set(indexBytes, labelBytes.length + headerBinding.length);
 
-  return hkdfExpandFn(sha256, prk, info, BACKUP_V4.xaesKeyBytes);
+  return hkdfExpandFn(v3 ? sha512 : sha256, prk, info, BACKUP_V4.xaesKeyBytes);
 }

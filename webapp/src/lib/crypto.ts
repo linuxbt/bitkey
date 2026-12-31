@@ -506,6 +506,40 @@ export async function decryptBwFileData(encrypted: Uint8Array, encKey: Uint8Arra
   return decryptCose(encrypted.slice(1), encKey, kid, 42, MAX_COSE_FILE_BYTES);
 }
 
+// User-key rotation: rewrap a key string from the old user key to
+// the new one, preserving its COSE content type (item key, legacy
+// item key, send key bytes, pkcs8 private key). Returns null when
+// the value does not decrypt under the old user key at all (it is
+// wrapped by an item/send key and must stay untouched).
+export async function rewrapKeyString(
+  value: string,
+  oldEnc: Uint8Array, oldKid: Uint8Array,
+  newEnc: Uint8Array, newKid: Uint8Array,
+): Promise<string | null> {
+  if (!value.startsWith('7.')) return null;
+  const attempts: Array<{ type: ContentType; binary?: BinaryType }> = [
+    { type: binaryTypes.coseKey, binary: 'coseKey' },
+    { type: LEGACY_ITEM_KEY },
+    { type: binaryTypes.bytes, binary: 'bytes' },
+    { type: binaryTypes.pkcs8, binary: 'pkcs8' },
+  ];
+  for (const attempt of attempts) {
+    let raw: Uint8Array;
+    try {
+      raw = await decryptCose(decodeCipherString(value), oldEnc, oldKid, attempt.type);
+    } catch {
+      continue;
+    }
+    try {
+      if (attempt.binary) return await encryptBw(raw, newEnc, newKid, attempt.binary);
+      return `7.${bytesToBase64(await encryptCose(raw, newEnc, newKid, attempt.type))}`;
+    } finally {
+      raw.fill(0);
+    }
+  }
+  return null;
+}
+
 export async function unwrapXaesKey(value: string, enc: Uint8Array, kid: Uint8Array): Promise<XaesKeyParts> {
   return parseXaesKey(await decryptBw(value, enc, kid, 'coseKey'), false);
 }

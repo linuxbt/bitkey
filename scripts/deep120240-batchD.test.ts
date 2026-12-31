@@ -148,7 +148,7 @@ test('L1 signer seal refuses an account key reused in any other slot', async () 
   }
   // Distinct configuration seals as before.
   const sealed = await sealSignerPrivateKeyForTest(baseEnv(), privateKey);
-  assert.match(sealed, /^aesgcm:v2:/);
+  assert.match(sealed, /^aesgcm:v3:/);
 });
 
 // Minimal D1 shim over node:sqlite for the signer-row round trips.

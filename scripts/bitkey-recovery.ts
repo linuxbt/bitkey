@@ -45,7 +45,12 @@ import {
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { computeHybridKeyId } from '../src/crypto/backup-v4/mlkem.js';
 import { validateRecoveryPassphrase, RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH } from '../src/crypto/backup-v4/passphrase-policy.js';
-import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
+import {
+  verifyBackupSignature, verifyBackupDualSignatureMlDsa, verifyBackupDualSignatureSlh,
+  buildAttachmentsDigestInput, resolveSignatureDsa, normalizeBackupSlh,
+  BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_SCHEME_V5, BACKUP_SIGNATURE_SUITE, BACKUP_SLH_ALG,
+  type BackupSignature,
+} from '../src/crypto/backup-signing.js';
 import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 // Shared with the server export/restore path: the db.enc cap is the
 // db.json limit plus the V4 container overhead formula, defined once in
@@ -507,8 +512,12 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
 
 interface PinnedSignerKey {
   keyId?: string;
-  /** base64url ML-DSA public key (44/65/87), exported from the admin backup settings. */
+  /** base64url ML-DSA-87 public key, exported from the admin backup settings. */
   publicKey?: string;
+  /** SLH-DSA leg (dual signature), exported alongside the ML-DSA leg. */
+  slhKeyId?: string;
+  slhPublicKey?: string;
+  slhAlg?: string;
 }
 
 
@@ -617,13 +626,94 @@ function attachmentsHashCandidates(
 
 function verifyArchiveSignatureWithCandidates(
   pinnedPublicKey: string,
+  pinnedSlhPublicKey: string | null,
   signature: BackupSignature,
   baseFields: { keyId: string; signerKeyId: string; exportedAt: string; dbJsonHash: string; archiveManifestHash: string },
   candidates: string[]
 ): boolean {
-  return candidates.some((attachmentsHash) => verifyBackupSignature(
-    base64UrlToBytes(pinnedPublicKey), signature.signature,
-    { ...baseFields, attachmentsHash }, resolveSignatureDsa(signature.alg)));
+  // Both legs verify against the SAME candidate (same
+  // attachmentsHash); dual archives require both legs (AND).
+  return candidates.some((attachmentsHash) => {
+    if (signature.scheme === BACKUP_SIGNATURE_SCHEME_V5) {
+      const signedFields = {
+        ...baseFields,
+        attachmentsHash,
+        signatureSuite: signature.signedFields.signatureSuite,
+        slhSignerKeyId: signature.signedFields.slhSignerKeyId,
+      };
+      return !!pinnedSlhPublicKey
+        && !!signature.secondSignature
+        && verifyBackupDualSignatureMlDsa(
+          base64UrlToBytes(pinnedPublicKey), signature.signature, signedFields)
+        && verifyBackupDualSignatureSlh(
+          base64UrlToBytes(pinnedSlhPublicKey), signature.secondSignature.signature, signedFields);
+    }
+    return verifyBackupSignature(
+      base64UrlToBytes(pinnedPublicKey), signature.signature,
+      { ...baseFields, attachmentsHash }, resolveSignatureDsa(signature.alg));
+  });
+}
+
+/**
+ * Scheme dispatch mirror of the server check: legacy v4 single
+ * ML-DSA, or v5 dual (exact suite, both legs, strict shapes).
+ * Returns the SLH signer key id for v5, null for v4.
+ */
+function assertSignatureScheme(signature: BackupSignature): string | null {
+  const fields = signature?.signedFields;
+  if (!fields || typeof fields !== 'object') {
+    throw new Error('Unsupported backup signature scheme');
+  }
+  if (signature.scheme === BACKUP_SIGNATURE_SCHEME) {
+    if (signature.secondSignature !== undefined
+        || fields.signatureSuite !== undefined
+        || fields.slhSignerKeyId !== undefined) {
+      throw new Error('Unsupported backup signature scheme');
+    }
+    return null;
+  }
+  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME_V5
+      || resolveSignatureDsa(signature.alg) !== 'ML-DSA-87'
+      || fields.signatureSuite !== BACKUP_SIGNATURE_SUITE
+      || !signature.secondSignature
+      || normalizeBackupSlh(signature.secondSignature.alg) !== BACKUP_SLH_ALG
+      || !/^[0-9a-f]{64}$/i.test(String(signature.secondSignature.signerKeyId || ''))
+      || String(fields.slhSignerKeyId ?? '') !== String(signature.secondSignature.signerKeyId)
+      || !String(signature.secondSignature.signature || '').trim()
+      || !/^[0-9a-f]{64}$/i.test(String(fields.keyId ?? ''))
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(String(fields.exportedAt ?? ''))) {
+    throw new Error('Unsupported backup signature scheme');
+  }
+  return String(signature.secondSignature.signerKeyId);
+}
+
+function assertPinnedSlhSigner(pinned: PinnedSignerKey, slhSignatureKeyId: string): string {
+  if (!pinned.slhPublicKey || !pinned.slhKeyId) {
+    throw new Error(
+      'This archive is dual-signed (ML-DSA-87 + SLH-DSA-SHA2-256f) but the signer key file '
+      + 'has no SLH-DSA leg; re-export the signer public keys from the backup center '
+      + 'and pass the new file via --signer-key');
+  }
+  if (pinned.slhAlg !== undefined && normalizeBackupSlh(pinned.slhAlg) !== BACKUP_SLH_ALG) {
+    throw new Error('Signer key file SLH-DSA algorithm is not SLH-DSA-SHA2-256f');
+  }
+  const pinnedKeyId = String(pinned.slhKeyId).trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pinnedKeyId)) {
+    throw new Error('Signer key file is missing its SLH-DSA keyId; re-export the signer public keys');
+  }
+  let fingerprint: string;
+  try {
+    fingerprint = sha256Hex(base64UrlToBytes(pinned.slhPublicKey));
+  } catch {
+    throw new Error('Signer key file SLH-DSA public key is not valid base64url');
+  }
+  if (fingerprint !== pinnedKeyId) {
+    throw new Error('Signer key file SLH-DSA keyId does not match its public key fingerprint');
+  }
+  if (pinnedKeyId !== slhSignatureKeyId.toLowerCase()) {
+    throw new Error('Backup SLH-DSA signature does not match the pinned signer key');
+  }
+  return pinned.slhPublicKey;
 }
 
 // deep1680: the pinned signer file must carry its keyId, and that
@@ -688,9 +778,7 @@ async function assertBackupArchiveSignature(
     throw new Error('Backup archive is signed but no signer key was provided; pass --signer-key <file>');
   }
   const signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
-  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME) {
-    throw new Error('Unsupported backup signature scheme');
-  }
+  const slhSignatureKeyId = assertSignatureScheme(signature);
   const pinned = JSON.parse(options.signerKeyJson) as PinnedSignerKey;
   const signatureKeyId = String(signature.signerKeyId ?? '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
@@ -701,8 +789,10 @@ async function assertBackupArchiveSignature(
   }
   assertSignedFieldsShape(signature);
   const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
+  const pinnedSlhPublicKey = slhSignatureKeyId
+    ? assertPinnedSlhSigner(pinned, slhSignatureKeyId) : null;
   const verified = verifyArchiveSignatureWithCandidates(
-    pinnedPublicKey, signature,
+    pinnedPublicKey, pinnedSlhPublicKey, signature,
     {
       keyId: signature.signedFields.keyId,
       signerKeyId: signature.signedFields.signerKeyId,
@@ -732,9 +822,7 @@ export async function assertPlaintextRestoreSignature(
     throw new Error('Plaintext restore archive is missing manifest.json or db.json');
   }
   const signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
-  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME) {
-    throw new Error('Unsupported backup signature scheme');
-  }
+  const slhSignatureKeyId = assertSignatureScheme(signature);
   const pinned = JSON.parse(signerKeyJson) as PinnedSignerKey;
   const signatureKeyId = String(signature.signerKeyId ?? '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
@@ -745,8 +833,10 @@ export async function assertPlaintextRestoreSignature(
   }
   assertSignedFieldsShape(signature);
   const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
+  const pinnedSlhPublicKey = slhSignatureKeyId
+    ? assertPinnedSlhSigner(pinned, slhSignatureKeyId) : null;
   const verified = verifyArchiveSignatureWithCandidates(
-    pinnedPublicKey, signature,
+    pinnedPublicKey, pinnedSlhPublicKey, signature,
     {
       keyId: signature.signedFields.keyId,
       signerKeyId: signature.signedFields.signerKeyId,

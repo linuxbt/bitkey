@@ -8,7 +8,7 @@ interface BackupSignerKeyPanelProps {
   stepUpRequired?: boolean;
   onExportSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
   onListPinnedSignerKeys: () => Promise<BackupTrustedSignerKey[]>;
-  onPinSignerKey: (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onPinSignerKey: (legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string }, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRemovePinnedSignerKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
 }
@@ -22,12 +22,25 @@ function isSignerNotCreatedError(error: unknown): boolean {
   return /signer key has not been created yet|run a backup first/i.test(message);
 }
 
-function parseSignerKeyJson(text: string): { keyId: string; publicKey: string } | null {
+function parseSignerKeyJson(text: string): {
+  keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string;
+} | null {
   try {
-    const parsed = JSON.parse(text) as { keyId?: unknown; publicKey?: unknown };
+    const parsed = JSON.parse(text) as {
+      keyId?: unknown; publicKey?: unknown; slhKeyId?: unknown; slhPublicKey?: unknown;
+    };
     if (typeof parsed.keyId === 'string' && parsed.keyId.trim()
       && typeof parsed.publicKey === 'string' && parsed.publicKey.trim()) {
-      return { keyId: parsed.keyId.trim(), publicKey: parsed.publicKey.trim() };
+      const legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string } = {
+        keyId: parsed.keyId.trim(), publicKey: parsed.publicKey.trim(),
+      };
+      // Dual-signature export carries the SLH-DSA leg too; pin both.
+      if (typeof parsed.slhKeyId === 'string' && parsed.slhKeyId.trim()
+        && typeof parsed.slhPublicKey === 'string' && parsed.slhPublicKey.trim()) {
+        legs.slhKeyId = parsed.slhKeyId.trim();
+        legs.slhPublicKey = parsed.slhPublicKey.trim();
+      }
+      return legs;
     }
   } catch {
     // fall through to null
@@ -82,7 +95,7 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
     }
   }
 
-  async function handlePin(candidate: { keyId: string; publicKey: string } | null) {
+  async function handlePin(candidate: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string } | null) {
     if (pinning || !masterPassword.trim()) return;
     if (!candidate) {
       props.onNotify('error', t('txt_backup_signer_key_pin_invalid'));
@@ -90,7 +103,7 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
     }
     setPinning(true);
     try {
-      await props.onPinSignerKey(candidate.keyId, candidate.publicKey, masterPassword, stepUpCode);
+      await props.onPinSignerKey(candidate, masterPassword, stepUpCode);
       setPinJson('');
       setMasterPassword('');
       setStepUpCode('');
@@ -204,7 +217,12 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
               type="button"
               className="btn btn-secondary small"
               disabled={busy || !masterPassword.trim()}
-              onClick={() => void handlePin({ keyId: exported.keyId, publicKey: exported.publicKey })}
+              onClick={() => void handlePin({
+                keyId: exported.keyId,
+                publicKey: exported.publicKey,
+                ...(exported.slhKeyId && exported.slhPublicKey
+                  ? { slhKeyId: exported.slhKeyId, slhPublicKey: exported.slhPublicKey } : {}),
+              })}
             >
               <Pin size={14} className="btn-icon" />
               {t('txt_backup_signer_key_pin_exported')}

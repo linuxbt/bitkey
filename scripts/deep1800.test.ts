@@ -49,7 +49,7 @@ test('3/11 backup DO heartbeat race + actor recheck', () => {
   const runner = read('src/durable/backup-transfer-runner.ts');
   assert.ok(runner.includes('touchInFlight'));
   assert.ok(runner.includes('await this.touchInFlight.promise.catch'));
-  assert.equal(runner.split("actor.role !== 'admin' || actor.status !== 'active'").length - 1, 3);
+  assert.equal(runner.split("actor.role !== 'admin' || actor.status !== 'active'").length - 1, 4); // +slh-dual reset endpoint
 });
 
 test('5 claimed attachment reclaim skips on blob error', () => {

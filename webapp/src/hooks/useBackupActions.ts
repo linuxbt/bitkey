@@ -148,8 +148,8 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         return listTrustedBackupSignerKeys(authedFetch);
       },
 
-      async pinBackupSignerKey(keyId: string, publicKey: string, masterPasswordHash: string, stepUpCode?: string) {
-        await addTrustedBackupSignerKey(authedFetch, keyId, publicKey, {
+      async pinBackupSignerKey(legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string }, masterPasswordHash: string, stepUpCode?: string) {
+        await addTrustedBackupSignerKey(authedFetch, legs, {
           masterPasswordHash,
           ...stepUpProofFromInput(stepUpCode),
         });

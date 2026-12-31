@@ -1,0 +1,170 @@
+import {
+  createXaesKey, decryptStr, encryptBw, encryptStr, rewrapKeyString,
+  type XaesKeyParts,
+} from './crypto';
+
+// Client-side transform for true user-key rotation. Everything the
+// old user key can decrypt is re-encrypted/rewrapped under a fresh
+// user key; anything it cannot decrypt is item/send-key material
+// and stays byte-identical (AEAD decides, never heuristics). A
+// field that looks encrypted but decrypts under neither is left
+// alone only when it is not user-key material — the caller aborts
+// the whole rotation if a required wrapping (cipher key, send key,
+// private key, folder name) fails to transform.
+
+export interface RawCipherRow {
+  id: string; name?: string | null; notes?: string | null;
+  data: string; key?: string | null;
+}
+export interface RawFolderRow { id: string; name: string }
+export interface RawSendRow {
+  id: string; name: string; notes?: string | null; data: string; key: string;
+}
+
+export interface RotationPayload {
+  ciphers: Array<{ id: string; name: string | null; notes: string | null; data: string; key: string | null }>;
+  folders: Array<{ id: string; name: string }>;
+  sends: Array<{ id: string; name: string; notes: string | null; data: string; key: string }>;
+  attachments: Array<{ id: string; fileName: string; key: string | null }>;
+  newPrivateKey: string | null;
+  signatures: Record<string, unknown> | null;
+}
+
+const ENC_STRING = /^(?:7\.[A-Za-z0-9+/=]+|2\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+)$/;
+
+async function transformText(
+  value: string | null | undefined,
+  oldKey: XaesKeyParts, newKey: XaesKeyParts,
+): Promise<string | null> {
+  if (value == null) return null;
+  if (!ENC_STRING.test(value)) return value;
+  try {
+    const plain = await decryptStr(value, oldKey.enc, oldKey.kid);
+    return await encryptStr(plain, newKey.enc, newKey.kid);
+  } catch {
+    return value; // item/send-key field; untouched
+  }
+}
+
+async function transformJsonText(
+  value: unknown,
+  oldKey: XaesKeyParts, newKey: XaesKeyParts,
+): Promise<unknown> {
+  if (typeof value === 'string') {
+    return transformText(value, oldKey, newKey);
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const entry of value) out.push(await transformJsonText(entry, oldKey, newKey));
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = await transformJsonText(v, oldKey, newKey);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function transformData(
+  data: string, oldKey: XaesKeyParts, newKey: XaesKeyParts,
+): Promise<string> {
+  const parsed = JSON.parse(data) as unknown;
+  return JSON.stringify(await transformJsonText(parsed, oldKey, newKey));
+}
+
+export async function buildRotationPayload(input: {
+  ciphers: RawCipherRow[];
+  folders: RawFolderRow[];
+  sends: RawSendRow[];
+  attachmentRows: Array<{ id: string; fileName: string; key?: string | null }>;
+  encryptedPrivateKey: string | null;
+  accountSignatures: Record<string, unknown> | null;
+  oldKey: XaesKeyParts;
+  newKey: XaesKeyParts;
+}): Promise<RotationPayload> {
+  const { oldKey, newKey } = input;
+  const ciphers: RotationPayload['ciphers'] = [];
+  const attachments: RotationPayload['attachments'] = [];
+  for (const cipher of input.ciphers) {
+    let key: string | null = null;
+    if (cipher.key) {
+      key = await rewrapKeyString(cipher.key, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid);
+      if (!key) throw new Error(`Cipher ${cipher.id} key does not unwrap under the current user key`);
+    }
+    ciphers.push({
+      id: cipher.id,
+      name: await transformText(cipher.name, oldKey, newKey),
+      notes: await transformText(cipher.notes, oldKey, newKey),
+      data: await transformData(cipher.data, oldKey, newKey),
+      key,
+    });
+  }
+  for (const attachment of input.attachmentRows) {
+    let attachmentKey: string | null = null;
+    if (attachment.key) {
+      // Usually item-key wrapped (stays); user-key wrapped rewraps.
+      attachmentKey = await rewrapKeyString(
+        attachment.key, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid)
+        ?? attachment.key;
+    }
+    attachments.push({
+      id: attachment.id,
+      fileName: (await transformText(attachment.fileName, oldKey, newKey)) ?? attachment.fileName,
+      key: attachmentKey,
+    });
+  }
+  const folders: RotationPayload['folders'] = [];
+  for (const folder of input.folders) {
+    const name = await transformText(folder.name, oldKey, newKey);
+    if (!name || name === folder.name) {
+      throw new Error(`Folder ${folder.id} name does not decrypt under the current user key`);
+    }
+    folders.push({ id: folder.id, name });
+  }
+  const sends: RotationPayload['sends'] = [];
+  for (const send of input.sends) {
+    const key = await rewrapKeyString(send.key, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid);
+    if (!key) throw new Error(`Send ${send.id} key does not unwrap under the current user key`);
+    sends.push({
+      id: send.id,
+      name: (await transformText(send.name, oldKey, newKey)) ?? send.name,
+      notes: await transformText(send.notes, oldKey, newKey),
+      data: await transformData(send.data, oldKey, newKey),
+      key,
+    });
+  }
+  let newPrivateKey: string | null = null;
+  if (input.encryptedPrivateKey) {
+    newPrivateKey = await rewrapKeyString(
+      input.encryptedPrivateKey, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid);
+    if (!newPrivateKey) throw new Error('Account private key does not unwrap under the current user key');
+  }
+  let signatures: Record<string, unknown> | null = null;
+  if (input.accountSignatures) {
+    const wrapped = input.accountSignatures.wrappedSigningKey;
+    if (typeof wrapped !== 'string') throw new Error('Account signatures are malformed');
+    const rewrapped = await rewrapKeyString(wrapped, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid);
+    if (!rewrapped) throw new Error('Account signing key does not unwrap under the current user key');
+    signatures = { ...input.accountSignatures, wrappedSigningKey: rewrapped };
+  }
+  return { ciphers, folders, sends, attachments, newPrivateKey, signatures };
+}
+
+export function generateUserKey(): XaesKeyParts & { encoded: Uint8Array } {
+  return createXaesKey();
+}
+
+export async function wrapUserKeyForMaster(
+  encodedUserKey: Uint8Array,
+  masterEnc: Uint8Array, masterMac: Uint8Array,
+): Promise<string> {
+  // Same legacy type-2 wrapping the master key uses at registration:
+  // AES-256-CBC + HMAC-SHA256 over the COSE-encoded user key.
+  const { encryptLegacyBw } = await import('./crypto');
+  return encryptLegacyBw(encodedUserKey, masterEnc, masterMac);
+}
+
+export { encryptBw };

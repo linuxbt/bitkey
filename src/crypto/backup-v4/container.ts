@@ -17,21 +17,38 @@
  *   manifest block: uint32 ciphertextLength | uint32 nonceLength | ciphertext | nonce
  *   chunk block:    uint32 ciphertextLength | uint32 nonceLength | ciphertext | nonce
  */
-import { BACKUP_CLASSICAL, BACKUP_HYBRID_FORMAT_VERSION, BACKUP_KEM_PARAMS, BACKUP_V4, backupSuiteFor } from './suite.js';
+import {
+  BACKUP_CLASSICAL, BACKUP_CONTAINER_FORMAT_VERSION,
+  BACKUP_CONTAINER_FORMAT_VERSION_LEGACY, BACKUP_KEM_PARAMS, BACKUP_V4, backupSuiteFor,
+} from './suite.js';
 import { encrypt, decrypt, computeAad } from './xaes.js';
 
 export const V4_MAGIC = new TextEncoder().encode('BITKEYBKUP');
 export const V4_MAGIC_LENGTH = V4_MAGIC.length;
-/** The only backup suite: ML-KEM-1024 + P-384 hybrid KEM. */
-export const V4_SUITE_ID = `${BACKUP_V4.kem}+${BACKUP_CLASSICAL.alg}+${BACKUP_V4.aead}`;
+/** Suite written by new backups: hybrid KEM + HKDF-SHA512 (container v3). */
+export const V4_SUITE_ID = `${BACKUP_V4.kem}+${BACKUP_CLASSICAL.alg}+${BACKUP_V4.aead}+HKDF-SHA512`;
+/** Legacy suite (container v2, HKDF-SHA256): read-only. */
+export const V4_SUITE_ID_LEGACY = `${BACKUP_V4.kem}+${BACKUP_CLASSICAL.alg}+${BACKUP_V4.aead}`;
 
 export function suiteIdFor(): string {
   return V4_SUITE_ID;
 }
 
-/** True only for the hybrid suite id; pure ML-KEM suite ids are rejected. */
+/** True only for a hybrid suite id; pure ML-KEM suite ids are rejected. */
 export function isHybridSuiteId(suiteId: string): boolean {
-  return suiteId === V4_SUITE_ID;
+  return suiteId === V4_SUITE_ID || suiteId === V4_SUITE_ID_LEGACY;
+}
+
+/**
+ * formatVersion and suiteId must agree exactly: (3, HKDF-SHA512
+ * suite) or (2, legacy suite). A relabelled container — new bytes
+ * claiming the legacy suite or vice versa — is rejected before any
+ * key derivation, so downgrade relabelling cannot reach decryption.
+ */
+export function assertContainerVersionSuite(formatVersion: number, suiteId: string): void {
+  const ok = (formatVersion === BACKUP_CONTAINER_FORMAT_VERSION && suiteId === V4_SUITE_ID)
+    || (formatVersion === BACKUP_CONTAINER_FORMAT_VERSION_LEGACY && suiteId === V4_SUITE_ID_LEGACY);
+  if (!ok) throw new Error('Unsupported backup format version/suite combination');
 }
 
 const SUITE_ID_SLOT = 64;
@@ -115,8 +132,7 @@ function bytesToHex(bytes: Uint8Array): string {
  * Encode the V4 header to its fixed binary layout.
  */
 export function encodeHeader(header: V4Header): Uint8Array {
-  if (!isHybridSuiteId(header.suiteId)) throw new Error(`Unsupported backup suite: ${header.suiteId}`);
-  if (header.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) throw new Error('Unsupported backup format version');
+  assertContainerVersionSuite(header.formatVersion, header.suiteId);
   const suite = backupSuiteFor('ML-KEM-1024');
   const suiteIdBytes = new TextEncoder().encode(header.suiteId);
   const keyIdBytes = new TextEncoder().encode(header.keyId);
@@ -161,7 +177,8 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let offset = V4_MAGIC_LENGTH;
   const formatVersion = bytes[offset]; offset += 1;
-  if (formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) {
+  if (formatVersion !== BACKUP_CONTAINER_FORMAT_VERSION
+      && formatVersion !== BACKUP_CONTAINER_FORMAT_VERSION_LEGACY) {
     throw new Error(`Unsupported backup format version: ${formatVersion}`);
   }
   const suiteIdLength = bytes[offset]; offset += 1;
@@ -172,7 +189,7 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
     throw new Error('Invalid suiteId padding');
   }
   offset += SUITE_ID_SLOT;
-  if (!isHybridSuiteId(suiteId)) throw new Error(`Unsupported backup suite: ${suiteId}`);
+  assertContainerVersionSuite(formatVersion, suiteId);
   const suite = backupSuiteFor('ML-KEM-1024');
   const keyIdLength = bytes[offset]; offset += 1;
   if (keyIdLength === 0 || keyIdLength > KEY_ID_SLOT) throw new Error('Invalid keyId length');
@@ -212,8 +229,7 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
  */
 export function validateHeader(header: V4Header): void {
   if (!header.magic || header.magic.length !== V4_MAGIC_LENGTH) throw new Error('Invalid magic');
-  if (!isHybridSuiteId(header.suiteId)) throw new Error('Unsupported suite');
-  if (header.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) throw new Error('Unsupported format version');
+  assertContainerVersionSuite(header.formatVersion, header.suiteId);
   const suite = backupSuiteFor('ML-KEM-1024');
   if (!/^[0-9a-f]{64}$/.test(header.keyId)) throw new Error('Invalid keyId format');
   if (!header.backupId || header.backupId.length !== suite.backupIdBytes) throw new Error('Invalid backupId');

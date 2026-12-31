@@ -25,8 +25,35 @@
  */
 import { bytesToBase64Url, base64UrlToBytes } from './backup-v4/base64';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { slh_dsa_sha2_256f } from '@noble/post-quantum/slh-dsa.js';
 
 export const BACKUP_SIGNATURE_SCHEME = 'bitkey-v4-sig-v4';
+
+/**
+ * Dual-signature scheme (slh-dual): ML-DSA-87 (lattice) AND
+ * SLH-DSA-SHA2-256f (hash-based, FIPS 205 Category 5) over the same
+ * canonical input, which binds the suite identifier and BOTH signer
+ * key ids. Stripping the SLH leg and relabelling the archive as the
+ * legacy v4 scheme fails ML-DSA verification because the v4 digest
+ * (scheme constant + six fields) differs from the v5 digest.
+ * Legacy v4 archives keep verifying under the frozen v4 digest.
+ */
+export const BACKUP_SIGNATURE_SCHEME_V5 = 'bitkey-v4-sig-v5';
+export const BACKUP_SIGNATURE_SUITE = 'ML-DSA-87+SLH-DSA-SHA2-256f';
+
+export type BackupSlhAlg = 'SLH-DSA-SHA2-256f';
+export const BACKUP_SLH_ALG: BackupSlhAlg = 'SLH-DSA-SHA2-256f';
+export const BACKUP_SLH_PARAMS = Object.freeze({
+  publicKeyBytes: 64,
+  privateKeyBytes: 128,
+  signatureBytes: 49856,
+});
+
+export function normalizeBackupSlh(value: unknown): BackupSlhAlg | null {
+  const normalized = String(value || '').trim().toUpperCase().replace(/_/g, '-');
+  if (normalized === 'SLH-DSA-SHA2-256F' || normalized === 'SLHDSA-SHA2-256F') return BACKUP_SLH_ALG;
+  return null;
+}
 
 export type BackupDsaAlg = 'ML-DSA-87';
 
@@ -71,7 +98,103 @@ export interface BackupSignature {
     dbJsonHash: string;
     archiveManifestHash: string;
     attachmentsHash: string;
+    // v5 dual-signature only: suite identifier + SLH signer key id.
+    // Both are inside BOTH signatures' canonical input, so neither
+    // leg can be stripped, swapped, or transplanted across keys.
+    signatureSuite?: string;
+    slhSignerKeyId?: string;
   };
+  // v5 dual-signature only: the SLH-DSA leg. Absent on legacy v4.
+  secondSignature?: {
+    alg: string;
+    signerKeyId: string;
+    signature: string; // base64url of the SLH-DSA-SHA2-256f signature
+  };
+}
+
+export interface BackupSlhSignerKey {
+  keyId: string;
+  alg: BackupSlhAlg;
+  publicKey: Uint8Array;
+  privateKey: Uint8Array;
+}
+
+/** Generate an independent SLH-DSA signer keypair (never seed-derived from the ML-DSA signer). */
+export async function generateBackupSlhSignerKey(): Promise<BackupSlhSignerKey> {
+  const { publicKey, secretKey } = slh_dsa_sha2_256f.keygen();
+  const keyId = await keyFingerprint(publicKey);
+  return { keyId, alg: BACKUP_SLH_ALG, publicKey, privateKey: secretKey };
+}
+
+/**
+ * Canonical v5 dual-signature input, signed by BOTH legs. The ML-DSA
+ * leg signs it as-is; the SLH leg signs it under its own context
+ * prefix so a signature can never be replayed across legs.
+ */
+export function buildBackupDualSigningDigest(
+  signedFields: BackupSignature['signedFields']
+): string {
+  return [
+    BACKUP_SIGNATURE_SCHEME_V5,
+    signedFields.signatureSuite || '',
+    signedFields.keyId,
+    signedFields.signerKeyId,
+    signedFields.slhSignerKeyId || '',
+    signedFields.exportedAt,
+    signedFields.dbJsonHash,
+    signedFields.archiveManifestHash,
+    signedFields.attachmentsHash,
+  ].join(' ');
+}
+
+export function signBackupDualDigestMlDsa(
+  privateKey: Uint8Array,
+  signedFields: BackupSignature['signedFields']
+): string {
+  const digest = new TextEncoder().encode(buildBackupDualSigningDigest(signedFields));
+  return bytesToBase64Url(ml_dsa87.sign(digest, privateKey));
+}
+
+export function verifyBackupDualSignatureMlDsa(
+  publicKey: Uint8Array,
+  signatureB64Url: string,
+  signedFields: BackupSignature['signedFields']
+): boolean {
+  try {
+    if (publicKey.length !== BACKUP_DSA_PARAMS['ML-DSA-87'].publicKeyBytes) return false;
+    const digest = new TextEncoder().encode(buildBackupDualSigningDigest(signedFields));
+    return ml_dsa87.verify(base64UrlToBytes(signatureB64Url), digest, publicKey);
+  } catch {
+    return false;
+  }
+}
+
+const SLH_CONTEXT = 'bitkey-v4-sig-v5/slh-dsa-sha2-256f';
+
+export function signBackupDualDigestSlh(
+  privateKey: Uint8Array,
+  signedFields: BackupSignature['signedFields']
+): string {
+  const digest = new TextEncoder().encode(
+    `${SLH_CONTEXT} ${buildBackupDualSigningDigest(signedFields)}`);
+  return bytesToBase64Url(slh_dsa_sha2_256f.sign(digest, privateKey));
+}
+
+export function verifyBackupDualSignatureSlh(
+  publicKey: Uint8Array,
+  signatureB64Url: string,
+  signedFields: BackupSignature['signedFields']
+): boolean {
+  try {
+    if (publicKey.length !== BACKUP_SLH_PARAMS.publicKeyBytes) return false;
+    const signature = base64UrlToBytes(signatureB64Url);
+    if (signature.length !== BACKUP_SLH_PARAMS.signatureBytes) return false;
+    const digest = new TextEncoder().encode(
+      `${SLH_CONTEXT} ${buildBackupDualSigningDigest(signedFields)}`);
+    return slh_dsa_sha2_256f.verify(signature, digest, publicKey);
+  } catch {
+    return false;
+  }
 }
 
 export interface BackupSignerKey {

@@ -114,7 +114,8 @@ export interface AppMainRoutesProps {
   onBulkDeleteSends: (ids: string[], proof?: SensitiveProofInput) => Promise<void>;
   uploadingSendFileName: string;
   sendUploadPercent: number | null;
-  onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
+  onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) => Promise<void>;
+  onRotateUserKey: (currentPassword: string, stepUpCode?: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;
@@ -173,7 +174,7 @@ export interface AppMainRoutesProps {
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
   onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
   onListPinnedBackupSignerKeys: () => Promise<BackupTrustedSignerKey[]>;
-  onPinBackupSignerKey: (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onPinBackupSignerKey: (legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string }, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRemovePinnedBackupSignerKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
@@ -325,6 +326,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onThemePreferenceChange={props.onThemePreferenceChange}
                 onVerifyMasterPassword={props.onVerifyMasterPassword}
                 onChangePassword={props.onChangePassword}
+                onRotateUserKey={props.onRotateUserKey}
                 onSavePasswordHint={props.onSavePasswordHint}
                 onEnableTotp={props.onEnableTotp}
                 onOpenDisableTotp={props.onOpenDisableTotp}

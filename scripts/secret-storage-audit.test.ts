@@ -65,7 +65,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: '[REDACTED:secret]' } as Env;
   const signerKey = await ensureBackupSignerKey(env);
   const signerRow = sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string };
-  assert.match(signerRow.private_key, /^aesgcm:v2:/);
+  assert.match(signerRow.private_key, /^aesgcm:v3:/);
   assert.ok(!signerRow.private_key.includes(signerKey.privateKey.toString()));
   assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
   // Rotating JWT_SECRET must not break the signer key: the v2 seal derives
@@ -99,7 +99,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     'aesgcm:v1:' + bytesToBase64Url(v1Iv) + '.' + bytesToBase64Url(new Uint8Array(v1Ciphertext)),
   );
   assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
-  assert.match((sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string }).private_key, /^aesgcm:v2:/);
+  assert.match((sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string }).private_key, /^aesgcm:v3:/);
   // Concurrent first initialization converges on exactly one key and one row.
   sqlite.prepare("UPDATE backup_signer_key SET key_id = '', public_key = '', private_key = ''").run();
   const concurrent = await Promise.all([ensureBackupSignerKey(env), ensureBackupSignerKey(env), ensureBackupSignerKey(env)]);
@@ -160,6 +160,8 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const { addTrustedBackupSignerKey } = await import('../src/services/backup-v4');
   const signerRowForPin = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_key').get() as { key_id: string; public_key: string };
   await addTrustedBackupSignerKey(replacementEnv, signerRowForPin.key_id, signerRowForPin.public_key);
+  const slhRowForPin = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_slh_key').get() as { key_id: string; public_key: string };
+  await addTrustedBackupSignerKey(replacementEnv, slhRowForPin.key_id, slhRowForPin.public_key);
   await importBackupArchiveBytes(zipSync(plainFiles), replacementEnv, user.id, true);
   const restored = (await new StorageService(db, replacementKey).getUserById(user.id))!;
   assert.equal(restored.totpSecret, 'new-TOTP');

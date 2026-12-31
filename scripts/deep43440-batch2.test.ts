@@ -81,9 +81,11 @@ test('D10 derived secrets wipe in outer finally; signer copy wiped after signing
   assert.equal((v4.match(/prk\?\.fill\(0\)/g) || []).length, 2);
   assert.equal((v4.match(/manifestKey\?\.fill\(0\)/g) || []).length, 2);
   assert.match(v4, /pair\.mlkemSecretKey\.fill\(0\);\s*\n\s*pair\.ecdhPrivateKey\.fill\(0\);/);
-  const archive = read('src/services/backup-archive.ts');
-  assert.match(archive, /archiveSignature = signBackupDigest\(signer\.privateKey/);
-  assert.match(archive, /\} finally \{\s*\n\s*signer\.privateKey\.fill\(0\);/);
+  const archive = read('src/services/backup-v4.ts');
+  assert.match(archive, /signature: signBackupDualDigestMlDsa\(signer\.privateKey/);
+  assert.match(archive, /signature: signBackupDualDigestSlh\(slhSigner\.privateKey/);
+  assert.match(archive, /slhSigner\.privateKey\.fill\(0\);/);
+  assert.match(archive, /signer\.privateKey\.fill\(0\);/);
 });
 
 test('D11 hidden-input escape split across chunks is carried, not folded in', () => {

@@ -2673,6 +2673,88 @@ export default function App() {
     uploadingSendFileName: vaultSendActions.uploadingSendFileName,
     sendUploadPercent: vaultSendActions.sendUploadPercent,
     onChangePassword: accountSecurityActions.changePassword,
+    onRotateUserKey: async (currentPassword: string, stepUpCode?: string) => {
+      const email = String(profile?.email || session?.email || '').trim().toLowerCase();
+      if (!email || !session?.symEncKey || !session?.symMacKey) {
+        throw new Error(t('txt_profile_unavailable'));
+      }
+      const [{ buildRotationPayload, generateUserKey, wrapUserKeyForMaster },
+        { base64ToBytes, hkdfExpand }] = await Promise.all([
+        import('@/lib/user-key-rotation'),
+        import('@/lib/crypto'),
+      ]);
+      const snapshotResponse = await authedFetch(
+        '/api/accounts/key-management/rotation-snapshot');
+      if (!snapshotResponse.ok) throw new Error('Rotation snapshot failed');
+      const snapshot = await snapshotResponse.json() as {
+        revision: string;
+        ciphers: never[]; folders: never[]; sends: never[]; attachments: never[];
+        encryptedPrivateKey: string | null;
+        accountSignatures: Record<string, unknown> | null;
+      };
+      const oldKey = {
+        enc: base64ToBytes(session.symEncKey),
+        kid: base64ToBytes(session.symMacKey),
+      };
+      const newKey = generateUserKey();
+      try {
+        const payload = await buildRotationPayload({
+          ciphers: snapshot.ciphers,
+          folders: snapshot.folders,
+          sends: snapshot.sends,
+          attachmentRows: snapshot.attachments,
+          encryptedPrivateKey: snapshot.encryptedPrivateKey,
+          accountSignatures: snapshot.accountSignatures,
+          oldKey,
+          newKey,
+        });
+        const derived = await deriveLoginHash(email, currentPassword, defaultKdfIterations);
+        try {
+          const masterEnc = await hkdfExpand(derived.masterKey, 'enc', 32);
+          const masterMac = await hkdfExpand(derived.masterKey, 'mac', 32);
+          try {
+            const wrappedNewKey = await wrapUserKeyForMaster(
+              newKey.encoded, masterEnc, masterMac);
+            const response = await authedFetch(
+              '/api/accounts/key-management/rotate-user-key', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  masterPasswordHash: derived.hash,
+                  ...stepUpProofFromInput(stepUpCode),
+                  expectedRevision: snapshot.revision,
+                  newKey: wrappedNewKey,
+                  newPrivateKey: payload.newPrivateKey,
+                  signatures: payload.signatures ?? undefined,
+                  ciphers: payload.ciphers,
+                  folders: payload.folders,
+                  sends: payload.sends,
+                  attachments: payload.attachments,
+                }),
+              });
+            if (!response.ok) {
+              const detail = await response.json().catch(() => null) as
+                { message?: string } | null;
+              throw new Error(detail?.message || 'User key rotation failed');
+            }
+          } finally {
+            masterEnc.fill(0);
+            masterMac.fill(0);
+          }
+        } finally {
+          derived.masterKey.fill(0);
+        }
+      } finally {
+        oldKey.enc.fill(0);
+        oldKey.kid.fill(0);
+        newKey.enc.fill(0);
+        newKey.kid.fill(0);
+        newKey.encoded.fill(0);
+      }
+      // Sessions were revoked server-side; force a fresh login so
+      // this client unlocks with the new user key.
+      window.location.reload();
+    },
     onSavePasswordHint: accountSecurityActions.savePasswordHint,
     onEnableTotp: async (secret: string, token: string, masterPassword: string, stepUpCode?: string) => {
       await accountSecurityActions.enableTotp(secret, token, masterPassword, stepUpCode);
@@ -2779,9 +2861,9 @@ export default function App() {
     onLoadBackupPublicKey: backupActions.loadBackupPublicKey,
     onExportBackupSignerPublicKey: backupActions.exportBackupSignerPublicKey,
     onListPinnedBackupSignerKeys: backupActions.listPinnedBackupSignerKeys,
-    onPinBackupSignerKey: async (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => {
+    onPinBackupSignerKey: async (legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string }, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.pinBackupSignerKey(keyId, publicKey, hash, stepUpCode);
+      return backupActions.pinBackupSignerKey(legs, hash, stepUpCode);
     },
     onRemovePinnedBackupSignerKey: async (keyId: string, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);

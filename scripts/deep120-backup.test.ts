@@ -33,7 +33,7 @@ import { BackupTransferRunner } from '../src/durable/backup-transfer-runner';
 import { createBackupDestinationRecord } from '../shared/backup-schema';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
-import { buildAttachmentsDigestInput, signBackupDigest } from '../src/crypto/backup-signing';
+import { BACKUP_SIGNATURE_SCHEME, buildAttachmentsDigestInput, signBackupDigest } from '../src/crypto/backup-signing';
 import type { Env } from '../src/types';
 
 // Regression tests for the deep120 backup/restore group (shard A):
@@ -493,7 +493,7 @@ test('8: legacy external blob without manifest hash restores with explicit warni
     'manifest.json': manifestBytes,
     'db.json': files['db.json'],
     'signature.json': new TextEncoder().encode(JSON.stringify({
-      scheme: signature.scheme,
+      scheme: BACKUP_SIGNATURE_SCHEME,
       alg: signer.alg,
       signerKeyId: signer.keyId,
       signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),

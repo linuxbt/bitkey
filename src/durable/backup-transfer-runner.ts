@@ -26,6 +26,14 @@ import {
 } from '../handlers/backup';
 import { MAX_BACKUP_ARCHIVE_BYTES, isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
+import {
+  resetBackupSignerKey,
+  signBackupArchiveDual,
+  signRemoteAttachmentIndex,
+  verifyPlaintextSignatureFromHashes,
+  verifyRemoteAttachmentIndexSignature,
+} from '../services/backup-v4';
+import { base64UrlToBytes } from '../crypto/backup-v4/base64';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
@@ -563,6 +571,118 @@ export class BackupTransferRunner {
     const url = new URL(request.url);
     if (request.method !== 'POST') {
       return badRequest('Not found', 404);
+    }
+
+    // Dual-signature delegation (slh-dual): ordinary-Worker callers
+    // hand the hashes/payload to sign or verify here so SLH-DSA
+    // signing (~250ms CPU) and dual verification never run under
+    // the free-plan 10ms Worker CPU budget. Private keys never
+    // leave this DO; only hashes in, signatures/verdicts out.
+    if (url.pathname === '/internal/sign-backup-archive') {
+      const body = await request.json().catch(() => null) as {
+        keyId?: unknown; exportedAt?: unknown; dbJsonHash?: unknown;
+        archiveManifestHash?: unknown; attachmentsHash?: unknown;
+      } | null;
+      const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v);
+      if (!body || !hex64(body.keyId) || !hex64(body.dbJsonHash)
+          || !hex64(body.archiveManifestHash) || !hex64(body.attachmentsHash)
+          || typeof body.exportedAt !== 'string'
+          || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(body.exportedAt)) {
+        return badRequest('Backup signing payload is invalid');
+      }
+      try {
+        const result = await signBackupArchiveDual(this.env, {
+          keyId: body.keyId as string,
+          exportedAt: body.exportedAt,
+          dbJsonHash: body.dbJsonHash as string,
+          archiveManifestHash: body.archiveManifestHash as string,
+          attachmentsHash: body.attachmentsHash as string,
+        });
+        return Response.json(result);
+      } catch (error) {
+        return badRequest(error instanceof Error ? error.message : 'Backup signing failed', 409);
+      }
+    }
+
+    if (url.pathname === '/internal/sign-remote-attachment-index') {
+      const body = await request.json().catch(() => null) as { canonicalPayload?: unknown } | null;
+      if (!body || typeof body.canonicalPayload !== 'string') {
+        return badRequest('Index signing payload is invalid');
+      }
+      try {
+        return Response.json(await signRemoteAttachmentIndex(this.env, body.canonicalPayload));
+      } catch (error) {
+        return badRequest(error instanceof Error ? error.message : 'Index signing failed', 409);
+      }
+    }
+
+    if (url.pathname === '/internal/verify-remote-attachment-index') {
+      const body = await request.json().catch(() => null) as {
+        canonicalPayload?: unknown; signature?: unknown;
+      } | null;
+      if (!body || typeof body.canonicalPayload !== 'string') {
+        return badRequest('Index verification payload is invalid');
+      }
+      const verified = await verifyRemoteAttachmentIndexSignature(
+        this.env, body.canonicalPayload,
+        body.signature as Parameters<typeof verifyRemoteAttachmentIndexSignature>[2]
+      ).catch(() => false);
+      return Response.json({ verified });
+    }
+
+    if (url.pathname === '/internal/verify-plaintext-restore-signature') {
+      const body = await request.json().catch(() => null) as {
+        signature?: unknown; manifestBase64Url?: unknown; dbJsonHash?: unknown;
+        attachmentEntries?: unknown; attachmentSizes?: unknown;
+      } | null;
+      if (!body || !body.signature || typeof body.signature !== 'object'
+          || typeof body.manifestBase64Url !== 'string'
+          || typeof body.dbJsonHash !== 'string'
+          || !Array.isArray(body.attachmentEntries)
+          || !body.attachmentSizes || typeof body.attachmentSizes !== 'object') {
+        return badRequest('Signature verification payload is invalid');
+      }
+      try {
+        await verifyPlaintextSignatureFromHashes(this.env, {
+          signature: body.signature as Parameters<typeof verifyPlaintextSignatureFromHashes>[1]['signature'],
+          manifestBytes: base64UrlToBytes(body.manifestBase64Url),
+          dbJsonHash: body.dbJsonHash,
+          attachmentEntries: body.attachmentEntries as Array<{ name: string; sha256Hex: string }>,
+          attachmentSizes: body.attachmentSizes as Record<string, number>,
+        });
+        return Response.json({ verified: true });
+      } catch (error) {
+        return Response.json({
+          verified: false,
+          error: error instanceof Error ? error.message : 'Backup signature verification failed',
+        });
+      }
+    }
+
+    if (url.pathname === '/internal/reset-backup-signer') {
+      // Signer reset generates both legs (SLH keygen alone can
+      // exceed the free-plan 10ms Worker CPU budget), so the
+      // keygen runs here; the handler already did admin + step-up
+      // verification, and the actor is re-checked here.
+      const body = await request.json().catch(() => null) as {
+        actorId?: unknown; pinPreviousSigner?: unknown;
+      } | null;
+      const actorId = typeof body?.actorId === 'string' ? body.actorId : '';
+      const actor = actorId
+        ? await new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY).getUserById(actorId)
+        : null;
+      if (!actor || actor.role !== 'admin' || actor.status !== 'active') {
+        return badRequest('Forbidden', 403);
+      }
+      try {
+        const result = await resetBackupSignerKey(this.env, actorId, {
+          pinPreviousSigner: body?.pinPreviousSigner === true,
+        });
+        return Response.json(result);
+      } catch (error) {
+        return badRequest(
+          error instanceof Error ? error.message : 'Backup signer key reset failed', 409);
+      }
     }
 
     if (url.pathname === '/internal/run-configured-backup') {

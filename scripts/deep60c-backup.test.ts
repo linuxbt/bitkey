@@ -213,8 +213,12 @@ test('3+4. restore clears trust anchors and quiesce survives a stale shadow leas
   const signer = f.sqlite.prepare('SELECT key_id, public_key FROM backup_signer_key').get() as any;
   assert.ok(signer?.key_id, 'export created a signer');
   await addTrustedBackupSignerKey(f.env, signer.key_id, signer.public_key);
+  const slhSigner = f.sqlite.prepare('SELECT key_id, public_key FROM backup_signer_slh_key').get() as any;
+  assert.ok(slhSigner?.key_id, 'export created the SLH leg');
+  await addTrustedBackupSignerKey(f.env, slhSigner.key_id, slhSigner.public_key);
   assert.equal(count(f.sqlite, 'backup_signer_key'), 1);
-  assert.equal(count(f.sqlite, 'backup_trusted_signer_keys'), 1);
+  assert.equal(count(f.sqlite, 'backup_signer_slh_key'), 1);
+  assert.equal(count(f.sqlite, 'backup_trusted_signer_keys'), 2);
   assert.ok(count(f.sqlite, 'backup_public_keys') >= 1);
 
   const result = await importBackupArchiveBytes(bytes, f.env, 'u1', true, async (event) => {
@@ -231,6 +235,7 @@ test('3+4. restore clears trust anchors and quiesce survives a stale shadow leas
   });
   assert.equal(result.result.imported.users, 1);
   assert.equal(count(f.sqlite, 'backup_signer_key'), 0, 'signer cleared by restore');
+  assert.equal(count(f.sqlite, 'backup_signer_slh_key'), 0, 'SLH signer cleared by restore');
   assert.equal(count(f.sqlite, 'backup_trusted_signer_keys'), 0, 'pinned signers cleared by restore');
   assert.equal(count(f.sqlite, 'backup_public_keys'), 0, 'recovery public keys cleared by restore');
   assert.equal(await isRestoreQuiesceActive(f.env.DB), false, 'quiesce released after restore');

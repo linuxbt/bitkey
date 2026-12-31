@@ -60,7 +60,7 @@ interface BackupCenterPageProps {
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
   onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
   onListPinnedBackupSignerKeys: () => Promise<BackupTrustedSignerKey[]>;
-  onPinBackupSignerKey: (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onPinBackupSignerKey: (legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string }, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRemovePinnedBackupSignerKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;

@@ -1,6 +1,6 @@
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { expand, extract } from '@noble/hashes/hkdf.js';
-import { sha256 } from '@noble/hashes/sha2.js';
+import { sha256, sha512 } from '@noble/hashes/sha2.js';
 
 /**
  * Hybrid KEM for Bitkey-owned surfaces (passkey vault-key unwrapping).
@@ -76,8 +76,12 @@ function lengthPrefixed(parts: Uint8Array[]): Uint8Array {
  * then HKDF-Expand with info binding label, ciphertexts, and recipient
  * public keys (all length-prefixed to avoid concatenation ambiguity).
  */
+export type HybridCombinerHash = 'sha256' | 'sha512';
+
 function hybridCombiner(args: {
   purpose: HybridKemPurpose;
+  /** sha512 = backup container v3 (64-byte output); default legacy. */
+  combinerHash?: HybridCombinerHash;
   mlkemSecret: Uint8Array;
   ecdhSecret: Uint8Array;
   mlkemCiphertext: Uint8Array;
@@ -85,14 +89,16 @@ function hybridCombiner(args: {
   mlkemPublicKey: Uint8Array;
   ecdhPublicKey: Uint8Array;
 }): Uint8Array {
-  const label = new TextEncoder().encode(`bitkey-hybrid-kem:v3:${args.purpose}:${HYBRID_KEM_LABEL}`);
+  const useSha512 = args.combinerHash === 'sha512';
+  const label = new TextEncoder().encode(
+    `bitkey-hybrid-kem:${useSha512 ? 'v4' : 'v3'}:${args.purpose}:${HYBRID_KEM_LABEL}`);
   // ikm carries both component secrets and prk is key-equivalent: wipe
   // both once the combined secret is expanded. The component secrets
   // themselves are wiped by the encapsulate/decapsulate callers.
   const ikm = lengthPrefixed([args.mlkemSecret, args.ecdhSecret]);
   let prk: Uint8Array | undefined;
   try {
-    prk = extract(sha256, ikm, label);
+    prk = extract(useSha512 ? sha512 : sha256, ikm, label);
     const info = lengthPrefixed([
       label,
       args.mlkemCiphertext,
@@ -100,7 +106,7 @@ function hybridCombiner(args: {
       args.mlkemPublicKey,
       args.ecdhPublicKey,
     ]);
-    return expand(sha256, prk, info, 32);
+    return expand(useSha512 ? sha512 : sha256, prk, info, useSha512 ? 64 : 32);
   } finally {
     ikm.fill(0);
     prk?.fill(0);
@@ -163,7 +169,8 @@ export async function generateHybridKeyPair(): Promise<HybridKemKeyPair> {
 export async function hybridEncapsulate(
   mlkemPublicKey: Uint8Array,
   ecdhPublicKey: Uint8Array,
-  purpose: HybridKemPurpose
+  purpose: HybridKemPurpose,
+  combinerHash: HybridCombinerHash = 'sha256'
 ): Promise<HybridKemResult> {
   // deep1440: exact field lengths before any KEM work.
   if (mlkemPublicKey.length !== 1568 || ecdhPublicKey.length !== P384_SPKI_BYTES) {
@@ -183,6 +190,7 @@ export async function hybridEncapsulate(
 
     const sharedSecret = hybridCombiner({
       purpose,
+      combinerHash,
       mlkemSecret,
       ecdhSecret,
       mlkemCiphertext,
@@ -204,7 +212,8 @@ export async function hybridDecapsulate(
   input: HybridKemDecapsulateInput,
   mlkemSecretKey: Uint8Array,
   ecdhPrivateKey: Uint8Array,
-  purpose: HybridKemPurpose
+  purpose: HybridKemPurpose,
+  combinerHash: HybridCombinerHash = 'sha256'
 ): Promise<Uint8Array> {
   if (input.mlkemCiphertext.length !== 1568
     || input.ecdhCiphertext.length !== P384_SPKI_BYTES
@@ -223,6 +232,7 @@ export async function hybridDecapsulate(
 
     return hybridCombiner({
       purpose,
+      combinerHash,
       mlkemSecret,
       ecdhSecret,
       mlkemCiphertext: input.mlkemCiphertext,

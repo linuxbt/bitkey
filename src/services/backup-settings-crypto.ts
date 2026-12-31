@@ -2,10 +2,12 @@ import type { Env } from '../types';
 import { isLowEntropyServerKey, serverSecretsShareBytes } from '../config/known-dummy-secrets';
 
 // CONTRACT:
-// Backup settings contain provider credentials. They are stored as a v3
+// Backup settings contain provider credentials. They are stored as a v4
 // envelope with a single runtime layer: AES-GCM under the independent
-// BACKUP_SETTINGS_ENCRYPTION_KEY. Only legacy v2 reads derive a key from
-// JWT_SECRET; the next successful read rewrites them as v3.
+// BACKUP_SETTINGS_ENCRYPTION_KEY, AAD-bound to the backup-settings
+// context so the envelope cannot be transplanted into another config
+// slot. Legacy v3 (no AAD) and v2 (JWT_SECRET-derived) envelopes still
+// read; the next successful read rewrites them as v4.
 //
 // There is deliberately no portable/recovery layer: settings are not exported
 // in instance backups, and losing BACKUP_SETTINGS_ENCRYPTION_KEY means the
@@ -28,7 +30,7 @@ export interface BackupSettingsRuntimeEnvelope {
 }
 
 export interface BackupSettingsEnvelope {
-  version: 2 | 3;
+  version: 2 | 3 | 4;
   runtime: BackupSettingsRuntimeEnvelope;
   /** True when a pre-removal envelope still carries the legacy portable field. */
   hasLegacyPortableField: boolean;
@@ -114,11 +116,13 @@ function settingsKey(env: Env, purpose: 'encrypt' | 'decrypt'): Promise<CryptoKe
   return crypto.subtle.importKey('raw', base64ToBytes(encoded), AES_GCM_ALGORITHM, false, ['encrypt', 'decrypt']);
 }
 
+const SETTINGS_AAD = new TextEncoder().encode('bitkey.backup-settings.v4');
+
 async function encryptAesGcm(plaintext: Uint8Array, key: CryptoKey): Promise<{ iv: Uint8Array; ciphertext: Uint8Array }> {
   const iv = crypto.getRandomValues(new Uint8Array(AES_GCM_IV_BYTES));
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: AES_GCM_ALGORITHM, iv },
+      { name: AES_GCM_ALGORITHM, iv, additionalData: SETTINGS_AAD },
       key,
       plaintext
     )
@@ -126,10 +130,14 @@ async function encryptAesGcm(plaintext: Uint8Array, key: CryptoKey): Promise<{ i
   return { iv, ciphertext };
 }
 
-async function decryptAesGcm(ciphertext: Uint8Array, iv: Uint8Array, key: CryptoKey): Promise<Uint8Array> {
+async function decryptAesGcm(
+  ciphertext: Uint8Array, iv: Uint8Array, key: CryptoKey, withAad: boolean,
+): Promise<Uint8Array> {
   return new Uint8Array(
     await crypto.subtle.decrypt(
-      { name: AES_GCM_ALGORITHM, iv },
+      withAad
+        ? { name: AES_GCM_ALGORITHM, iv, additionalData: SETTINGS_AAD }
+        : { name: AES_GCM_ALGORITHM, iv },
       key,
       ciphertext
     )
@@ -144,7 +152,7 @@ export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsE
     if (!(isPlainObject(parsed.runtime) && 'ciphertext' in parsed.runtime) &&
         (parsed.version === undefined || parsed.version === 1) &&
         (Array.isArray(parsed.destinations) || isPlainObject(parsed.destination))) return null;
-    if (parsed.version !== 2 && parsed.version !== 3) throw new Error();
+    if (parsed.version !== 2 && parsed.version !== 3 && parsed.version !== 4) throw new Error();
     // deep840: strict envelope — no unknown fields beyond the legacy
     // portable marker, canonical base64, exact IV, bounded ciphertext.
     for (const key of Object.keys(parsed)) {
@@ -178,7 +186,7 @@ export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsE
 export async function encryptBackupSettingsEnvelope(plaintext: string, env: Env): Promise<string> {
   const runtime = await encryptAesGcm(new TextEncoder().encode(plaintext), await settingsKey(env, 'encrypt'));
   return JSON.stringify({
-    version: 3,
+    version: 4,
     runtime: { iv: bytesToBase64(runtime.iv), ciphertext: bytesToBase64(runtime.ciphertext) },
   });
 }
@@ -195,7 +203,8 @@ export async function decryptBackupSettingsRuntime(raw: string, env: Env): Promi
   const plaintext = await decryptAesGcm(
     base64ToBytes(envelope.runtime.ciphertext),
     base64ToBytes(envelope.runtime.iv),
-    runtimeKey
+    runtimeKey,
+    envelope.version === 4
   );
   return new TextDecoder().decode(plaintext);
 }

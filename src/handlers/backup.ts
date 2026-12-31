@@ -382,7 +382,7 @@ interface RemoteAttachmentIndexPayload {
    * existed; an unsigned or badly-signed index is never trusted for
    * sync-skip or pruning decisions.
    */
-  signature?: { signerKeyId: string; signedAt: string; signature: string };
+  signature?: { signerKeyId: string; signedAt: string; signature: string; slhSignerKeyId?: string; slhSignature?: string };
   /**
    * Attachment blob names referenced by each uploaded archive, keyed by
    * archive file name. Retention pruning uses this to tell orphaned
@@ -649,6 +649,10 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
       signerKeyId: rawSignature.signerKeyId,
       signedAt: rawSignature.signedAt,
       signature: rawSignature.signature,
+      ...(typeof rawSignature.slhSignerKeyId === 'string'
+        ? { slhSignerKeyId: rawSignature.slhSignerKeyId } : {}),
+      ...(typeof rawSignature.slhSignature === 'string'
+        ? { slhSignature: rawSignature.slhSignature } : {}),
     }
     : undefined;
   return {
@@ -720,10 +724,68 @@ async function expectedIndexBinding(env: Env, destinationIdentity?: string): Pro
   return remoteAttachmentIndexDestinationBinding(env, destinationIdentity || '');
 }
 
+/**
+ * Dual-signature CPU delegation (slh-dual): SLH-DSA signing costs
+ * ~250ms CPU and dual verification ~10ms — both over the free-plan
+ * ordinary-Worker 10ms budget, trivial inside the DO (30s/request).
+ * Worker-context callers delegate to the BackupTransferRunner DO;
+ * callers already inside that DO pass inDurableObject and run
+ * inline (delegating to the same DO instance would self-deadlock).
+ * Test fixtures without a DO binding run inline (Node has no CPU
+ * budget); production wrangler config always binds the DO.
+ */
+function backupSignerStub(env: Env) {
+  const ns = (env as Env & { BACKUP_TRANSFER_RUNNER?: DurableObjectNamespace })
+    .BACKUP_TRANSFER_RUNNER;
+  if (!ns || typeof ns.get !== 'function' || typeof ns.idFromName !== 'function') return null;
+  return ns.get(ns.idFromName('configured-backup-runner'));
+}
+
+async function signRemoteAttachmentIndexDelegated(
+  env: Env, canonicalPayload: string, inDurableObject: boolean
+) {
+  const stub = inDurableObject ? null : backupSignerStub(env);
+  if (!stub) {
+    const { signRemoteAttachmentIndex } = await import('../services/backup-v4');
+    return signRemoteAttachmentIndex(env, canonicalPayload);
+  }
+  const response = await stub.fetch('https://backup-transfer/internal/sign-remote-attachment-index', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({ canonicalPayload }),
+  });
+  const payload = await response.json().catch(() => null) as
+    { signerKeyId?: string; error?: string } | null;
+  if (!response.ok || !payload?.signerKeyId) {
+    throw new Error(payload?.error || `Index signing failed in Durable Object: ${response.status}`);
+  }
+  return payload as Awaited<ReturnType<typeof import('../services/backup-v4').signRemoteAttachmentIndex>>;
+}
+
+async function verifyRemoteAttachmentIndexDelegated(
+  env: Env, canonicalPayload: string, signature: unknown, inDurableObject: boolean
+): Promise<boolean> {
+  const stub = inDurableObject ? null : backupSignerStub(env);
+  if (!stub) {
+    const { verifyRemoteAttachmentIndexSignature } = await import('../services/backup-v4');
+    return verifyRemoteAttachmentIndexSignature(
+      env, canonicalPayload,
+      signature as Parameters<typeof verifyRemoteAttachmentIndexSignature>[2]);
+  }
+  const response = await stub.fetch('https://backup-transfer/internal/verify-remote-attachment-index', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({ canonicalPayload, signature }),
+  });
+  const payload = await response.json().catch(() => null) as { verified?: boolean } | null;
+  return response.ok && payload?.verified === true;
+}
+
 export async function loadRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
   env?: Env,
-  destinationIdentity?: string
+  destinationIdentity?: string,
+  options: { inDurableObject?: boolean } = {}
 ): Promise<RemoteAttachmentIndex> {
   let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
   try {
@@ -782,9 +844,9 @@ export async function loadRemoteAttachmentIndex(
   }
   const { index, signature } = parseRemoteAttachmentIndex(file.bytes);
   if (env && signature) {
-    const { verifyRemoteAttachmentIndexSignature } = await import('../services/backup-v4');
-    index.authenticated = await verifyRemoteAttachmentIndexSignature(
-      env, canonicalRemoteAttachmentIndex(index), signature
+    index.authenticated = await verifyRemoteAttachmentIndexDelegated(
+      env, canonicalRemoteAttachmentIndex(index), signature,
+      options.inDurableObject === true
     ).catch(() => false);
     if (index.authenticated) {
       // Destination binding + anti-rollback (deep360 #3): a validly
@@ -821,7 +883,8 @@ export async function saveRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
   index: RemoteAttachmentIndex,
   env: Env,
-  destinationIdentity?: string
+  destinationIdentity?: string,
+  options: { inDurableObject?: boolean } = {}
 ): Promise<void> {
   index.archiveRegisteredAt = index.archiveRegisteredAt || new Map();
   index.rebuildFailures = index.rebuildFailures || new Map();
@@ -928,8 +991,8 @@ export async function saveRemoteAttachmentIndex(
   index.generation = state
     ? Math.max(currentGeneration, state.generation) + 1
     : Math.max(currentGeneration, Date.now()) + 1;
-  const { signRemoteAttachmentIndex } = await import('../services/backup-v4');
-  const signature = await signRemoteAttachmentIndex(env, canonicalRemoteAttachmentIndex(index));
+  const signature = await signRemoteAttachmentIndexDelegated(
+    env, canonicalRemoteAttachmentIndex(index), options.inDurableObject === true);
   const payload: RemoteAttachmentIndexPayload = {
     version: 1,
     destinationBinding: index.destinationBinding,
@@ -1357,6 +1420,7 @@ export interface BackupRunFencing {
   trigger: 'manual' | 'scheduled';
   archiveKeyId: string;
   signerKeyId: string;
+  slhSignerKeyId?: string;
 }
 
 /**
@@ -1391,6 +1455,7 @@ export async function assertBackupRunStillValid(
   // write and prune delete, so it must not re-run table-ensure DDL.
   let activeKeyId: string | null = null;
   let signerKeyId: string | null = null;
+  let slhSignerKeyId: string | null = null;
   try {
     const keyRow = await env.DB.prepare(
       "SELECT key_id FROM backup_public_keys WHERE status = 'active' LIMIT 1"
@@ -1400,19 +1465,30 @@ export async function assertBackupRunStillValid(
       'SELECT key_id FROM backup_signer_key WHERE singleton = 1'
     ).first<{ key_id: string }>();
     signerKeyId = signerRow?.key_id || null;
+    const slhRow = await env.DB.prepare(
+      'SELECT key_id FROM backup_signer_slh_key WHERE singleton = 1'
+    ).first<{ key_id: string }>().catch(() => null);
+    slhSignerKeyId = slhRow?.key_id || null;
   } catch {
-    const { getActiveBackupPublicKey, readExistingSignerPublicKey } =
+    const { getActiveBackupPublicKey, readExistingSignerPublicKey, readExistingSlhSignerPublicKey } =
       await import('../services/backup-v4');
     activeKeyId = (await getActiveBackupPublicKey(env))?.keyId || null;
     signerKeyId = (await readExistingSignerPublicKey(env))?.keyId || null;
+    slhSignerKeyId = (await readExistingSlhSignerPublicKey(env))?.keyId || null;
   }
   if (!activeKeyId || activeKeyId !== fencing.archiveKeyId) {
     throw new BackupRunInvalidatedError(`Active backup recovery key was retired or replaced during the run; aborting before ${phase}`);
   }
-  if (signerKeyId !== fencing.signerKeyId) {
+  const signerChanged = signerKeyId !== fencing.signerKeyId
+    || (fencing.slhSignerKeyId !== undefined && slhSignerKeyId !== fencing.slhSignerKeyId);
+  if (signerChanged) {
     const { listTrustedBackupSignerKeys } = await import('../services/backup-v4');
     const pinned = await listTrustedBackupSignerKeys(env).catch(() => []);
-    if (!pinned.some((key) => key.keyId === fencing.signerKeyId)) {
+    const pinnedIds = new Set(pinned.map((key) => key.keyId.toLowerCase()));
+    const archiveLegsPinned = pinnedIds.has(fencing.signerKeyId.toLowerCase())
+      && (fencing.slhSignerKeyId === undefined
+        || pinnedIds.has(fencing.slhSignerKeyId.toLowerCase()));
+    if (!archiveLegsPinned) {
       throw new BackupRunInvalidatedError(`Backup signer key was reset during the run; aborting before ${phase}`);
     }
   }
@@ -1617,6 +1693,7 @@ export async function executeConfiguredBackup(
       trigger,
       archiveKeyId: archive.keyId,
       signerKeyId: archive.signerKeyId,
+      slhSignerKeyId: archive.slhSignerKeyId,
     };
     const assertRunStillValid = (phase: string) =>
       assertBackupRunStillValid(env, storage, fencing, phase);
@@ -1650,7 +1727,7 @@ export async function executeConfiguredBackup(
     let remoteAttachmentIndexError: string | null = null;
     try {
       await touchLease();
-      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env, backupDestinationBindingIdentity(destination));
+      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env, backupDestinationBindingIdentity(destination), { inDurableObject: true });
       if (remoteAttachmentIndex.authenticated) {
         remoteAttachmentIndexTrusted = true;
       } else {
@@ -1826,7 +1903,7 @@ export async function executeConfiguredBackup(
       await assertRunStillValid('attachment index persist');
       try {
         await touchLease();
-        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));
+        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination), { inDurableObject: true });
         indexPersisted = true;
       } catch (error) {
         indexSaveError = `Remote attachment index could not be saved; orphan blob cleanup skipped: ${
@@ -1921,7 +1998,7 @@ export async function executeConfiguredBackup(
             unregisterPrunedArchives(remoteAttachmentIndex, deduped, result);
             await touchLease();
             await assertRunStillValid('attachment index persist after pruning');
-            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));
+            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination), { inDurableObject: true });
           },
         }
       );
@@ -2484,8 +2561,42 @@ export async function verifyRemoteBackupArchiveSignature(
           attachmentNames.map((name) => [name, MAX_BACKUP_ARCHIVE_BYTES])),
       })
       : files;
-    const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
-    await assertPlaintextRestoreSignature(env, verifyFiles);
+    // Dual verification (~10ms CPU) is delegated to the DO on the
+    // free plan; only hashes cross, never archive bytes. Fixtures
+    // without a DO binding verify inline.
+    const stub = backupSignerStub(env);
+    if (stub) {
+      const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
+      const attachmentEntries = [];
+      const attachmentSizes: Record<string, number> = {};
+      for (const name of attachmentNames) {
+        const entryBytes = verifyFiles[name];
+        if (!entryBytes) continue;
+        attachmentEntries.push({ name, sha256Hex: await sha256HexOfBytes(entryBytes) });
+        attachmentSizes[name] = entryBytes.byteLength;
+      }
+      const { bytesToBase64Url } = await import('../crypto/backup-v4/base64');
+      const response = await stub.fetch(
+        'https://backup-transfer/internal/verify-plaintext-restore-signature', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            signature,
+            manifestBase64Url: bytesToBase64Url(files['manifest.json']),
+            dbJsonHash: signedDbJsonHash,
+            attachmentEntries,
+            attachmentSizes,
+          }),
+        });
+      const payload = await response.json().catch(() => null) as
+        { verified?: boolean; error?: string } | null;
+      if (!response.ok || payload?.verified !== true) {
+        throw new Error(payload?.error || 'Backup signature verification failed');
+      }
+    } else {
+      const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
+      await assertPlaintextRestoreSignature(env, verifyFiles);
+    }
     return { signatureVerified: true, warning: null, hasInner };
   } catch (error) {
     return fail(error instanceof Error && error.message
@@ -4053,6 +4164,8 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       archive = await buildBackupArchive(env, new Date(), {
         includeAttachments: body?.includeAttachments === true,
         progress,
+        // SLH-DSA signing runs in the DO (free-plan CPU budget).
+        signInDurableObject: true,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Backup export failed';
@@ -4082,7 +4195,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
     // signed. Withhold and ask for a retry; an archive whose signer
     // is pinned stays deliverable after a signer reset.
     try {
-      const { getActiveBackupPublicKey, listTrustedBackupSignerKeys, readExistingSignerPublicKey } =
+      const { getActiveBackupPublicKey, listTrustedBackupSignerKeys, readExistingSignerPublicKey, readExistingSlhSignerPublicKey } =
         await import('../services/backup-v4');
       const activeNow = await getActiveBackupPublicKey(env);
       if (!activeNow || activeNow.keyId !== archive.keyId) {
@@ -4091,15 +4204,20 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
           stepUpResult);
       }
       const signerNow = await readExistingSignerPublicKey(env);
-      if (signerNow?.keyId !== archive.signerKeyId) {
+      const slhSignerNow = await readExistingSlhSignerPublicKey(env);
+      if (signerNow?.keyId !== archive.signerKeyId
+          || slhSignerNow?.keyId !== archive.slhSignerKeyId) {
         const pinned = await listTrustedBackupSignerKeys(env);
-        if (!pinned.some((key) => key.keyId.toLowerCase() === archive.signerKeyId.toLowerCase())) {
+        const pinnedIds = new Set(pinned.map((key) => key.keyId.toLowerCase()));
+        if (!pinnedIds.has(archive.signerKeyId.toLowerCase())
+            || !pinnedIds.has(archive.slhSignerKeyId.toLowerCase())) {
           return attachRotatedRecoveryCode(errorResponse(
             'Backup signer key was reset during the export and the archive signer is not pinned; retry the export', 409),
             stepUpResult);
         }
       }
-      const signerPinError = await backupSignerPinGateError(env, archive.signerKeyId);
+      const signerPinError = await backupSignerPinGateError(
+        env, archive.signerKeyId, archive.slhSignerKeyId);
       if (signerPinError) {
         return attachRotatedRecoveryCode(errorResponse(
           `${signerPinError}; retry the export`, 409), stepUpResult);
@@ -4571,10 +4689,31 @@ export async function handleResetBackupSignerKey(request: Request, env: Env, act
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   try {
-    const { resetBackupSignerKey } = await import('../services/backup-v4');
-    const result = await resetBackupSignerKey(env, actorUser.id, {
-      pinPreviousSigner: body?.pinPreviousSigner === true,
-    });
+    // Keygen for both legs runs in the DO (free-plan Worker CPU
+    // budget); fixtures without a DO binding run inline.
+    const stub = backupSignerStub(env);
+    let result: Awaited<ReturnType<typeof import('../services/backup-v4').resetBackupSignerKey>>;
+    if (stub) {
+      const response = await stub.fetch('https://backup-transfer/internal/reset-backup-signer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          actorId: actorUser.id,
+          pinPreviousSigner: body?.pinPreviousSigner === true,
+        }),
+      });
+      const payload = await response.json().catch(() => null) as
+        (typeof result & { error?: string }) | null;
+      if (!response.ok || !payload?.keyId) {
+        throw new Error(payload?.error || `Backup signer key reset failed in Durable Object: ${response.status}`);
+      }
+      result = payload;
+    } else {
+      const { resetBackupSignerKey } = await import('../services/backup-v4');
+      result = await resetBackupSignerKey(env, actorUser.id, {
+        pinPreviousSigner: body?.pinPreviousSigner === true,
+      });
+    }
     // deep19440: operation already committed; audit best-effort.
     await writeAuditBestEffort('Backup signer key reset', () => writeAuditEvent(
       new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
@@ -4761,7 +4900,11 @@ export async function handleListTrustedBackupSignerKeys(request: Request, env: E
 
 export async function handleAddTrustedBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
-  let body: { keyId?: unknown; publicKey?: unknown; masterPasswordHash?: string; userVerificationToken?: string };
+  let body: {
+    keyId?: unknown; publicKey?: unknown;
+    slhKeyId?: unknown; slhPublicKey?: unknown;
+    masterPasswordHash?: string; userVerificationToken?: string;
+  };
   try {
     const parsed = await request.json();
     body = parsed && typeof parsed === 'object' ? parsed : {};
@@ -4769,14 +4912,21 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
     return errorResponse('Invalid JSON body', 400);
   }
   // Pure payload validation (format + fingerprint binding) before
-  // any proof is consumed; the write path re-validates.
+  // any proof is consumed; the write path re-validates. The SLH-DSA
+  // leg (dual signature) pins in the same request/step-up.
   const keyId = String(body?.keyId || '').trim();
-  if (String(body?.publicKey || '').length > 8192) {
+  const slhKeyId = String(body?.slhKeyId || '').trim();
+  const hasSlhLeg = !!(slhKeyId || String(body?.slhPublicKey || '').trim());
+  if (String(body?.publicKey || '').length > 8192
+      || String(body?.slhPublicKey || '').length > 8192) {
     return errorResponse('Signer public key is too large', 400);
   }
   try {
     const { validateTrustedBackupSignerPin } = await import('../services/backup-v4');
     await validateTrustedBackupSignerPin(keyId, String(body?.publicKey || ''));
+    if (hasSlhLeg) {
+      await validateTrustedBackupSignerPin(slhKeyId, String(body?.slhPublicKey || ''));
+    }
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Signer pin is invalid', 400);
   }
@@ -4786,6 +4936,9 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   try {
     const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
     await addTrustedBackupSignerKey(env, keyId, String(body?.publicKey || ''));
+    if (hasSlhLeg) {
+      await addTrustedBackupSignerKey(env, slhKeyId, String(body?.slhPublicKey || ''));
+    }
     // deep19440: operation already committed; audit best-effort.
     await writeAuditBestEffort('Trusted signer key addition', () => writeAuditEvent(
       new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
@@ -4798,7 +4951,7 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
         metadata: { keyId },
       }));
     return attachRotatedRecoveryCode(
-      jsonResponse({ object: 'backup-trusted-signer-key', keyId }), stepUpResult);
+      jsonResponse({ object: 'backup-trusted-signer-key', keyId, ...(hasSlhLeg ? { slhKeyId } : {}) }), stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Trusted signer key registration failed';
     if (message.includes('UNIQUE constraint failed')) {

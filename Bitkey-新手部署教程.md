@@ -379,13 +379,18 @@ preview_urls = false
 
 上传恢复包 ZIP 时，服务端也会再次校验 `signature.json`。信任语义是 OR、且 pin 优先：只要固定了签名公钥，任一 pinned 公钥验签通过即充分，本实例自己的 signer 不再参与校验——新实例即使已生成自己的 signer，也能恢复由 pinned 公钥签署的旧档；pin 存在期间，Cloudflare 侧 signer 被替换也不能为伪造归档背书。没有 pin 时，归档必须通过本实例 signer 的验签。未签名或被篡改的归档会在写入任何数据之前被拒绝。
 
-**说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json`（ML-DSA-87）验签：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
+**说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json` 双签验签（ML-DSA-87 + SLH-DSA-SHA2-256f，见下）：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
+
+**双签（ML-DSA-87 + SLH-DSA-SHA2-256f）**：新备份由两把独立签名钥匙共同签名——原有的 ML-DSA-87 加一把哈希型 SLH-DSA-SHA2-256f（不同算法族，一族被攻破也伪造不了备份）。两个签名都必须验过，缺任一腿或任一腿被篡改的归档一律拒绝。SLH-DSA 钥匙在升级后第一次备份时自动生成，无需手动重置、不加新设置。导出的签名公钥文件现在同时带两腿（`keyId`/`publicKey` 加 `slhKeyId`/`slhPublicKey`）；面板固定时一次固定两腿，恢复 CLI 解新归档需要这份双腿文件（升级后重新导出一次）。**存量单签旧备份照常可恢复**，用旧签名文件即可。若升级前已固定 ML-DSA 腿，第一次双签备份会要求先把新的 SLH-DSA 腿也固定（导出+固定一次）才继续——这是为了避免产出在“只认 pin”验签下永远恢复不了的归档。回滚到旧代码后，新双签备份在旧代码上不可读（fail-closed）；旧备份各处都可读。重置签名钥匙会同时轮换两腿。
+
+**备份密钥派生（HKDF-SHA512）与封存上下文绑定**：新备份容器（formatVersion 3，套件 `ML-KEM-1024+P-384+XAES-256-GCM+HKDF-SHA512`）全部密钥改用 HKDF-SHA512 派生；存量 HKDF-SHA256 备份照常恢复，把容器冒充另一格式会被拒绝。回滚旧代码后新容器在旧代码上不可读。服务端封存（签名私钥、备份设置）另加 AAD 上下文绑定，下次读写时懒迁移——无需任何操作、不改设置。P-384 是混合 KEM 的经典半边，按 NIST 过渡时间表将在计划禁用（2032 年底后）之前迁移——带版本号的套件标识正是为这次升级预留的。
+
 
 固定公钥的语义（OR）：有 pin 时任一 pinned 公钥验签通过即充分、无需本实例 signer 参与；无 pin 时必须由本实例 signer 验签通过。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的 pinned 公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
 
 **固定签名公钥（推荐），在网页 UI 完成**：打开**管理设置 → 备份中心 → 备份签名密钥**。可以直接在该面板导出签名公钥后点**固定刚导出的公钥**，也可以把离线保存的 `backup-signer-public.json` 内容粘贴到固定框，点**固定签名公钥**。输入主密码（开启 2FA 时再加 step-up 验证码）确认。已固定的公钥列在同一面板，**移除固定**经同样验证后删除。请固定首次配置备份时离线保存的那一份，不要用还原当天从可能已失陷的服务器现下载的。等效管理 API 是 `POST /api/admin/backup/trusted-signer-keys`（`{ keyId, publicKey, masterPasswordHash }`）；UI 是受支持的路径，无需自己处理访问令牌或主密码哈希。
 
-`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码（开启 2FA 时再加 step-up 验证码）或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-87 公钥（base64url，2592 字节）；其他 ML-DSA 参数集（44/65）一律拒绝，无兼容模式。
+`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码（开启 2FA 时再加 step-up 验证码）或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-87 公钥（base64url，2592 字节），`slhPublicKey`（如提供）必须是合法的 SLH-DSA-SHA2-256f 公钥（base64url，64 字节）；其他参数集一律拒绝，无兼容模式。固定接口 `POST /api/admin/backup/trusted-signer-keys` 可在同一次请求带 `slhKeyId`/`slhPublicKey` 一并固定第二腿。
 
 #### 行为说明（近期加固）
 
@@ -836,3 +841,11 @@ id = "替换为你现有KV命名空间的真实ID"
 - R2 定价：<https://developers.cloudflare.com/r2/pricing/>
 - KV 限制：<https://developers.cloudflare.com/kv/platform/limits/>
 - Bitwarden 自托管客户端连接：<https://bitwarden.com/help/change-client-environment/>
+
+## 轮换保险库加密钥匙（仅紧急时）
+
+设置 → 主密码 →「轮换保险库加密钥匙」会在浏览器内生成全新保险库
+（user）钥匙并全量重加密，然后原子提交。仅在怀疑钥匙泄露时使用，
+平时不要轮换。轮换后所有设备须重新登录，生物识别/Passkey 解锁与
+设备信任须重建，离线缓存作废，且**旧备份作废**：恢复旧备份会带回
+旧钥匙，轮换后请删除旧备份并立即重新备份。

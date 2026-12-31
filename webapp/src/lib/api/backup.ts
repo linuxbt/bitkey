@@ -417,9 +417,20 @@ export async function exportBackupPublicKey(
 export interface BackupSignerPublicKeyResponse {
   object: 'backup-signer-key';
   keyId: string;
-  /** base64url ML-DSA public key (44/65/87), pinned locally for restore verification. */
+  /** base64url ML-DSA-87 public key, pinned locally for restore verification. */
   publicKey: string;
   alg?: string;
+  /** SLH-DSA leg of the dual backup signature (null until first dual backup). */
+  slhKeyId?: string | null;
+  slhPublicKey?: string | null;
+  slhAlg?: string;
+}
+
+export interface BackupSignerPinLegs {
+  keyId: string;
+  publicKey: string;
+  slhKeyId?: string;
+  slhPublicKey?: string;
 }
 
 export async function exportBackupSignerPublicKey(
@@ -446,6 +457,12 @@ export interface BackupSignerResetResponse {
   previousKeyId: string | null;
   previousPublicKey: string | null;
   pinnedPreviousSigner: boolean;
+  slhKeyId?: string;
+  slhPublicKey?: string;
+  slhAlg?: string;
+  previousSlhKeyId?: string | null;
+  previousSlhPublicKey?: string | null;
+  pinnedPreviousSlhSigner?: boolean;
 }
 
 /**
@@ -483,14 +500,13 @@ export async function listTrustedBackupSignerKeys(
 
 export async function addTrustedBackupSignerKey(
   authedFetch: AuthedFetch,
-  keyId: string,
-  publicKey: string,
+  legs: BackupSignerPinLegs,
   verification: BackupUserVerificationPayload = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ keyId, publicKey, ...verification }),
+    body: JSON.stringify({ ...legs, ...verification }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_signer_key_pin_failed')));
 }

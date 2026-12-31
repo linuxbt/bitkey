@@ -342,7 +342,7 @@ test('real recovery CLI: keygen -> register -> backup -> CLI decrypt outer -> re
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { keygen, decryptBackupArchive } = await import('./bitkey-recovery');
-  const { ensureBackupSignerKey, getActiveBackupPublicKey, retireBackupPublicKey } = await import('../src/services/backup-v4');
+  const { getActiveBackupPublicKey, getBackupSignerPublicKeyExport, retireBackupPublicKey } = await import('../src/services/backup-v4');
   const f = await fixture(ctx, 5);
   f.env.BACKUP_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const dir = mkdtempSync(join(tmpdir(), 'bitkey-cli-e2e-'));
@@ -352,12 +352,9 @@ test('real recovery CLI: keygen -> register -> backup -> CLI decrypt outer -> re
   const existing = await getActiveBackupPublicKey(f.env);
   if (existing) await retireBackupPublicKey(f.env, existing.keyId, 'admin');
   await registerBackupPublicKey(f.env, generated.publicKeyJson, 'admin');
-  const signer = await ensureBackupSignerKey(f.env);
-  const signerKeyJson = JSON.stringify({
-    keyId: signer.keyId,
-    publicKey: Buffer.from(signer.publicKey).toString('base64url'),
-  });
   const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: false });
+  // Dual-signed archive: signer file carries both legs.
+  const signerKeyJson = JSON.stringify(await getBackupSignerPublicKeyExport(f.env));
   const recoveryFile = readFileSync(join(dir, 'backup-private.bitkey'), 'utf8');
 
   // Wrong passphrase refused.

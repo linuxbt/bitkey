@@ -1116,7 +1116,7 @@ export async function handleGetKeys(request: Request, env: Env, userId: string):
  * flagged in the audit event (`stale_wrapping_clear_failed`) so the
  * residue is visible and can be revoked manually.
  */
-async function clearStaleKeyWrappings(
+export async function clearStaleKeyWrappings(
   storage: StorageService,
   userId: string
 ): Promise<{ devicesCleared: number; passkeysCleared: number; residue: number }> {

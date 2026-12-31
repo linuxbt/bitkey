@@ -51,7 +51,7 @@ Instance backups now use **ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM** end-t
 
 **Before deploying**, register a backup public key. Until one is active, exports fail with `No active backup public key`. See [backup recovery keys](#backup-recovery-keys).
 
-- The archive is still a ZIP with `manifest.json`, `db.enc` and attachment blobs. `db.enc` is now a V4 container: a fixed header, an authenticated manifest encrypted under an HKDF-SHA256-derived key, and XAES-256-GCM chunks.
+- The archive is still a ZIP with `manifest.json`, `db.enc` and attachment blobs. `db.enc` is now a V4 container: a fixed header, an authenticated manifest encrypted under an HKDF-SHA512-derived key (container formatVersion 3; legacy HKDF-SHA256 containers still decrypt), and XAES-256-GCM chunks.
 - The manifest is bound to the archive's readable `manifest.json` hash, so swapping the encrypted payload between archives is rejected on decrypt.
 - The server cannot restore an encrypted V4 archive. Decrypt it locally with the recovery CLI, then import the resulting plaintext archive. The recovery private key and passphrase never leave your device; the Worker only accepts the resulting plaintext archive.
 - Old symmetric backups cannot be decrypted by this version. Restore them with the matching older release first if you still need them.
@@ -293,7 +293,7 @@ The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS
 
 Backup V4 encrypts to a hybrid ML-KEM-1024 + P-384 recipient key. Generate the key pair once, import the public key into Bitkey, and keep the recovery file offline. Pure ML-KEM backup keys and archives are not accepted.
 
-Bitkey's own crypto surfaces use only the highest NIST category: ML-KEM-1024 (hybrid with P-384) + ML-DSA-87. There is no downgrade configuration; backup signatures declaring any other algorithm are rejected. Bitwarden's official client protocol (RSA account keys, COSE ML-DSA-44 account signatures) is defined by the clients and is a separate surface.
+Bitkey's own crypto surfaces use only the highest NIST category: ML-KEM-1024 (hybrid with P-384) + ML-DSA-87, and backup archives are dual-signed ML-DSA-87 + SLH-DSA-SHA2-256f (both legs must verify; legacy single-signed archives still restore). There is no downgrade configuration; backup signatures declaring any other algorithm are rejected. Bitwarden's official client protocol (RSA account keys, COSE ML-DSA-44 account signatures) is defined by the clients and is a separate surface.
 
 **Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then re-select the downloaded `backup-private-<first-8-of-keyId>.json` file in the panel, re-enter the recovery passphrase (registration is gated on this read-back check and the proof-of-possession challenge is answered from the re-selected file), and confirm with your master password. There is no paste-a-public-key registration path. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
 
@@ -324,7 +324,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 
 **Restore a downloaded V4 archive:**
 
-First export the backup signer public key. Every V4 archive is signed with ML-DSA-87, and the recovery CLI refuses to decrypt one without the pinned signer key:
+First export the backup signer public key. Every new V4 archive is dual-signed with ML-DSA-87 + SLH-DSA-SHA2-256f, and the recovery CLI refuses to decrypt one without the pinned signer key file carrying both legs (re-export it after upgrading; legacy single-signed archives still verify with the ML-DSA leg):
 
 1. In the web vault, open **Administration settings → Backup center → Backup signer key** and export the signer public key (`GET /api/admin/backup/signer-public-key`), then choose **Pin exported key** in the same panel — or paste the offline-saved `backup-signer-public.json` into the pin box and choose **Pin signer key** — confirming with your master password (plus a step-up code if 2FA is on). Save the file as `$HOME\BitkeyRecovery\backup-signer-public.json`, offline together with its key ID and the recovery file.
 2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
@@ -558,3 +558,10 @@ LGPL-3.0 License
    <img alt="Bitkey Star History" src="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&legend=top-left" />
  </picture>
 </a>
+
+User-key rotation: Settings → Master password → "Rotate vault
+encryption key" (emergency containment only) re-encrypts the vault
+under a fresh user key client-side and commits atomically via
+`POST /api/accounts/key-management/rotate-user-key`. All sessions are
+revoked, device/Passkey wrappings cleared, and old backups must be
+deleted and recreated.

@@ -828,6 +828,7 @@ const BACKUP_TRUST_ANCHOR_TABLES = [
   'backup_signer_key',
   // deep25440 E4: clear the v2 signer table with the v1 anchor.
   'backup_signer_key_v2',
+  'backup_signer_slh_key',
   'backup_trusted_signer_keys',
   'backup_public_keys',
 ] as const;

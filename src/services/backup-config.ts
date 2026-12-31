@@ -996,7 +996,7 @@ async function readBackupSettingsSnapshot(
   }
   const settings = parseBackupSettings(plaintext, fallbackTimezone);
   let currentRaw = raw;
-  if (envelope.version === 2 || envelope.hasLegacyPortableField) {
+  if (envelope.version === 2 || envelope.version === 3 || envelope.hasLegacyPortableField) {
     // Migrate plaintext/v2 settings and drop any legacy portable field.
     // The compare-and-swap write never overwrites a concurrent edit.
     // deep25440: the rewrite is a write path — a low-entropy (or

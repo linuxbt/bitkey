@@ -49,7 +49,7 @@
 
 **部署前**先注册备份公钥；没有激活的公钥时导出会以 `No active backup public key` 失败。见[备份恢复密钥](#备份恢复密钥)。
 
-- 归档仍是含 `manifest.json`、`db.enc` 与附件 blob 的 ZIP。`db.enc` 现在是 V4 容器：固定头、由 HKDF-SHA256 派生密钥加密的认证 manifest、XAES-256-GCM 分块。
+- 归档仍是含 `manifest.json`、`db.enc` 与附件 blob 的 ZIP。`db.enc` 现在是 V4 容器：固定头、由 HKDF-SHA512 派生密钥加密的认证 manifest（容器 formatVersion 3；存量 HKDF-SHA256 容器照常解密）、XAES-256-GCM 分块。
 - manifest 与归档可读的 `manifest.json` 哈希绑定，把加密载荷在归档之间调换会在解密时被拒绝。
 - 服务端无法还原加密的 V4 归档。用恢复 CLI 在本地解密外层 ML-KEM-1024+P-384，再导入得到的归档：设了 `BACKUP_ENCRYPTION_KEY` 时归档仍带内层 `db.inner` 密文、服务端在内存里解内层，明文不过网络；未设时导入的是明文归档。恢复私钥与通行短语不离开设备。
 - 旧对称备份无法被本版本解密。仍需要时，先用对应的旧版本还原。
@@ -133,7 +133,7 @@ Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查�
 | 登录请求 | 已直接删除（无开关可恢复）：不再提供跨设备登录审批，每台设备用主密码或账号 Passkey 登录。 |
 | 设备与管理操作 | 网页端信任、deactivate 或删除设备、清空审计日志时要求主密码 + step-up 证明。全局 Yubico 凭据初始化及隐式路径仅允许有效管理员操作，绑定新 YubiKey 必须提供 OTP。 |
 | 备份传输与图标 | 备份目的地只接受 HTTPS；WebDAV/S3 拒绝 HTTP 跳转，图标下载同样拒绝跳转和私有目标域名。外部域名图标查询默认关闭，只有显式设置 `DISABLE_ICON_DOWNLOAD=0` 才会运行。 |
-| 备份加密与配置 | 备份格式 V4：以用户 ML-KEM-1024 + P-384 混合恢复公钥加密 `db.enc`（XAES-256-GCM 分块），并用 ML-DSA-87 对归档来源签名，附件摘要纳入签名；仅导出允许的配置，排除运行时服务凭据，恢复的 2FA 数据按目标账户密钥重新加密。 |
+| 备份加密与配置 | 备份格式 V4：以用户 ML-KEM-1024 + P-384 混合恢复公钥加密 `db.enc`（XAES-256-GCM 分块），并用 ML-DSA-87 + SLH-DSA-SHA2-256f 双签对归档来源签名，附件摘要纳入签名；仅导出允许的配置，排除运行时服务凭据，恢复的 2FA 数据按目标账户密钥重新加密。 |
 | 备份与恢复执行 | 限制实际响应字节、传输时间和 S3 分页；本地恢复、远端恢复和导出共享任务租约。恢复时轮换用户安全戳，出站计划保持关闭待管理员重新启用，并明确提示覆盖恢复不保留的数据。 |
 | 文件容量与上传 | 附件和文件 Send 共用每用户 256 MiB、1,000 对象的原子容量预留；R2/KV 均校验实际上传字节，并在失败后清理部分对象。 |
 | 导入与批量操作 | 批量 ID 数组在访问数据库前限制为 20,000 个，检查类型和长度；ZIP 解压前筛选条目，同时限制声明大小和实际解压量。 |
@@ -303,9 +303,9 @@ FROM config WHERE key = 'backup.settings.v1';
 
 **个人 API key 可用于非交互式登录，登录时无需另输两步验证码。** 解锁密码库仍需主密码或其他解锁方式。凭据迁移只改变存储方式，如怀疑原凭据曾泄露，请更换受影响的凭据。
 
-实例备份为 V4：`db.enc` 用你的 ML-KEM-1024 + P-384 混合恢复公钥加密（XAES-256-GCM 分块），并认证 `manifest.json`；`signature.json` 由实例的 ML-DSA-87 签名密钥签署，服务端恢复时会验签。清单本身未加密，附件标识、大小和数量等元数据可见。附件保留客户端加密格式，包含附件时会在签名前写入归档。
+实例备份为 V4：`db.enc` 用你的 ML-KEM-1024 + P-384 混合恢复公钥加密（XAES-256-GCM 分块），并认证 `manifest.json`；`signature.json` 由实例的 ML-DSA-87 + SLH-DSA-SHA2-256f 双签密钥签署，服务端恢复时会双验。清单本身未加密，附件标识、大小和数量等元数据可见。附件保留客户端加密格式，包含附件时会在签名前写入归档。
 
-Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
+Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87，备份归档双签 ML-DSA-87 + SLH-DSA-SHA2-256f（两腿都必须验过；存量单签归档照常恢复）。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
 
 旧的明文 `db.json` 备份不能直接导入此版本，未签名的归档也会被拒绝。升级前请保留原实例和可信备份，升级后生成 V4 备份并验证恢复。恢复需要离线保存的恢复私钥与签名公钥，两步验证数据会按目标实例的 `ACCOUNT_ENCRYPTION_KEY` 重新加密。
 
@@ -352,7 +352,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 
 **还原下载的 V4 归档（远程备份同理）**：
 
-先导出备份签名公钥。每份 V4 归档都由 ML-DSA-87 签名，恢复 CLI 没有固定签名公钥就拒绝解密：
+先导出备份签名公钥。每份新 V4 归档都由 ML-DSA-87 + SLH-DSA-SHA2-256f 双签，恢复 CLI 没有带两腿的固定签名公钥文件就拒绝解密（升级后重新导出一次；存量单签归档仍以 ML-DSA 腿验签）：
 
 1. 在网页端打开**管理设置 → 备份中心 → 备份签名密钥**，导出签名公钥（`GET /api/admin/backup/signer-public-key`），并在同一面板点**固定刚导出的公钥**（或粘贴离线保存的 `backup-signer-public.json` 后点**固定签名公钥**），输入主密码（及 step-up 验证码）确认。把文件保存为 `$HOME\BitkeyRecovery\backup-signer-public.json`，连同 key ID 与恢复文件一起离线保存。
 2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。
@@ -568,3 +568,8 @@ LGPL-3.0 License
    <img alt="Bitkey Star 历史趋势" src="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&legend=top-left" />
  </picture>
 </a>
+
+user key 轮换：设置 → 主密码 →「轮换保险库加密钥匙」（仅紧急止血）
+在客户端用新 user key 全量重加密，经
+`POST /api/accounts/key-management/rotate-user-key` 原子提交。
+全部 session 撤销，设备/Passkey 包裹清除，旧备份须删除重做。

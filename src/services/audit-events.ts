@@ -160,6 +160,10 @@ const ALLOWED_METADATA_KEYS = new Set([
   // deep122640 C1: manual remote-backup delete index outcome.
   'indexUnregistered',
   'indexWarning',
+  'rotatedCiphers',
+  'rotatedFolders',
+  'rotatedSends',
+  'rotatedAttachments',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A

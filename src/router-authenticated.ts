@@ -29,6 +29,7 @@ import {
   handleGetApiKey,
   handleRotateApiKey,
 } from './handlers/accounts';
+import { handleRotateUserKey, handleRotationSnapshot } from './handlers/user-key-rotation';
 import {
   handleGetCiphers,
   handleGetCipher,
@@ -250,6 +251,14 @@ export async function handleAuthenticatedRoute(
 
   if (path === '/api/accounts/key-management/user-key-id' && method === 'POST') {
     return handleSetUserKeyId(request, env, userId);
+  }
+
+  if (path === '/api/accounts/key-management/rotate-user-key' && method === 'POST') {
+    return handleRotateUserKey(request, env, userId);
+  }
+
+  if (path === '/api/accounts/key-management/rotation-snapshot' && method === 'GET') {
+    return handleRotationSnapshot(request, env, userId);
   }
 
   if (path === '/api/accounts/verify-password' && method === 'POST') {

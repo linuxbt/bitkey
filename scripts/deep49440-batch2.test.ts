@@ -16,12 +16,11 @@ import {
 } from '../src/services/backup-import';
 import { putBlobObject } from '../src/services/blob-store';
 import {
-  ensureBackupSignerKey,
   registerBackupPublicKey,
+  signBackupArchiveDual,
 } from '../src/services/backup-v4';
 import {
   buildAttachmentsDigestInput,
-  signBackupDigest,
 } from '../src/crypto/backup-signing';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { decryptBackup, exportPublicKey } from '../src/crypto/backup-v4/index.js';
@@ -234,24 +233,16 @@ test('C2 registry rebuild skips + negative-caches malformed blob entries', async
       .map((blob: any) => ({
         name: `attachments/${blob.blobName}.bin`, sha256Hex: blob.sha256Hex,
       }));
-    const signedFields = {
-      ...baseSignature.signedFields,
+    const dual = await signBackupArchiveDual(f.env, {
+      keyId: baseSignature.signedFields.keyId,
+      exportedAt: baseSignature.signedFields.exportedAt,
+      dbJsonHash: baseSignature.signedFields.dbJsonHash,
       archiveManifestHash: sha256Hex(manifestBytes),
       attachmentsHash: sha256Hex(enc.encode(buildAttachmentsDigestInput(entries))),
-    };
-    const signer = await ensureBackupSignerKey(f.env);
-    let signature: string;
-    try {
-      signature = signBackupDigest(signer.privateKey, signedFields, signer.alg);
-    } finally {
-      signer.privateKey.fill(0);
-    }
+    });
     return zipSync({
       'manifest.json': manifestBytes,
-      'signature.json': enc.encode(JSON.stringify({
-        scheme: baseSignature.scheme, alg: signer.alg,
-        signerKeyId: signer.keyId, signature, signedFields,
-      }, null, 2)),
+      'signature.json': enc.encode(JSON.stringify(dual.signature, null, 2)),
       'db.enc': files['db.enc'],
     });
   };

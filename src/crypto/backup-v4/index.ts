@@ -4,6 +4,7 @@
  */
 import {
   BACKUP_CLASSICAL,
+  BACKUP_CONTAINER_FORMAT_VERSION,
   BACKUP_HYBRID_FORMAT_VERSION,
   BACKUP_KEM_PARAMS,
   BACKUP_V4,
@@ -49,7 +50,7 @@ import {
 } from './container.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
 
-export { BACKUP_CLASSICAL, BACKUP_HYBRID_FORMAT_VERSION, BACKUP_KEM_PARAMS, BACKUP_V4, backupSuiteFor, type BackupKemId } from './suite.js';
+export { BACKUP_CLASSICAL, BACKUP_CONTAINER_FORMAT_VERSION, BACKUP_CONTAINER_FORMAT_VERSION_LEGACY, BACKUP_HYBRID_FORMAT_VERSION, BACKUP_KEM_PARAMS, BACKUP_V4, backupSuiteFor, type BackupKemId } from './suite.js';
 export {
   computeHybridKeyId,
   generateKeyPair,
@@ -90,6 +91,8 @@ export {
   V4_MAGIC_LENGTH,
   V4_HEADER_LENGTH,
   V4_SUITE_ID,
+  V4_SUITE_ID_LEGACY,
+  assertContainerVersionSuite,
   headerLengthFor,
   isHybridSuiteId,
   suiteIdFor,
@@ -128,7 +131,7 @@ function buildHeaderFor(
 ): V4Header {
   return {
     magic: new TextEncoder().encode('BITKEYBKUP'),
-    formatVersion: BACKUP_HYBRID_FORMAT_VERSION,
+    formatVersion: BACKUP_CONTAINER_FORMAT_VERSION,
     suiteId: suiteIdFor(),
     keyId,
     backupId: getGlobalCrypto().getRandomValues(new Uint8Array(BACKUP_V4.backupIdBytes)),
@@ -144,7 +147,8 @@ function buildHeaderFor(
 /**
  * High-level backup encryption (Worker side).
  * Backups are hybrid ML-KEM-1024 + P-384 ECDH combined with the hybrid-kem
- * v3 combiner (purpose 'backup'). A pure ML-KEM recipient key has no
+ * v4 HKDF-SHA512 combiner (purpose 'backup'; legacy v2 containers
+ * used the v3 HKDF-SHA256 combiner and remain readable). A pure ML-KEM recipient key has no
  * classical leg to encapsulate to and is rejected.
  */
 export interface BackupEncryptOptions {
@@ -181,7 +185,8 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
   const { mlkemCiphertext, ecdhCiphertext, sharedSecret } = await hybridEncapsulate(
     options.publicKey,
     options.ecdhPublicKey,
-    'backup'
+    'backup',
+    'sha512'
   );
   let prk!: Uint8Array;
   let manifestKey!: Uint8Array;
@@ -207,14 +212,14 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
     chunkSize: header.chunkSize,
     chunkCount: header.chunkCount,
   });
-  prk = await extractPrk(sharedSecret, header.kdfSalt);
-  manifestKey = await deriveManifestKey(prk, headerBinding);
+  prk = await extractPrk(sharedSecret, header.kdfSalt, header.formatVersion);
+  manifestKey = await deriveManifestKey(prk, headerBinding, header.formatVersion);
 
   // 3. Encrypt manifest and chunks, then serialize.
     const encryptedManifest = await encryptManifest(manifest, manifestKey, headerBinding);
     const encryptedChunks: V4EncryptedBlob[] = [];
     for (let i = 0; i < options.chunks.length; i += 1) {
-      const chunkKey = await deriveChunkKey(prk, headerBinding, i);
+      const chunkKey = await deriveChunkKey(prk, headerBinding, i, header.formatVersion);
       try {
         encryptedChunks.push(await encryptChunk(i, options.chunks[i], chunkKey, headerBinding));
       } finally {
@@ -273,7 +278,8 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
     },
     options.privateKey,
     options.ecdhPrivateKey,
-    'backup'
+    'backup',
+    header.formatVersion === BACKUP_CONTAINER_FORMAT_VERSION ? 'sha512' : 'sha256'
   );
 
   // deep43440 D10: outer finally wipes sharedSecret/prk/manifestKey
@@ -291,8 +297,8 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
     chunkSize: header.chunkSize,
     chunkCount: header.chunkCount,
   });
-  prk = await extractPrk(sharedSecret, header.kdfSalt);
-  manifestKey = await deriveManifestKey(prk, headerBinding);
+  prk = await extractPrk(sharedSecret, header.kdfSalt, header.formatVersion);
+  manifestKey = await deriveManifestKey(prk, headerBinding, header.formatVersion);
 
   // 3. Decrypt and validate the manifest, then the chunks.
     options.onProgress?.('manifest', 0, 1);
@@ -302,7 +308,7 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
 
     const chunks: Uint8Array[] = [];
     for (let i = 0; i < decoded.chunks.length; i += 1) {
-      const chunkKey = await deriveChunkKey(prk, headerBinding, i);
+      const chunkKey = await deriveChunkKey(prk, headerBinding, i, header.formatVersion);
       try {
         const plaintext = await decryptChunk(i, decoded.chunks[i], chunkKey, headerBinding);
         // deep1200: verify each chunk against the authenticated

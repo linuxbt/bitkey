@@ -135,9 +135,26 @@ async function fixture(ctx: test.TestContext) {
     BACKUP_TRANSFER_RUNNER: {
       idFromName: (name: string) => name,
       get: () => ({
-        fetch: async (url: string) => (url.endsWith('acquire-maintenance-lease')
-          ? Response.json({ token: 'lease-token' })
-          : Response.json({ ok: true })),
+        fetch: async (url: string, init?: RequestInit) => {
+          if (url.endsWith('acquire-maintenance-lease')) {
+            return Response.json({ token: 'lease-token' });
+          }
+          // slh-dual: index sign/verify delegate to the DO; run the
+          // real implementations against this fixture env.
+          const body = JSON.parse(String(init?.body || '{}'));
+          const { signRemoteAttachmentIndex, verifyRemoteAttachmentIndexSignature } =
+            await import('../src/services/backup-v4');
+          if (url.endsWith('sign-remote-attachment-index')) {
+            return Response.json(await signRemoteAttachmentIndex(env, body.canonicalPayload));
+          }
+          if (url.endsWith('verify-remote-attachment-index')) {
+            return Response.json({
+              verified: await verifyRemoteAttachmentIndexSignature(
+                env, body.canonicalPayload, body.signature),
+            });
+          }
+          return Response.json({ ok: true });
+        },
       }),
     },
   } as unknown as Env;
