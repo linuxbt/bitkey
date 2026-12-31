@@ -25,6 +25,24 @@ export function captureRotatedRecoveryCode(resp: Response): void {
 }
 export type SessionSetter = (next: SessionState | null) => void;
 
+// closeout3: attachment/Send download+upload URLs come from server
+// JSON; a compromised/misdirected response must not bounce the
+// browser (with the encrypted blob, or a credentialed fetch) to
+// another origin. The server only ever issues same-origin paths.
+export function assertSameOriginUrl(url: string): string {
+  const base = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  let parsed: URL;
+  try {
+    parsed = new URL(url, base);
+  } catch {
+    throw new Error('Invalid file URL');
+  }
+  if (parsed.origin !== new URL(base).origin) {
+    throw new Error('Refusing cross-origin file URL');
+  }
+  return url;
+}
+
 /** Fresh proof for destructive / protection-removing operations
  * (permanent delete, attachment delete, attachment fileName/key
  * rewrite, folder deletion, reprompt removal, Send password/auth
@@ -189,6 +207,7 @@ export async function uploadWithProgress(input: string, options: UploadWithProgr
 }
 
 export async function uploadDirectEncryptedPayload(options: DirectEncryptedUploadOptions): Promise<Response> {
+  assertSameOriginUrl(options.uploadUrl);
   if (options.fileUploadType !== 1) {
     throw new Error(options.unsupportedMessage);
   }

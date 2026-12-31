@@ -660,7 +660,19 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       ? await deterministicImportId(userId, `folder-source:${sourceKey}`, 'folder', 0)
       : await deterministicImportId(userId, idempotencySeed, 'folder', i);
     folderIdMap.set(i, folderId);
-    if (folderRows.some((row) => row.id === folderId)) continue;
+    const sameIdFolder = folderRows.find((row) => row.id === folderId);
+    if (sameIdFolder) {
+      // closeout3: same sourceKey (same derived id) but a different
+      // encrypted name is not a harmless repeat — the second folder
+      // silently vanished into the first. Count it as skipped.
+      if (sameIdFolder.name !== importedFolderName.trim()) {
+        skippedFolders.push({
+          index: i,
+          reason: 'Folder shares the source identity of an earlier folder but has a different name; folder skipped, its items import into the earlier folder.',
+        });
+      }
+      continue;
+    }
 
     const folder: Folder = {
       id: folderId,
@@ -1550,6 +1562,17 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   }
 
   try {
+  // closeout3: bump the revision BEFORE the first INSERT. A user-key
+  // rotation whose snapshot/id-set precheck ran before this import
+  // must fail its in-batch revision guard instead of committing a
+  // transform set that excludes these rows (they would stay wrapped
+  // under the old user key); a rotation starting after the bump sees
+  // the new revision and its id-set check catches the landed rows.
+  // The post-import bump below stays, so clients still sync once the
+  // rows are in.
+  if (missingItems > 0) {
+    await storage.updateRevisionDate(userId);
+  }
   if (missingFolders.length > 0) {
     const folderStatements = missingFolders.map(folder =>
       importSecurityStamp

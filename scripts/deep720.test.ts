@@ -209,7 +209,7 @@ test('14,15,18,28: token consumed only after blob check; delete failures warn', 
     || attachments.includes('blobObjectExists'));
 });
 
-test('16: blobObjectExists uses head / prefix list, not full download', async () => {
+test('16: blobObjectExists uses head / streamed KV get+cancel, not full download', async () => {
   let getCalled = false;
   const r2Env = {
     ATTACHMENTS: {
@@ -220,14 +220,24 @@ test('16: blobObjectExists uses head / prefix list, not full download', async ()
   assert.equal(await blobObjectExists(r2Env, 'k1'), true);
   assert.equal(await blobObjectExists(r2Env, 'nope'), false);
   assert.equal(getCalled, false);
+  let cancelled = false;
   const kvEnv = {
     ATTACHMENTS_KV: {
-      list: async ({ prefix }: any) => ({ keys: prefix === 'k1' ? [{ name: 'k1' }] : [] }),
+      // closeout3: existence rides the read quota (stream + cancel),
+      // never list's tiny free-plan quota or a full-body get.
+      list: async () => { throw new Error('must not list'); },
+      get: async (key: string, type: string) => {
+        assert.equal(type, 'stream');
+        return key === 'k1'
+          ? new ReadableStream({ cancel() { cancelled = true; } })
+          : null;
+      },
       getWithMetadata: async () => { throw new Error('must not load body'); },
     },
   } as unknown as Env;
   assert.equal(await blobObjectExists(kvEnv, 'k1'), true);
-  assert.equal(await blobObjectExists(kvEnv, 'k1-suffix'), false, 'prefix match is exact');
+  assert.equal(cancelled, true, 'stream cancelled, body never read');
+  assert.equal(await blobObjectExists(kvEnv, 'k1-suffix'), false, 'exact key only');
 });
 
 // --- auth 19-21 ---------------------------------------------------------

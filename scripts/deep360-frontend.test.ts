@@ -213,7 +213,7 @@ test('22: relaxing auto-lock needs master-password proof; settings do not reset 
 
 test('A: schema version bumped and migration carries the vault-usage counter', () => {
   const storageTs = read('src/services/storage.ts');
-  assert.match(storageTs, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
+  assert.match(storageTs, /STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'/);
   const migration = read('migrations/0001_init.sql');
   for (const needle of [
     'CREATE TABLE IF NOT EXISTS user_vault_usage',

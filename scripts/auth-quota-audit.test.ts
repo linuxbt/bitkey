@@ -179,7 +179,7 @@ test('authenticated master-password checks use the separated 5/hour account budg
 
 test('schema version is bumped and migration adds factor_state to existing installs', async ctx => {
   const storageSource = readFileSync(new URL('../src/services/storage.ts', import.meta.url), 'utf8');
-  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
+  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'/);
   const { sqlite, db } = database(ctx);
   // Pre-bump install: webauthn_challenges without factor_state.
   sqlite.exec(`CREATE TABLE webauthn_challenges (

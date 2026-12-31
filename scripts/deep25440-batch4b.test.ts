@@ -107,7 +107,7 @@ test('deep25440 E1: row over the single-row cap can rewrite non-growth via upser
 test('deep25440 E1: migration carries runtime vault triggers verbatim and schema version bumped', () => {
   const migration = read('migrations/0001_init.sql');
   for (const sql of VAULT_DATA_QUOTA_TRIGGERS) assert.ok(migration.includes(sql + ';'), sql.slice(0, 90));
-  assert.match(read('src/services/storage.ts'), /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
+  assert.match(read('src/services/storage.ts'), /STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'/);
 });
 
 // E2: revision bumps COALESCE a NULL strftime (garbage stored date).

@@ -1582,6 +1582,15 @@ export async function signBackupArchiveDual(
         },
         signedFields,
       };
+      // closeout3: self-verify both legs inside the DO before the
+      // signature leaves; a leg that does not verify against its
+      // own public key must never produce an archive (it would be
+      // unrestorable and retention could prune the good ones).
+      if (!verifyBackupDualSignatureMlDsa(signer.publicKey, signature.signature, signedFields)
+          || !verifyBackupDualSignatureSlh(
+            slhSigner.publicKey, signature.secondSignature!.signature, signedFields)) {
+        throw new Error('Backup dual signature self-verification failed; archive not produced');
+      }
       return { signature, signerKeyId: signer.keyId, slhSignerKeyId: slhSigner.keyId };
     } finally {
       slhSigner.privateKey.fill(0);
@@ -2566,6 +2575,16 @@ export async function verifyPlaintextSignatureFromHashes(
   // no second-leg protection the admin pinned for.
   const singleSignatureWarning = async (): Promise<string | null> => {
     if (schemeKind !== 'v4') return null;
+    // closeout3: warn when EITHER an SLH leg is pinned OR this
+    // instance's own SLH signer exists — the old check only looked
+    // at pins, so an unpinned dual instance restored legacy
+    // single-signature archives with no warning at all.
+    if (await readExistingSlhSignerPublicKey(env).catch(() => null)) {
+      return 'This is a legacy single-signature (v4) archive, but this '
+        + 'instance has a dual-signature SLH-DSA signer leg: it verifies '
+        + 'under the ML-DSA leg only and carries no '
+        + 'second-leg signature protection.';
+    }
     for (const pin of pinnedKeys) {
       try {
         if (base64UrlToBytes(pin.publicKey).byteLength
@@ -2597,7 +2616,7 @@ export async function verifyPlaintextSignatureFromHashes(
   if (!await verifyLegs([ownSigner], ownSlhSigner ? [ownSlhSigner] : [])) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
-  return null;
+  return singleSignatureWarning();
 }
 
 /**

@@ -810,7 +810,7 @@ async function assertBackupArchiveSignature(
   dbBytes: Uint8Array,
   manifestBytes: Uint8Array,
   options: DecryptBackupOptions,
-): Promise<void> {
+): Promise<string | null> {
   const signatureBytes = files['signature.json'];
   if (!signatureBytes) {
     throw new Error('Backup archive is not signed; signed archives are required');
@@ -848,6 +848,14 @@ async function assertBackupArchiveSignature(
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
+  // closeout3: legacy single-signature archive while the signer key
+  // file carries an SLH leg — warn like the server does.
+  if (!slhSignatureKeyId && (pinned.slhPublicKey || pinned.slhKeyId)) {
+    return 'This is a legacy single-signature (v4) archive, but the signer '
+      + 'key file carries a dual-signature SLH-DSA leg: it verifies under '
+      + 'the ML-DSA leg only and carries no second-leg signature protection.';
+  }
+  return null;
 }
 
 // Verifies signature.json against a signer public key for an already
@@ -981,6 +989,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   const recoveryKeys = await decryptRecoveryPrivateKeys(parsedRecovery, options.passphrase);
   let dbBytes: Uint8Array;
   let manifest: unknown;
+  let signatureWarning: string | null = null;
   try {
     const decrypted = await decryptBackup({
       privateKey: recoveryKeys.mlkemPrivateKey,
@@ -1009,7 +1018,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
       dbBytes.set(chunk, offset);
       offset += chunk.length;
     }
-    await assertBackupArchiveSignature(files, dbBytes, manifestBytes, options);
+    signatureWarning = await assertBackupArchiveSignature(files, dbBytes, manifestBytes, options);
   } finally {
     recoveryKeys.mlkemPrivateKey.fill(0);
     recoveryKeys.ecdhPrivateKey.fill(0);
@@ -1055,6 +1064,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     }))
     .filter((blob) => blob.blobName);
   const warnings = manifestIntegrityWarnings(archiveManifest, innerLayer);
+  if (signatureWarning) warnings.push(signatureWarning);
   let mergedExternalBlobs = false;
   if (externalAttachments && options.externalBlobs) {
     let legacySizeOnly = 0;

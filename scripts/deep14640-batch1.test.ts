@@ -440,7 +440,7 @@ test('deep14640 B8: instance-usage AFTER triggers clamp legacy sizes', async (ct
   assert.deepEqual({ ...usage() }, { bytes: 0, objects: 0 });
 
   const storage = readFileSync(new URL('../src/services/storage.ts', import.meta.url), 'utf8');
-  assert.match(storage, /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/, // bumped past deep21840
+  assert.match(storage, /STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'/, // bumped past deep21840
     'schema bump reinstalls the triggers on existing DBs');
 });
 

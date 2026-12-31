@@ -15,6 +15,7 @@ import {
   createApiError,
   parseErrorMessage,
   parseJson,
+  assertSameOriginUrl,
   uploadDirectEncryptedPayload,
   uploadWithProgress,
   type AuthedFetch,
@@ -379,6 +380,7 @@ export async function getAttachmentDownloadInfo(
   const id = String(body.id || attachmentId || '').trim();
   const url = String(body.url || '').trim();
   if (!id || !url) throw new Error('Invalid attachment download response');
+  assertSameOriginUrl(url);
   return {
     id,
     url,

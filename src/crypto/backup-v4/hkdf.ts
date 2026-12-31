@@ -15,6 +15,11 @@ import { BACKUP_CONTAINER_FORMAT_VERSION, BACKUP_V4 } from './suite.js';
  * manifest/db hashes), never by caller preference on read.
  */
 function isV3(formatVersion: number): boolean {
+  // closeout3: only v2 (legacy) and v3 exist; anything else must
+  // throw instead of silently deriving with the legacy variant.
+  if (formatVersion !== 2 && formatVersion !== BACKUP_CONTAINER_FORMAT_VERSION) {
+    throw new Error(`Unsupported backup container format version: ${formatVersion}`);
+  }
   return formatVersion === BACKUP_CONTAINER_FORMAT_VERSION;
 }
 
@@ -34,6 +39,20 @@ export async function computeHeaderBinding(header: {
   chunkSize: number;
   chunkCount: number;
 }): Promise<Uint8Array> {
+  // closeout3: assert every fixed-length field before encoding; a
+  // wrong-length field would blur the field boundaries the binding
+  // exists to pin.
+  if (!Number.isSafeInteger(header.formatVersion)
+      || header.backupId.length !== 16
+      || header.kdfSalt.length !== BACKUP_V4.kdfSaltBytes
+      || header.kemCiphertext.length !== BACKUP_V4.kemCiphertextBytes
+      || header.ecdhCiphertext.length !== 120
+      || !header.suiteId || header.suiteId.length > 255
+      || !header.keyId || header.keyId.length > 0xffff
+      || !Number.isSafeInteger(header.chunkSize) || header.chunkSize <= 0
+      || !Number.isSafeInteger(header.chunkCount) || header.chunkCount < 0) {
+    throw new Error('Invalid backup header field length');
+  }
   // Deterministic CBOR-like encoding of the header
   const encoder = new TextEncoder();
   const parts: Uint8Array[] = [];

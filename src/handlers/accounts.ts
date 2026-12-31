@@ -48,7 +48,7 @@ const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 // not decrypt vault data. Password changes must keep encrypted user key material,
 // securityStamp, refresh-token invalidation, and client compatibility together.
 // Password hints are non-secret reminders; never treat them as recovery secrets.
-function looksLikeXaesEncString(value: string): boolean {
+export function looksLikeXaesEncString(value: string): boolean {
   // deep43440 H2: canonical base64 segment, not just the charset.
   // deep55440 H8: minimum length 98 — every caller validates an
   // encryptedPrivateKey (registration, POST /api/accounts/keys,
@@ -1585,6 +1585,13 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
       staleWrappingClearFailed = true;
       console.error('Failed to clear stale key wrappings after password-endpoint rotation:', error);
     }
+  }
+  // closeout3: a pair/signatures rotation through the password
+  // endpoint changes account key material other clients sync; bump
+  // the revision like POST /api/accounts/keys does, or a rotation
+  // snapshot taken before it could commit over the new pair.
+  if (pairChanged || passwordSignatures) {
+    await storage.updateRevisionDate(user.id).catch(() => undefined);
   }
   notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {

@@ -654,8 +654,18 @@ export function createAuthedFetch(
       sameOrigin = false;
     }
     if (!sameOrigin) {
+      // closeout3: a one-time proof (body or header) must never ride
+      // to another origin — refuse outright instead of stripping,
+      // so the caller learns the request was misdirected. Ordinary
+      // cross-origin fetches strip Authorization AND proof headers.
+      if (carriesOneTimeCode) {
+        throw new Error('Refusing to send a one-time proof to a cross-origin URL');
+      }
       const bareHeaders = new Headers(init.headers || {});
       bareHeaders.delete('Authorization');
+      bareHeaders.delete('X-NodeWarden-Master-Password-Hash');
+      bareHeaders.delete('X-NodeWarden-Current-Totp-Token');
+      bareHeaders.delete('X-NodeWarden-Recovery-Code');
       return fetch(input, { ...init, cache: init.cache ?? 'no-store', headers: bareHeaders });
     }
     const session = getSession();

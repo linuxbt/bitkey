@@ -1072,12 +1072,23 @@ export async function saveRemoteAttachmentIndex(
   // fails the save reports failure (blob pruning then skips); a later
   // load of the newer index still authenticates as exactly the one
   // generation ahead of the recorded state (deep14640).
-  await env.DB.prepare(
-    'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  // closeout3: generation CAS — a concurrent save that already
+  // recorded a HIGHER generation must not be rolled back by this
+  // (older) save finishing later. Losing the CAS fails the save so
+  // pruning skips; the newer recorded state stands.
+  const stateWrite = await env.DB.prepare(
+    'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value ' +
+    "WHERE CAST(json_extract(config.value, '$.generation') AS INTEGER) < ? " +
+    "OR json_extract(config.value, '$.payloadHash') = ?"
   ).bind(
     REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + index.destinationBinding.slice(0, 32),
-    JSON.stringify({ generation: index.generation, payloadHash })
+    JSON.stringify({ generation: index.generation, payloadHash }),
+    index.generation,
+    payloadHash
   ).run();
+  if (!stateWrite.meta.changes) {
+    throw new Error('Remote attachment index anti-rollback state advanced concurrently; refusing to roll it back');
+  }
 }
 
 /**
@@ -3487,7 +3498,13 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     destinationCount: next.destinations.length,
     scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
   }, request);
-  return attachRotatedRecoveryCode(jsonResponse(redactBackupSettingsSecrets(next)), stepUpResult);
+  // closeout3: return the latest stored settings, not the snapshot
+  // this save computed from — a concurrent runtime update (or a
+  // save that landed right after) must not be masked by stale data.
+  const latest = await loadBackupSettingsSnapshot(storage, env, 'UTC')
+    .then((snapshot) => snapshot.settings)
+    .catch(() => next);
+  return attachRotatedRecoveryCode(jsonResponse(redactBackupSettingsSecrets(latest)), stepUpResult);
 }
 
 export async function handleRunAdminConfiguredBackup(request: Request, env: Env, actorUser: User): Promise<Response> {

@@ -29,6 +29,16 @@ Bitkey 是可以自行部署的密码管理服务。网页密码库使用 Argon2
 
 KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读取、1,000 次写入和 1 GB 存储等额度；Workers、D1 也有各自额度。大量导入、附件或备份操作可能增加消耗。额度与价格以 Cloudflare 官方页面为准。
 
+免费版对照表（Cloudflare 额度会变，以官方链接为准；应用配额按不超免费版设计）：
+
+| 服务 | 免费版额度（参考） | 本应用消耗 |
+|---|---|---|
+| Workers | 每天 100,000 请求、每请求 10 ms CPU | 每个 API 调用与 cron；重加密走 Durable Object |
+| Durable Objects | 每天 100,000 请求、每请求 30 秒 CPU | 备份签名/传输与恢复 promotion |
+| D1 | 每天读 500 万行、写 10 万行、5 GB 存储 | 保险库数据、限流预算、审计日志 |
+| KV | 每天读 100,000、写 1,000、1 GB 存储、单值 25 MiB | 附件/Send 文件 blob（默认存储） |
+| Cron 触发器 | 含在免费版；模板每 5 分钟一轮 | 定时备份、清理、维护清扫 |
+
 ## 2. 部署前准备
 
 **先选好访问地址。** Bitkey 默认关闭 `workers.dev` 和版本预览地址。已有域名的用户可以在首次部署后绑定自定义域名。没有域名的用户可按[第 5.3 节](#53-设置访问地址)开启 `workers.dev`。如果现有实例只通过 `workers.dev` 访问，请在更新前确认新域名可用，或在本次部署中保留 `workers_dev = true`。
@@ -210,7 +220,7 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **仅远程备份需要** `BACKUP_ALLOWED_HOSTS`：在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
-可选变量（同样一律用 **Secret** 类型，不设置即默认）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略；在设置里更换 Yubico 客户端凭据时会先向这些端点核验新凭据可用（核验不过拒绝更换、保留旧凭据），更换成功后与其它凭据变更一样会登出现有会话，之后重新登录即可；`HIDE_WEB_VAULT` 设为 `1`/`true`/`yes`/`on` 隐藏服务器托管的 Web Vault 界面/静态资源（客户端 API 与 Passkey connector 不受影响），不设置或设为 `0`/`false`/`no`/`off` 显示，其它非空值 fail-closed（保持隐藏）；`DISABLE_ICON_DOWNLOAD` 只有确切的 `0` 才开启网站图标查询（把保险库网站域名发给第三方图标服务），默认关闭；`ENABLE_PUSH_RELAY=1` 开启移动推送中继（向 Bitwarden 推送服务注册），默认关闭，它是运行时 Secret、不是构建变量。
+可选变量（同样一律用 **Secret** 类型，不设置即默认）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略；在设置里保存的凭据优先于旧变量 `YUBICO_VALIDATION_URLS`，该变量只是未保存任何设置时的兜底；在设置里更换 Yubico 客户端凭据时会先向这些端点核验新凭据可用（核验不过拒绝更换、保留旧凭据），更换成功后与其它凭据变更一样会登出现有会话，之后重新登录即可；`HIDE_WEB_VAULT` 设为 `1`/`true`/`yes`/`on` 隐藏服务器托管的 Web Vault 界面/静态资源（客户端 API 与 Passkey connector 不受影响），不设置或设为 `0`/`false`/`no`/`off` 显示，其它非空值 fail-closed（保持隐藏）；`DISABLE_ICON_DOWNLOAD` 只有确切的 `0` 才开启网站图标查询（把保险库网站域名发给第三方图标服务），默认关闭；`ENABLE_PUSH_RELAY=1` 开启移动推送中继（向 Bitwarden 推送服务注册），默认关闭，它是运行时 Secret、不是构建变量。
 
 变量口径：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或 `WEBAUTHN_ALLOWED_ORIGINS`，二选一或都设、都设时允许来源取两者并集）和构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 2 个仅远程备份需要的（`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`）；`BACKUP_ENCRYPTION_KEY` 是本地/远程通用的可选内层密钥；上面的可选变量不计入、不设置不影响部署。
 
@@ -307,7 +317,7 @@ preview_urls = false
 3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴您在第 5.1 节配置的密钥，完成注册。
 4. 登录后确认可以创建、保存、再次打开一个测试条目。
 
-首次注册前，网页静态资源、初始化信息、注册入口、跨域预检，以及官方客户端登录前会调用的公开 config/version 探针（`GET`/`HEAD /config`、`/api/config`、`/api/version`，为静态响应、不含账户数据）可用，其余 API 返回 403（`Administrator setup required`）；因此仅 `/api/version` 返回 200 并不代表初始化已完成。首次注册成功时，系统在同一个 D1 事务中创建管理员并写入初始化标记。只要还有账户存在，首管理员初始化就保持关闭，重新部署也不会重新开启；只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`（注册后按建议删除了该变量的，先重新设置一把新的）。后续用户仅在构建时开启邀请注册（`ENABLE_INVITES=1`，默认关闭）时才能凭邀请码注册；关闭时注册返回 403，也没有邀请面板。
+首次注册前，网页静态资源、初始化信息、注册入口、跨域预检，以及官方客户端登录前会调用的公开 config/version 探针（`GET`/`HEAD /config`、`/api/config`、`/api/version`，为静态响应、不含账户数据）可用，其余 API 返回 403（`Administrator setup required`）；因此仅 `/api/version` 返回 200 并不代表初始化已完成。首次注册成功时，系统在同一个 D1 事务中创建管理员并写入初始化标记。只要还有账户存在，首管理员初始化就保持关闭，重新部署也不会重新开启；只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`（注册后按建议删除了该变量的，先重新设置一把新的）。主密码至少 16 位，须含小写、大写、数字、符号四类，字符种类足够，且不含常见片段或邮箱身份子串；注册与改密时浏览器还会做可选的 Pwned Passwords 泄露检查（k-匿名：只有 SHA-1 前 5 个十六进制字符离开设备），已知泄露的密码会被拒绝。后续用户仅在构建时开启邀请注册（`ENABLE_INVITES=1`，默认关闭）时才能凭邀请码注册；关闭时注册返回 403，也没有邀请面板。
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 
@@ -377,16 +387,20 @@ preview_urls = false
 
 没有签名或没有提供 `--signer-key` 的归档会被直接拒绝；旧版无签名备份必须先在新版本上重新导出。
 
-上传恢复包 ZIP 时，服务端也会再次校验 `signature.json`。信任语义是 OR、且 pin 优先：只要固定了签名公钥，任一 pinned 公钥验签通过即充分，本实例自己的 signer 不再参与校验——新实例即使已生成自己的 signer，也能恢复由 pinned 公钥签署的旧档；pin 存在期间，Cloudflare 侧 signer 被替换也不能为伪造归档背书。没有 pin 时，归档必须通过本实例 signer 的验签。未签名或被篡改的归档会在写入任何数据之前被拒绝。
+上传恢复包 ZIP 时，服务端也会再次校验 `signature.json`。信任语义是双腿 AND、且 pin 优先：只要固定了签名公钥，归档的**每一腿**签名都必须对上对应的 pinned 公钥（ML-DSA-87 腿对 pinned ML-DSA 公钥**且** SLH-DSA 腿对 pinned SLH-DSA 公钥），本实例自己的 signer 不再参与校验——新实例即使已生成自己的 signer，也能恢复由 pinned 公钥签署的旧档；pin 存在期间，Cloudflare 侧 signer 被替换也不能为伪造归档背书。没有 pin 时，归档必须通过本实例 signer 的验签。未签名或被篡改的归档会在写入任何数据之前被拒绝。
 
 **说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json` 双签验签（ML-DSA-87 + SLH-DSA-SHA2-256f，见下）：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
 
 **双签（ML-DSA-87 + SLH-DSA-SHA2-256f）**：新备份由两把独立签名钥匙共同签名——原有的 ML-DSA-87 加一把哈希型 SLH-DSA-SHA2-256f（不同算法族，一族被攻破也伪造不了备份）。两个签名都必须验过，缺任一腿或任一腿被篡改的归档一律拒绝。SLH-DSA 钥匙在升级后第一次备份时自动生成，无需手动重置、不加新设置。导出的签名公钥文件现在同时带两腿（`keyId`/`publicKey` 加 `slhKeyId`/`slhPublicKey`）；面板固定时一次固定两腿，恢复 CLI 解新归档需要这份双腿文件（升级后重新导出一次）。**存量单签旧备份照常可恢复**，用旧签名文件即可。若升级前已固定 ML-DSA 腿，第一次双签备份会要求先把新的 SLH-DSA 腿也固定（导出+固定一次）才继续——这是为了避免产出在“只认 pin”验签下永远恢复不了的归档。回滚到旧代码后，新双签备份在旧代码上不可读（fail-closed）；旧备份各处都可读。重置签名钥匙会同时轮换两腿。
 
+**远程备份配置清单**：新建目的地默认**计划关闭、且不含附件**——不含附件的备份恢复不了附件文件。要真正依赖远程备份：(1) 注册恢复密钥并下载恢复文件（5.5）；(2) 设置 `BACKUP_SETTINGS_ENCRYPTION_KEY` 与 `BACKUP_ALLOWED_HOSTS`，并设置内层密钥 `BACKUP_ENCRYPTION_KEY`；(3) 添加目的地，需要恢复附件文件时显式开启**包含附件**；(4) 开启计划并设置间隔、开始时间、**时区**与保留份数（默认 30）；(5) 手动跑一次备份，再在隔离实例完整演练一次恢复，之后才依赖计划。Pin 是首次信任（TOFU）：第一次固定的签名公钥即成为信任锚，须固定设置时导出并离线保存的那份、带外核对指纹——绝不要在恢复当天固定由可能已被攻陷的服务器首次出示的公钥。
+
+**重置签名钥匙（仅当 signer 解不开时，例如轮换 `ACCOUNT_ENCRYPTION_KEY` 后）**：打开**管理设置 → 备份中心 → 备份签名钥匙**，选择重置，用主密码加 step-up 确认。重置会生成全新的 ML-DSA-87 与 SLH-DSA 两腿，且不会自动 pin 旧 signer。之后导出并固定新的签名公钥文件；旧归档仍需验签时保留旧 pin；再跑一次新备份并演练恢复。旧归档始终用其原始 pinned 公钥验签。
+
 **备份密钥派生（HKDF-SHA512）与封存上下文绑定**：新备份容器（formatVersion 3，套件 `ML-KEM-1024+P-384+XAES-256-GCM+HKDF-SHA512`）全部密钥改用 HKDF-SHA512 派生；存量 HKDF-SHA256 备份照常恢复，把容器冒充另一格式会被拒绝。回滚旧代码后新容器在旧代码上不可读。服务端封存（签名私钥、备份设置）另加 AAD 上下文绑定，下次读写时懒迁移——无需任何操作、不改设置。P-384 是混合 KEM 的经典半边，按 NIST 过渡时间表将在计划禁用（2032 年底后）之前迁移——带版本号的套件标识正是为这次升级预留的。
 
 
-固定公钥的语义（OR）：有 pin 时任一 pinned 公钥验签通过即充分、无需本实例 signer 参与；无 pin 时必须由本实例 signer 验签通过。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的 pinned 公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
+固定公钥的语义（双腿 AND）：有 pin 时每一腿都必须对上对应 pinned 公钥、无需本实例 signer 参与；无 pin 时必须由本实例 signer 验签通过。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的 pinned 公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
 
 **固定签名公钥（推荐），在网页 UI 完成**：打开**管理设置 → 备份中心 → 备份签名密钥**。可以直接在该面板导出签名公钥后点**固定刚导出的公钥**，也可以把离线保存的 `backup-signer-public.json` 内容粘贴到固定框，点**固定签名公钥**。输入主密码（开启 2FA 时再加 step-up 验证码）确认。已固定的公钥列在同一面板，**移除固定**经同样验证后删除。请固定首次配置备份时离线保存的那一份，不要用还原当天从可能已失陷的服务器现下载的。等效管理 API 是 `POST /api/admin/backup/trusted-signer-keys`（`{ keyId, publicKey, slhKeyId, slhPublicKey, masterPasswordHash }`）；UI 是受支持的路径，无需自己处理访问令牌或主密码哈希。
 
@@ -746,6 +760,16 @@ id = "替换为你现有KV命名空间的真实ID"
 4. **销毁旧密文。** 删除旧 user key 下生成的所有备份与导出；旧归档用泄露的钥匙永远能解。若暴露范围可能包括备份恢复私钥或 signer 材料，一并生成新的恢复密钥、重新 pin 签名公钥、重新做备份。
 5. **若实例本身被攻破**，还要轮换 `JWT_SECRET`——轮换本身只使已签令牌失效、不强制重新登录，须删除全部设备以撤销会话（先完成一次备份导出或读取签名公钥，触发 signer 重封装，见 README 升级步骤），并按同一假设审查 `ACCOUNT_ENCRYPTION_KEY` / `BACKUP_SETTINGS_ENCRYPTION_KEY`：它们保护过的东西要重新签发，而不是只换封装。
 
+服务端密钥轮换矩阵（轮换后什么失效、要重做什么）：
+
+| 轮换的钥匙 | 立即影响 | 必须跟进 |
+|---|---|---|
+| `JWT_SECRET` | 已签令牌失效；signer/设置封装可能需重封装 | 跑一次备份导出或读取签名公钥触发重封装；各设备重新登录 |
+| `ACCOUNT_ENCRYPTION_KEY` | 已封装的 signer/设置/恢复行可能解不开 | 重置签名钥匙（两腿）、重新注册恢复密钥、重新 pin、重填目的地凭据、新备份+演练 |
+| `BACKUP_SETTINGS_ENCRYPTION_KEY` | 已保存的目的地凭据解不开 | 重填目的地凭据并验证一次备份 |
+| `BACKUP_ENCRYPTION_KEY` | 用旧钥匙做的内层备份无法恢复 | 只要那些备份还在，旧钥匙就离线保留；新备份用新钥匙 |
+| `ADMIN_SETUP_KEY` | 仅首管理员注册前使用 | 注册后删除；确需重开 setup 时才设新的 |
+
 不要因为“已经改过密码”就继续用旧 user key——本节防的正是这种情况。
 
 ## 12. 日常使用建议
@@ -769,7 +793,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - 备份/恢复加固：恢复 promotion 中途失败时，备份信任锚保留不清掉，重跑同一次恢复即可完成——不要先重新注册密钥。D1 读失败时写请求返回 `503`，不在残缺状态上写入，稍后重试。旧的无签名远程附件索引不被信任：首次备份会全量重传附件 blob 并跳过一轮 prune，签名索引之前的旧归档不再自动清理，须到目的地手动删除。备份运行中退役恢复钥匙、改备份目的地或关计划会中止并报错；等本轮跑完再重试。无签名哈希的 legacy 外部附件恢复时只做 size-only 校验并给出警告，请自行核对。远程恢复内存有界（流式处理），大归档无需装进 Worker 内存。
 - 恢复码与设备：deactivate 或删除单个设备须主密码加 step-up，在 Web Vault 操作（官方客户端会被拒绝；登录/同步/自动填充不受影响）。批量移除所选设备时 step-up 码为一次性、一个码覆盖不了多台，前端会直接拒绝——逐台删除或用删除全部设备。2FA 恢复剥掉全部因子后不发新恢复码；下一首因子绑定时才铸新码。`recover-2fa` 受账号预算限制，5 次/小时。TOTP 验证收紧：登录与 step-up 的 TOTP 猜测预算 5 次/小时（成功退还，主密码预算同为 5 次/小时），窗口为当前 30 秒 ±1 步，容忍验证器与服务器的小幅时钟偏差。条目内容改写超过 20 次/小时须主密码 + step-up（Web Vault 会弹窗索取并重试一次；官方客户端被拒，改用 Web Vault）。设备注册并发冲突返回 `409`，重试注册即可。
 - 部署/CI：`npm run deploy`（及 `deploy:kv`）部署前跑本地 lockfile/域名/双模板配置校验（几秒，不要求 `wrangler.my.toml`；明文 `[vars]` 密钥、未知 section、双模板不一致会被拦下），`deploy:local` 另跑含本地副本的配置漂移检测；双 tsc、全测试与 registry 联网校验在 GitHub Actions CI 里跑，CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。域名同步 job 因上游大改动失败时，须人工核对上游 diff 后本地加 `--allow-large-change` 重跑。`package-lock.json` 中的 npm alias（`foo: npm:bar`）会被供应链校验拒绝，请用真实包名。
-- 导入导出：导入到单个文件夹不再自动归档条目。组织导出导入时 collections 变为文件夹（组织条目及其附件一并包含）。文件内完全重复条目默认跳过（取消勾选则全部导入）；库内已有重复不检测，重复导入同一文件会产生新副本。超过 5000 条的导入自动分片。长笔记上限放宽至约 75KB 明文。加密 ZIP 的 KDF 弱（ZIP 格式固定 PBKDF2-HMAC-SHA1、1000 次）且文件名明文可见：用长且唯一的 ZIP 密码，或优先密码保护 JSON。Dashlane/NordPass 的字段（备注、额外字段、分类）在格式携带时予以保留。
+- 导入导出：导入到单个文件夹不再自动归档条目。组织导出导入时 collections 变为文件夹（组织条目及其附件一并包含）。文件内完全重复条目默认跳过（取消勾选则全部导入）；库内已有重复不检测，重复导入同一文件会产生新副本。大导入自动分片，每片至多 1000 条、4 MiB。长笔记上限放宽至约 75KB 明文。加密 ZIP 的 KDF 弱（ZIP 格式固定 PBKDF2-HMAC-SHA1、1000 次）且文件名明文可见：用长且唯一的 ZIP 密码，或优先密码保护 JSON。Dashlane/NordPass 的字段（备注、额外字段、分类）在格式携带时予以保留。
 - 配置：已知 dummy/占位密钥会被服务端拒绝（fail-closed），须生成真随机密钥，绝不要把 `.dev.vars.example` 的值部署上线。KV 与 R2 双绑时写 R2、读回退 KV、删两边并给出警告；迁移完成后删掉旧绑定。`HIDE_WEB_VAULT=1` 只隐藏 Web Vault 界面，不影响官方客户端的 Passkey connector。CSV 公式中和有一个例外：密码与 TOTP 列永不中和（逐字节保留以便再导入），所以绝不要用电子表格打开 CSV 导出。新绑 TOTP 注册密钥至少 16 个 base32 字符。锁屏后 Send/invite 链接不再写入剪贴板。
 
 - 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，两份 Wrangler 模板与本地 `wrangler.my.toml` 必须同步改同一项；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci` 并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，不要再填 `npm run build` 或裸 `npm run build:ci`。
@@ -849,3 +873,5 @@ id = "替换为你现有KV命名空间的真实ID"
 平时不要轮换。轮换后所有设备须重新登录，生物识别/Passkey 解锁与
 设备信任须重建，离线缓存作废，且**旧备份作废**：恢复旧备份会带回
 旧钥匙，轮换后请删除旧备份并立即重新备份。
+
+约束：轮换须在 Web Vault 用主密码加 step-up（2FA）确认，轮换后所有设备登出；个人 API key 会被清掉、须重建；Send 随保险库一并重加密（已有 Send 链接在客户端重新同步后继续可用，不确定就重新分享）；父条目没有 item key 的 legacy 附件（直接用旧 user key 加密）会挡住轮换，须先修复或删除；大库在浏览器内全量重加密、一次请求提交，请用桌面浏览器与稳定网络，轮换中途不要关标签页。

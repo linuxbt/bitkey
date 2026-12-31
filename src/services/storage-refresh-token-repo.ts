@@ -154,7 +154,7 @@ export async function rejectSpentRefreshTokenDetailed(db: D1Database, tokenKey: 
   const spent = await db.prepare('SELECT family_id, used_at FROM used_refresh_tokens WHERE token = ?')
     .bind(tokenKey).first<{ family_id: string; used_at: number }>();
   if (!spent) return { reason: 'token_not_found_or_expired', userId: null, deviceIdentifier: null };
-  if (Date.now() - spent.used_at < 10_000) {
+  if (Date.now() - spent.used_at < 30_000) {
     return { reason: 'refresh_in_progress', userId: null, deviceIdentifier: null };
   }
   const family = await db.prepare(

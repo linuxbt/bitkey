@@ -1445,6 +1445,17 @@ export default defineConfig(({ mode }) => {
           '**/*totp-qr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
           '**/*totp_qr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
           '**/*totpQr*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          // closeout3: serviceAccount/access-key/signing-key/login/bearer/passwd shapes.
+          '**/*serviceAccount*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*access-key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*accessKey*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*access_key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*signing-key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*signingKey*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*signing_key*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Ll]ogin*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Bb]earer*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
+          '**/*[Pp]asswd*.{json,txt,yaml,yml,toml,ini,conf,cfg,csv,tsv,xml,pdf,docx,xlsx,xls,jsonl,ndjson}',
         ],
       },
       proxy: {

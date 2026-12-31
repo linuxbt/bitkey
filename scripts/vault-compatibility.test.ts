@@ -31,7 +31,7 @@ const encrypt = (value: string) => encryptStr(value, enc, mac);
 test('the web client can download its own XAES attachment with a wrapped file key', async ctx => {
   let metadata: any;
   let blob: ArrayBuffer;
-  const url = 'https://vault.example.test/test-attachment';
+  const url = '/test-attachment';
   const api = async (_path: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
       metadata = JSON.parse(String(init.body));

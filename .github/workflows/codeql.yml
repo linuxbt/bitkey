@@ -82,6 +82,9 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
+          # Fork/Dependabot PRs: read-only token cannot upload SARIF;
+          # the gate below still judges the local SARIF file.
+          upload: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && 'always' || 'never' }}
 
       # Dismiss alerts suppressed in source (see .github/codeql-exclusions.yml).
       # Dismissal is a global property, so this runs on the default branch
@@ -199,6 +202,19 @@ jobs:
                           severity = float(props.get("security-severity"))
                       except (TypeError, ValueError):
                           severity = None
+                      # closeout3: a non-finite or out-of-range score
+                      # (NaN/inf/negative/>10) is malformed metadata,
+                      # not "no severity": fail closed via the
+                      # missing-metadata path instead of comparing
+                      # NaN >= 7.0 as False and passing.
+                      if severity is not None and not (
+                              severity == severity
+                              and severity not in (float("inf"), float("-inf"))
+                              and 0.0 <= severity <= 10.0):
+                          failures.append(
+                              "%s (malformed security-severity %r)"
+                              % (rule_id, props.get("security-severity")))
+                          continue
                       level = result.get("level") or rule.get(
                           "defaultConfiguration", {}).get("level", "warning")
                       # Quality rules carry no security-severity and

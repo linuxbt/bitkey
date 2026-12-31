@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS domain_settings (
   user_id TEXT PRIMARY KEY,
   equivalent_domains TEXT NOT NULL DEFAULT '[]',
-  custom_equivalent_domains TEXT NOT NULL DEFAULT '[]',
+  custom_equivalent_domains TEXT,
   excluded_global_equivalent_domains TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS ciphers (
   folder_id TEXT,
   name TEXT,
   notes TEXT,
-  favorite INTEGER NOT NULL DEFAULT 0,
+  favorite INTEGER,
   data TEXT NOT NULL,
   reprompt INTEGER,
   key TEXT,

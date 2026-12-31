@@ -1747,16 +1747,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       wording, stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-    if (budgetCountedChange) {
-      // One proof covers the next allowance block of overwrites/extensions.
-      try {
-        await new RateLimitService(env.DB).clearBudgetWithWindow(
-          overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, overwriteBucketKey
-        );
-      } catch {
-        // Allowance stays exhausted; the next overwrite proves again.
-      }
-    }
+    // closeout3: allowance clear deferred until the save lands
+    // (below); a failed CAS must not hand out a free block.
   }
 
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
@@ -1782,6 +1774,16 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       ).catch(() => undefined);
     }
     return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
+  }
+  if (budgetCountedChange && (sensitiveChange || bulkOverwrite)) {
+    // One proof covers the next allowance block of overwrites/extensions.
+    try {
+      await new RateLimitService(env.DB).clearBudgetWithWindow(
+        overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, overwriteBucketKey
+      );
+    } catch {
+      // Allowance stays exhausted; the next overwrite proves again.
+    }
   }
   // deep3480: sensitive edits (protection/access widening) leave the
   // same audit trace as delete/remove-password.

@@ -311,6 +311,7 @@ export default function App() {
   const [totpCode, setTotpCode] = useState('');
   const [rememberDevice, setRememberDevice] = useState(false);
   const [totpSubmitting, setTotpSubmitting] = useState(false);
+  const [recoverSubmitting, setRecoverSubmitting] = useState(false);
 
   const [disableTotpOpen, setDisableTotpOpen] = useState(false);
   const [disableTotpPassword, setDisableTotpPassword] = useState('');
@@ -964,6 +965,10 @@ export default function App() {
   }
 
   async function handleRecoverTwoFactorSubmit() {
+    // closeout3: busy guard — a double submit raced two recoveries
+    // (the code rotates on first use, so the second failed or, worse,
+    // consumed the replacement flow).
+    if (recoverSubmitting) return;
     const email = recoverValues.email.trim().toLowerCase();
     const password = recoverValues.password;
     const recoveryCode = recoverValues.recoveryCode.trim();
@@ -971,6 +976,7 @@ export default function App() {
       pushToast('error', t('txt_email_password_and_recovery_code_are_required'));
       return;
     }
+    setRecoverSubmitting(true);
     const generation = beginAuthAttempt();
     try {
       const recovered = await performRecoverTwoFactorLogin(email, password, recoveryCode, defaultKdfIterations);
@@ -991,6 +997,8 @@ export default function App() {
       if (!dropStaleAuthAttempt(generation)) {
         pushToast('error', error instanceof Error ? error.message : t('txt_recover_2fa_failed'));
       }
+    } finally {
+      setRecoverSubmitting(false);
     }
   }
 
@@ -1014,17 +1022,19 @@ export default function App() {
       pushToast('error', t(passwordIssue));
       return;
     }
-    const breachIssue = await validateMasterPasswordBreached(registerValues.password);
-    if (breachIssue) {
-      pushToast('error', t(breachIssue));
-      return;
-    }
     if (registerValues.password !== registerValues.password2) {
       pushToast('error', t('txt_passwords_do_not_match'));
       return;
     }
+    // closeout3: claim the pending slot BEFORE the async breach
+    // check; setting it after left a double-submit window.
     setPendingAuthAction('register');
     try {
+      const breachIssue = await validateMasterPasswordBreached(registerValues.password);
+      if (breachIssue) {
+        pushToast('error', t(breachIssue));
+        return;
+      }
       const resp = await performRegistration({
         email: registerValues.email,
         name: registerValues.name,
@@ -2576,7 +2586,11 @@ export default function App() {
   }, [publicSendMatch, hashPath]);
 
   useEffect(() => {
-    if (phase === 'app' && location === '/' && !isPublicSendRoute) navigate('/vault');
+    // closeout3: an unlocked session landing on any auth route goes
+    // to the vault, not just '/'.
+    if (phase === 'app' && !isPublicSendRoute
+      && (location === '/' || location === '/login' || location === '/register'
+        || location === '/lock' || location === '/recover-2fa')) navigate('/vault');
   }, [phase, location, isPublicSendRoute, navigate]);
 
   useEffect(() => {
@@ -2592,7 +2606,7 @@ export default function App() {
   }, [phase, isImportHashRoute, location, navigate]);
 
   useEffect(() => {
-    if (phase === 'app' && !isAdminProfile(profile) && (location === '/backup' || location === '/logs') && !profileQuery.isFetching) {
+    if (phase === 'app' && !isAdminProfile(profile) && (location === '/backup' || location === '/logs' || location === '/admin') && !profileQuery.isFetching) {
       navigate('/vault');
     }
   }, [phase, profile?.role, profileQuery.isFetching, location, navigate]);
@@ -2768,6 +2782,11 @@ export default function App() {
       // / unsaved-edit guard, via onSuccess) risks a blocked reload
       // stranding a zombie session on revoked credentials.
       try { onSuccess?.(); } catch { /* keep cleaning up */ }
+      // closeout3: other tabs still hold the old user key decrypted;
+      // broadcast logout (as logoutNow does) and clear any copied
+      // secret before this tab reloads.
+      if (!IS_DEMO_MODE) broadcastLockSync('logout');
+      void clearCopiedClipboardNow();
       for (const cleanup of [
         () => clearOfflineUnlockRecord(),
         () => clearProfileSnapshot(),

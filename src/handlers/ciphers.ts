@@ -3381,6 +3381,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       ).catch(() => undefined);
     }
   };
+  const pendingProofClears: Array<{
+    key: string; windowSeconds: number; bucketKey?: string;
+  }> = [];
   const settleClearedBudget = (bucketKey?: string): void => {
     for (let i = budgetReservations.length - 1; i >= 0; i -= 1) {
       if (budgetReservations[i].bucketKey === bucketKey) budgetReservations.splice(i, 1);
@@ -3518,48 +3521,33 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       await refundUpdateBudgets();
       return attachRotatedRecoveryCode(denied, stepUpResult);
     }
+    // closeout3: proof clears are deferred until the write lands
+    // (below, after cipherStored); a failed CAS/quota write must
+    // not hand out a free allowance block.
     if (bulkOverwrite) {
-      // One proof covers the next allowance block of bulk overwrites.
-      try {
-        await new RateLimitService(env.DB).clearBudgetWithWindow(
-          overwriteBudgetKey, CIPHER_OVERWRITE_WINDOW_SECONDS, overwriteBucketKey
-        );
-        settleClearedBudget(overwriteBucketKey);
-      } catch {
-        // Allowance stays exhausted; the next overwrite proves again.
-      }
+      pendingProofClears.push({
+        key: overwriteBudgetKey,
+        windowSeconds: CIPHER_OVERWRITE_WINDOW_SECONDS,
+        bucketKey: overwriteBucketKey,
+      });
     }
     if (bulkArchive) {
-      // One proof covers the next allowance block of bulk operations,
-      // exactly as bulkCipherBudgetGate resets after a proven batch.
-      try {
-        await new RateLimitService(env.DB).clearBudgetWithWindow(
-          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkBucketKey
-        );
-        settleClearedBudget(bulkBucketKey);
-      } catch {
-        // Allowance stays exhausted; the next archive proves again.
-      }
+      pendingProofClears.push({
+        key: bulkBudgetKey, windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+        bucketKey: bulkBucketKey,
+      });
     }
     if (bulkMove) {
-      try {
-        await new RateLimitService(env.DB).clearBudgetWithWindow(
-          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkMoveBucketKey
-        );
-        settleClearedBudget(bulkMoveBucketKey);
-      } catch {
-        // Allowance stays exhausted; the next move proves again.
-      }
+      pendingProofClears.push({
+        key: bulkBudgetKey, windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+        bucketKey: bulkMoveBucketKey,
+      });
     }
     if (bulkFavorite) {
-      try {
-        await new RateLimitService(env.DB).clearBudgetWithWindow(
-          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkFavoriteBucketKey
-        );
-        settleClearedBudget(bulkFavoriteBucketKey);
-      } catch {
-        // Allowance stays exhausted; the next flip proves again.
-      }
+      pendingProofClears.push({
+        key: bulkBudgetKey, windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+        bucketKey: bulkFavoriteBucketKey,
+      });
     }
   }
 
@@ -3578,6 +3566,16 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400),
       stepUpResult
     );
+  }
+  // closeout3: the write landed; now settle the deferred proof clears.
+  for (const clear of pendingProofClears) {
+    try {
+      await new RateLimitService(env.DB).clearBudgetWithWindow(
+        clear.key, clear.windowSeconds, clear.bucketKey);
+      settleClearedBudget(clear.bucketKey);
+    } catch {
+      // Allowance stays exhausted; the next overwrite proves again.
+    }
   }
   // Rejected updates must not modify attachment metadata either.
   // deep23040: the cipher row already landed above, so a metadata
@@ -3681,6 +3679,7 @@ export async function handleDeleteCipher(
       userId,
       cipherAuditLog(request, userId, 'cipher.delete.soft', { id: cipher.id, type: cipher.type, folderId: cipher.folderId ?? null })
     );
+    await settleBulkBudgetClear(env, userId, budgetReservation);
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
     await maybePruneAuditLogsAfterWrite(storage);
@@ -3706,6 +3705,7 @@ export async function handleDeleteCipher(
     if (!saved) await refundBulkBudget(env, userId, budgetReservation, 0);
     return cipherCasFailureResponse(storage, id, userId);
   }
+  await settleBulkBudgetClear(env, userId, budgetReservation);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
   await maybePruneAuditLogsAfterWrite(storage);
@@ -3773,7 +3773,9 @@ async function deleteCapturedAttachmentBlobs(
   storage: StorageService,
   captured: CapturedAttachmentBlobs
 ): Promise<void> {
-  if (!captured.blobKeys.length) return;
+  // closeout3: rows with no blob key (legacy/pending residue) must
+  // still be deleted; only a fully empty capture may early-return.
+  if (!captured.blobKeys.length && !captured.attachmentIds.length) return;
   // Attachment rows normally cascade with the cipher row; delete any
   // survivors explicitly so no row points at a removed blob.
   await storage.bulkDeleteAttachmentsByIds(captured.attachmentIds);
@@ -4078,6 +4080,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     await refundBulkBudget(env, userId, budgetReservation, 0);
     return attachRotatedRecoveryCode(await cipherCasFailureResponse(storage, id, userId), stepUpResult);
   }
+  await settleBulkBudgetClear(env, userId, budgetReservation);
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -4118,6 +4121,25 @@ const CIPHER_BULK_MAX_IDS = 20000;
 interface BulkBudgetReservation {
   units: number;
   bucketKey?: string;
+  // closeout3: proof succeeded over-budget; the allowance clear is
+  // deferred until the write actually lands (settleBulkBudgetClear),
+  // so a failed write does not hand out a free allowance block.
+  pendingClearBucketKey?: string;
+  proofCleared?: boolean;
+}
+
+async function settleBulkBudgetClear(
+  env: Env, userId: string, reservation: BulkBudgetReservation
+): Promise<void> {
+  if (!reservation.proofCleared) return;
+  reservation.proofCleared = false;
+  try {
+    await new RateLimitService(env.DB).clearBudgetWithWindow(
+      `${userId}:cipher-bulk`, CIPHER_BULK_WINDOW_SECONDS,
+      reservation.pendingClearBucketKey);
+  } catch {
+    // Allowance stays exhausted; the next bulk operation proves again.
+  }
 }
 
 async function refundBulkBudget(
@@ -4126,6 +4148,7 @@ async function refundBulkBudget(
   reservation: BulkBudgetReservation,
   changed: number
 ): Promise<void> {
+  if (changed > 0) await settleBulkBudgetClear(env, userId, reservation);
   const units = reservation.units - Math.max(0, changed);
   if (units <= 0) return;
   reservation.units = Math.max(0, changed);
@@ -4166,10 +4189,11 @@ async function bulkCipherBudgetGate(
   if (!overBudget) return null;
   const denied = await verifySensitiveOperationProof(env, storage, userId, body, wording, stepUpResult);
   if (denied) return denied;
-  try {
-    await new RateLimitService(env.DB).clearBudgetWithWindow(budgetKey, CIPHER_BULK_WINDOW_SECONDS, allowanceBucketKey);
-  } catch {
-    // Allowance stays exhausted; the next bulk operation proves again.
+  // closeout3: defer the allowance clear until the caller's write
+  // lands (settleBulkBudgetClear / refundBulkBudget with changed>0).
+  if (reservation) {
+    reservation.proofCleared = true;
+    reservation.pendingClearBucketKey = allowanceBucketKey;
   }
   return null;
 }
@@ -4396,6 +4420,7 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
     await refundBulkBudget(env, userId, budgetReservation, 0);
     return cipherCasFailureResponse(storage, id, userId);
   }
+  await settleBulkBudgetClear(env, userId, budgetReservation);
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);

@@ -320,11 +320,15 @@ function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
       userId: row.user_id,
       type: Number(row.type) || Number(parsed.type) || 1,
       folderId,
-      name: row.name ?? parsed.name ?? null,
-      notes: row.notes ?? parsed.notes ?? null,
+      // closeout3: a legacy empty-string column must not shadow the
+      // JSON copy (same rule as folder_id above); first non-empty
+      // wins, and the response EncString validation still judges it.
+      name: [row.name, parsed.name].find((v) => typeof v === 'string' && v.trim() !== '') ?? null,
+      notes: [row.notes, parsed.notes].find((v) => typeof v === 'string' && v.trim() !== '') ?? null,
       favorite: row.favorite != null ? isFavoriteValue(row.favorite) : isFavoriteValue(parsed.favorite),
-      reprompt: row.reprompt ?? parsed.reprompt ?? 0,
-      key: row.key ?? parsed.key ?? null,
+      reprompt: [row.reprompt, parsed.reprompt].find(
+        (v) => typeof v === 'number' && Number.isFinite(v)) ?? 0,
+      key: [row.key, parsed.key].find((v) => typeof v === 'string' && v.trim() !== '') ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       // deep2160: empty-string stamps are null, not trash/archive.

@@ -1367,13 +1367,16 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // one folder here; count the merges so the summary warns
         // instead of reporting a clean import.
         let mergedFolderCount = 0;
+        let emptyNameFolderCount = 0;
         if (mode === 'original') {
           const folderIndexByLegacyId = new Map<string, number>();
           const folderIndexByName = new Map<string, number>();
           for (let i = 0; i < payload.folders.length; i++) {
             const folderRaw = (payload.folders[i] || {}) as Record<string, unknown>;
             const name = String(folderRaw.name || '').trim();
-            if (!name) continue;
+            // closeout3: count empty-name folders for the summary
+            // warning instead of dropping them silently.
+            if (!name) { emptyNameFolderCount += 1; continue; }
             let folderIndex = folderIndexByName.get(name);
             if (folderIndex == null) {
               folderIndex = nextPayload.folders.length;
@@ -1435,7 +1438,14 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           // every plaintext-imported item's creation time to now.
           for (const stateKey of ['deletedDate', 'archivedDate', 'creationDate'] as const) {
             const stateValue = raw[stateKey];
-            if (typeof stateValue === 'string' && stateValue.trim()) cipherPayload[stateKey] = stateValue;
+            // closeout3: numeric epoch / boolean-true state markers
+            // ride along too — the server normalizes them; dropping
+            // them here resurrected trashed/archived items.
+            if ((typeof stateValue === 'string' && stateValue.trim())
+              || (typeof stateValue === 'number' && Number.isFinite(stateValue) && stateValue > 0)
+              || stateValue === true) {
+              (cipherPayload as Record<string, unknown>)[stateKey] = stateValue;
+            }
           }
           nextPayload.ciphers.push(cipherPayload);
         }
@@ -1468,7 +1478,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, (payload.unsupportedSectionCount || 0) + mergedFolderCount, mergedFolderCount > 0 ? [...new Set([...(payload.unsupportedSections || []), 'duplicate folder names (merged into one folder)'])] : payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0), importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, (payload.unsupportedSectionCount || 0) + mergedFolderCount + emptyNameFolderCount, (mergedFolderCount > 0 || emptyNameFolderCount > 0) ? [...new Set([...(payload.unsupportedSections || []), ...(mergedFolderCount > 0 ? ['duplicate folder names (merged into one folder)'] : []), ...(emptyNameFolderCount > 0 ? ['folders with empty names (skipped; their items import unfiled)'] : [])])] : payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0), importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
       },
 
       async importEncryptedRaw(

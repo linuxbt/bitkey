@@ -11,7 +11,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-hub';
 import { readAccountSignatures } from '../../shared/account-signatures';
-import { looksLikeWrappedUserKey } from './accounts';
+import { looksLikeWrappedUserKey, looksLikeXaesEncString } from './accounts';
 import { revisionBumpStatement } from '../services/storage-revision-repo';
 
 // POST /api/accounts/key-management/rotate-user-key
@@ -30,6 +30,10 @@ import { revisionBumpStatement } from '../services/storage-revision-repo';
 //    if the revision, security stamp, status or wrapped key moved
 //    between the check and the write (concurrent rotation or
 //    password change);
+//  - the commit runs in the ordinary Worker (not a Durable Object):
+//    the transform is client-side, but parsing/validating a very
+//    large payload still spends free-plan Worker CPU, so huge
+//    vaults may need a paid plan or a smaller vault to rotate;
 //  - one D1 batch updates every row plus the users row (new
 //    wrapped key, rewrapped private key/signatures, new security
 //    stamp, api key cleared), deletes refresh/trusted tokens,
@@ -115,6 +119,12 @@ export async function handleRotateUserKey(
   // key; keeping it (or resubmitting it unchanged) leaves key
   // material the new user key cannot unwrap. It must be rewrapped
   // and resubmitted, exactly like account signatures below.
+  // closeout3: shape-gate the rewrapped private key like the keys
+  // endpoint; a malformed value would brick account-key use after
+  // the batch commits and the old wrapping is gone.
+  if (newPrivateKey && !looksLikeXaesEncString(newPrivateKey)) {
+    return errorResponse('New private key is not a valid encrypted string', 400);
+  }
   if (user.privateKey && (!newPrivateKey || newPrivateKey === user.privateKey)) {
     return errorResponse(
       'Account private key must be rewrapped under the new user key and resubmitted', 400);
@@ -123,6 +133,14 @@ export async function handleRotateUserKey(
   if (body.signatures !== undefined) {
     const signatures = readAccountSignatures(body.signatures);
     if (!signatures) return errorResponse('Invalid account signatures', 400);
+    // closeout3: the wrapped signing key must actually be rewrapped
+    // under the new user key; resubmitting the old wrapping strands
+    // it under the leaked key.
+    if (user.accountSignatures
+        && signatures.wrappedSigningKey === user.accountSignatures.wrappedSigningKey) {
+      return errorResponse(
+        'Account signatures must be rewrapped under the new user key and resubmitted', 400);
+    }
     nextSignatures = signatures;
   } else if (user.accountSignatures) {
     return errorResponse(
@@ -232,8 +250,12 @@ export async function handleRotateUserKey(
   // batch back.
   const guardKey = `user-key-rotation-guard:${userId}:${generateUUID()}`;
   try {
+    // closeout3: value is "<createdAt>:<expectedRevision>" so the
+    // orphan sweep ages the guard by its creation time, not by the
+    // (possibly days-old) revision it guards — the old bare-revision
+    // value let the sweep delete a live guard mid-rotation.
     await db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
-      .bind(guardKey, expectedRevision).run();
+      .bind(guardKey, `${now}:${expectedRevision}`).run();
   } catch {
     return attachRotatedRecoveryCode(errorResponse(
       'Rotation aborted without changes; sync and retry', 409), stepUpResult);

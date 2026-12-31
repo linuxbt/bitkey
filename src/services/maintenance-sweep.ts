@@ -426,8 +426,12 @@ export async function runMaintenanceSweep(
     "OR creation_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*' " +
     'LIMIT ?)',
     [new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString(), maxDeletes], deleted, 'authRequestsExpired');
-  // Rotation guard orphans: the guard row's value is the expected
-  // revision ISO at rotation start; the batch deletes its own guard
+  // Rotation guard orphans: the guard row's value is
+  // "<createdAt>:<expectedRevision>" (closeout3; legacy rows carry
+  // the bare expected-revision ISO) — either way the value starts
+  // with the ISO the age check below compares, so new guards age by
+  // creation time and legacy guards keep their old judging. The
+  // batch deletes its own guard
   // on success and the handler deletes it on failure, so a guard
   // older than a day (or a 'consumed' marker, which only ever
   // exists inside the atomic batch) is crash residue. Prefix +

@@ -41,10 +41,10 @@ ACCOUNT_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
 # Third independent 32-byte standard-Base64 value. Required before saving
 # WebDAV/S3 backup destination settings locally. Remote-backup only:
-# if you are not testing remote backups, either generate a real value
-# anyway or delete/comment this line — a leftover placeholder value
+# commented out by default: uncomment and generate a real value only
+# when testing remote backups — a leftover placeholder value
 # fails the whole site closed (500), it is not ignored.
-BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
+# BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
 # Optional inner backup layer (local or remote backups): another
 # independent 32-byte standard-Base64

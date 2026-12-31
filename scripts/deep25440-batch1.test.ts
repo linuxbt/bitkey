@@ -130,7 +130,7 @@ test('deep25440 A-L1: token_reused deletes device trust and clears trust cookie'
   assert.equal(f.trustedCount('dev-a'), 2, 'normal rotation keeps trust');
 
   // Replay the spent token after the in-progress grace window.
-  const replayAt = Date.now() + 15_000;
+  const replayAt = Date.now() + 35_000;
   ctx.mock.method(Date, 'now', () => replayAt);
   const replay = await handleToken(
     f.req({ grant_type: 'refresh_token' }, '/identity/connect/token', webHeaders), f.env);

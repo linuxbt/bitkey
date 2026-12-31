@@ -564,6 +564,18 @@ export function validateLockfilePackages(packages, overrides = {}) {
     }
   }
   for (const [depName, spec] of Object.entries(overrides || {})) {
+    // closeout3: override keys must be plain package names (no
+    // name@range selector syntax) and ranges must not be wildcards
+    // (*, x, latest, >=0) that silently float to any version.
+    if (!PACKAGE_NAME_RE.test(depName)) {
+      problems.push(`package.json: overrides key ${depName} is not a plain package name`);
+    }
+    if (typeof spec === 'string'
+        && (/^(?:\*|x|X|latest)$/.test(spec.trim())
+          || /(?:^|\|\|)\s*(?:\*|x|X)(?:\s|$)/.test(spec)
+          || /^>=\s*0(?:\.0){0,2}$/.test(spec.trim()))) {
+      problems.push(`package.json: overrides.${depName} is a wildcard range: ${spec}`);
+    }
     if (typeof spec === 'string' && satisfiesRange('0.0.0', spec) === null && satisfiesRange('1.0.0', spec) === null) {
       problems.push(`package.json: overrides.${depName} is not a plain semver range: ${spec}`);
     }
@@ -2241,6 +2253,14 @@ const MUST_IGNORE = [
   'totp-qr.png.json',
   'nested/totp_qr.txt',
   'totpQr.pdf',
+  // closeout3: serviceAccount/access-key/signing-key/login/bearer/passwd shapes.
+  'serviceAccount.json',
+  'nested/my-access-key.txt',
+  'signingKey.yaml',
+  'login-dump.csv',
+  'bearer-token.json',
+  'passwd.txt',
+  'nested/access_key.toml',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

@@ -230,7 +230,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'; // deep115440 batch10: custom_equivalent_domains/favorite ALTERs are nullable with no default so legacy rows keep their equivalent_domains / data-JSON fallback; existing DBs rerun the idempotent schema ensure once (columns already added keep their shape, missing ones now land nullable)
+const STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'; // closeout3: fresh CREATEs for custom_equivalent_domains/favorite are nullable like the legacy ALTERs, so NULL rows restore into fresh instances; existing DBs rerun the idempotent schema ensure once (harmless)
 // deep115440 batch10: probe every table the schema ensure creates
 // and every ALTER-added column, not a hand-picked subset — a reused
 // D1 missing e.g. folders or ciphers.notes kept a current version

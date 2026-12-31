@@ -472,6 +472,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
         </div>
       </Route>
       <Route path="/admin">
+        {isAdmin ? (
         <div className="stack">
           {props.mobileLayout && (
             <div className="mobile-settings-subhead">
@@ -498,6 +499,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             />
           </Suspense></ChunkErrorBoundary>
         </div>
+        ) : null}
       </Route>
       <Route path="/logs">
         {isAdmin ? (

@@ -2,7 +2,7 @@ import { t } from '../i18n';
 import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, encryptStr, pbkdf2 } from '../crypto';
 import { deriveSendKeyParts as toSendKeyParts, looksLikeCipherString } from '../app-support';
 import type { Send, SendDraft, SessionState } from '../types';
-import { createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch, type SensitiveOperationProof } from './shared';
+import { assertSameOriginUrl, createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch, type SensitiveOperationProof } from './shared';
 
 function toIsoDateFromDays(value: string, required: boolean): string | null {
   const raw = String(value || '').trim();
@@ -536,7 +536,7 @@ export async function accessPublicSendFile(sendId: string, fileId: string, keyPa
   }
   const body = await parseJson<{ url?: string }>(resp);
   if (!body?.url) throw new Error('Missing file URL');
-  return body.url;
+  return assertSameOriginUrl(body.url);
 }
 
 export async function decryptPublicSend(accessData: unknown, urlSafeKey: string): Promise<unknown> {

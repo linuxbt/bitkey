@@ -159,7 +159,7 @@ test('public keys: two legacy active rows -> index failure logs, continues, data
   ).get(), 'index created on retry after duplicates resolved');
 });
 
-test('custom/favorite ALTERs nullable no default; CREATE unchanged', async (ctx) => {
+test('custom/favorite ALTERs nullable no default; CREATE aligned nullable', async (ctx) => {
   const { sqlite, db } = fixture(ctx);
   // Legacy tables predating both columns, with rows whose fallback
   // data lives in equivalent_domains / the cipher data JSON.
@@ -190,22 +190,23 @@ test('custom/favorite ALTERs nullable no default; CREATE unchanged', async (ctx)
     (sqlite.prepare('SELECT favorite AS v FROM ciphers').get() as any).v,
     null, 'legacy row reads NULL -> data-JSON favorite fallback');
 
-  // Fresh CREATE keeps NOT NULL + defaults.
+  // Fresh CREATE matches the ALTER shape (nullable, no default) so
+  // legacy NULL rows restore into a fresh database (closeout3).
   const fresh = fixture(ctx);
   await ensureStorageSchema(fresh.db);
   const freshCustom = columnInfo(fresh.sqlite, 'domain_settings', 'custom_equivalent_domains');
-  assert.equal(freshCustom.notnull, 1);
-  assert.equal(freshCustom.dflt_value, "'[]'");
+  assert.equal(freshCustom.notnull, 0);
+  assert.equal(freshCustom.dflt_value, null);
   const freshFavorite = columnInfo(fresh.sqlite, 'ciphers', 'favorite');
-  assert.equal(freshFavorite.notnull, 1);
-  assert.equal(freshFavorite.dflt_value, '0');
+  assert.equal(freshFavorite.notnull, 0);
+  assert.equal(freshFavorite.dflt_value, null);
 });
 
 test('cold probe: all tables + all ALTER columns in one batch; missing pieces self-heal', async (ctx) => {
   const { sqlite, db, batches } = fixture(ctx);
   await ensureStorageSchema(db);
   sqlite.prepare('INSERT INTO config(key, value) VALUES (?, ?)')
-    .run('schema.version', '2026-12-27-deep115440');
+    .run('schema.version', '2026-12-31-closeout3');
   const storage = new StorageService(db);
   const resetCold = () => { (StorageService as any).schemaVerified = false; };
 

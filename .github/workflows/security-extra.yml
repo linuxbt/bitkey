@@ -63,7 +63,7 @@ jobs:
       scan-args: |-
         --recursive
         ./
-      upload-sarif: true
+      upload-sarif: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
       fail-on-vuln: true
 
   npm-audit:
@@ -274,7 +274,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/semgrep-rules"
-          curl -fsSL --retry 3 --max-time 120 \
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 120 \
             https://semgrep.dev/c/p/default \
             -o "$RUNNER_TEMP/semgrep-rules/p-default.yml"
           grep -q '^rules:' "$RUNNER_TEMP/semgrep-rules/p-default.yml"
@@ -297,7 +297,9 @@ jobs:
           cp "$RUNNER_TEMP/semgrep-out/semgrep.sarif" semgrep.sarif
 
       - name: Upload Semgrep SARIF
-        if: always() && hashFiles('semgrep.sarif') != ''
+        # Fork/Dependabot PRs get a read-only token: security-events
+        # upload would fail the job. The gate below still runs.
+        if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
         uses: github/codeql-action/upload-sarif@411bbbe57033eedfc1a82d68c01345aa96c737d7
         with:
           sarif_file: semgrep.sarif

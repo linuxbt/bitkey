@@ -105,8 +105,8 @@ All notable changes to Bitkey are recorded here. Version history before
   import/export, sync, Sends, attachments and the web vault, each with
   regression tests in `scripts/`.
 - A known dummy/placeholder value in any of `JWT_SECRET`,
-  `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY` or
-  `ADMIN_SETUP_KEY` fails closed site-wide (`500`) and skips all cron
+  `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY`,
+  `BACKUP_ENCRYPTION_KEY` or `ADMIN_SETUP_KEY` fails closed site-wide (`500`) and skips all cron
   work, including scheduled backups; replace placeholders with real
   random values (or delete/not set the variable).
 - Deep600 audit batch: archive-duplicate retention guard, trust-anchor

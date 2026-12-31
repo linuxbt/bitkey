@@ -38,10 +38,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE users ADD COLUMN kdf_parallelism INTEGER',
 
   'CREATE TABLE IF NOT EXISTS domain_settings (' +
-  'user_id TEXT PRIMARY KEY, equivalent_domains TEXT NOT NULL DEFAULT \'[]\', custom_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', updated_at TEXT NOT NULL, ' +
+  'user_id TEXT PRIMARY KEY, equivalent_domains TEXT NOT NULL DEFAULT \'[]\', custom_equivalent_domains TEXT, excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', updated_at TEXT NOT NULL, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
-  // deep115440 batch10: nullable, no default (CREATE above keeps
-  // NOT NULL DEFAULT '[]'). A legacy equivalent-only row must read
+  // deep115440 batch10: nullable, no default (CREATE above matches
+  // since closeout3, so a NULL row restored into a fresh instance
+  // is accepted exactly as on a legacy one). A legacy equivalent-only row must read
   // back NULL so the mapper synthesizes custom rules from
   // equivalent_domains; a materialized '[]' is a valid "owner
   // deleted every rule" value and would shadow that fallback.
@@ -54,14 +55,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
 
   'CREATE TABLE IF NOT EXISTS ciphers (' +
   'id TEXT PRIMARY KEY, user_id TEXT NOT NULL, type INTEGER NOT NULL, folder_id TEXT, name TEXT, notes TEXT, ' +
-  'favorite INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, reprompt INTEGER, key TEXT, ' +
+  'favorite INTEGER, data TEXT NOT NULL, reprompt INTEGER, key TEXT, ' +
   'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
   'ALTER TABLE ciphers ADD COLUMN archived_at TEXT',
   'ALTER TABLE ciphers ADD COLUMN folder_id TEXT',
   'ALTER TABLE ciphers ADD COLUMN notes TEXT',
-  // deep115440 batch10: nullable, no default (CREATE above keeps
-  // NOT NULL DEFAULT 0). A legacy row's favorite lives in the data
+  // deep115440 batch10: nullable, no default (CREATE above matches
+  // since closeout3). A legacy row's favorite lives in the data
   // JSON and the mapper falls back to it only when the column is
   // NULL; a materialized 0 would shadow it and unfavorite the item.
   'ALTER TABLE ciphers ADD COLUMN favorite INTEGER',

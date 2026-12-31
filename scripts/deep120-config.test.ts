@@ -29,7 +29,7 @@ test('22: known dummy/placeholder secret shapes are detected', () => {
 test('22: every secret placeholder in .dev.vars.example is rejected', () => {
   const example = read('.dev.vars.example');
   for (const name of ['JWT_SECRET', 'ACCOUNT_ENCRYPTION_KEY', 'BACKUP_SETTINGS_ENCRYPTION_KEY', 'ADMIN_SETUP_KEY']) {
-    const match = example.match(new RegExp(`^${name}=(.+)$`, 'm'));
+    const match = example.match(new RegExp(`^#?\\s*${name}=(.+)$`, 'm'));
     assert.ok(match, `${name} present in example`);
     assert.equal(isKnownDummySecret(match[1].trim()), true, `${name} placeholder must be rejected`);
   }

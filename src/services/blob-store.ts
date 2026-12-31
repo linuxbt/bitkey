@@ -201,8 +201,8 @@ export async function getBlobObject(env: Env, key: string): Promise<BlobObject |
  * Existence check without loading the object body. The upload paths
  * only need to know whether a blob is already present; a full KV get
  * would materialize up to 25MB just to answer that. R2 uses head, KV
- * uses a one-key prefix list; backends (or test doubles) without those
- * fall back to get + cancel. Both bound backends are checked, matching
+ * uses a streamed get + cancel (list's free-plan quota is far
+ * smaller than reads'). Both bound backends are checked, matching
  * getBlobObject's read fallback.
  */
 export async function blobObjectExists(env: Env, key: string): Promise<boolean> {
@@ -220,12 +220,20 @@ export async function blobObjectExists(env: Env, key: string): Promise<boolean> 
     if (!hasKvStorage(env)) return false;
   }
   if (hasKvStorage(env)) {
-    if (typeof env.ATTACHMENTS_KV.list === 'function') {
-      const page = await env.ATTACHMENTS_KV.list({ prefix: key, limit: 1 });
-      return page.keys.some((entry) => entry.name === key);
+    // closeout3: KV list has a tiny free-plan daily quota (1,000/day)
+    // that upload existence checks burned through; a streamed get +
+    // immediate cancel answers existence from the read quota instead
+    // and never materializes the object. Test doubles without a
+    // stream get fall back to getWithMetadata.
+    try {
+      const stream = await env.ATTACHMENTS_KV.get(key, 'stream');
+      if (!stream) return false;
+      await stream.cancel().catch(() => undefined);
+      return true;
+    } catch {
+      const result = await env.ATTACHMENTS_KV.getWithMetadata<KVBlobMetadata>(key, 'arrayBuffer');
+      return !!result.value;
     }
-    const result = await env.ATTACHMENTS_KV.getWithMetadata<KVBlobMetadata>(key, 'arrayBuffer');
-    return !!result.value;
   }
   return false;
 }

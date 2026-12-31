@@ -164,7 +164,7 @@ test('J5/J6: migration synced with runtime triggers and schema version bumped', 
     assert.ok(migration.indexOf(sql + ';') >= 0, sql.slice(0, 60));
   }
   assert.match(read('src/services/storage.ts'),
-    /STORAGE_SCHEMA_VERSION = '2026-12-27-deep115440'/);
+    /STORAGE_SCHEMA_VERSION = '2026-12-31-closeout3'/);
 });
 
 test('J6: insane vault-usage and rate-limit counters rerun ensure and heal', async (ctx) => {
@@ -189,7 +189,7 @@ test('J6: insane vault-usage and rate-limit counters rerun ensure and heal', asy
   await new StorageService(f.db, accountKey).initializeDatabase();
   assert.equal(
     f.one("SELECT value FROM config WHERE key = 'schema.version'").value,
-    '2026-12-27-deep115440');
+    '2026-12-31-closeout3');
 
   // Poison both counters; the version stamp stays current, so
   // only the cold probe sanity can force the ensure rerun.

@@ -45,8 +45,12 @@ async function transformText(
   required = false,
 ): Promise<string | null> {
   if (value == null) return null;
-  if (!ENC_STRING.test(value)) {
-    if (required && ANY_ENC_STRING.test(value)) {
+  // closeout3: judge the trimmed value — a whitespace-padded
+  // EncString (" 7.… ") matched neither pattern and sailed through
+  // byte-identical under the old key on required fields.
+  const trimmed = value.trim();
+  if (!ENC_STRING.test(trimmed)) {
+    if (required && ANY_ENC_STRING.test(trimmed)) {
       throw new Error(
         'A vault item without an item key has a field in a legacy '
         + 'encryption format that cannot be rotated; rotation '
@@ -55,7 +59,7 @@ async function transformText(
     return value;
   }
   try {
-    const plain = await decryptStr(value, oldKey.enc, oldKey.kid);
+    const plain = await decryptStr(trimmed, oldKey.enc, oldKey.kid);
     return await encryptStr(plain, newKey.enc, newKey.kid);
   } catch {
     // closeout P0-1: a cipher with no item key encrypts its fields
@@ -126,7 +130,7 @@ export async function buildRotationPayload(input: {
   ciphers: RawCipherRow[];
   folders: RawFolderRow[];
   sends: RawSendRow[];
-  attachmentRows: Array<{ id: string; fileName: string; key?: string | null }>;
+  attachmentRows: Array<{ id: string; cipherId?: string; fileName: string; key?: string | null }>;
   encryptedPrivateKey: string | null;
   accountSignatures: Record<string, unknown> | null;
   oldKey: XaesKeyParts;
@@ -150,6 +154,8 @@ export async function buildRotationPayload(input: {
       key,
     });
   }
+  const parentHasItemKey = new Map(
+    input.ciphers.map((cipher) => [cipher.id, !!cipher.key]));
   for (const attachment of input.attachmentRows) {
     // closeout P0-1: a legacy attachment with no attachment key
     // has its blob encrypted directly under the user key. The
@@ -161,16 +167,35 @@ export async function buildRotationPayload(input: {
         + 'directly under the current user key and cannot be rotated '
         + 'in place; download it, delete it, rotate, then re-upload');
     }
+    // closeout3: when the parent cipher has no item key, the
+    // attachment key/fileName are wrapped directly under the user
+    // key — the item-key fallback (keep byte-identical) would strand
+    // the old wrapping. Require both to actually transform; a
+    // parent with an item key keeps the fallback (AEAD decides).
+    const parentDirect = attachment.cipherId !== undefined
+      && parentHasItemKey.get(attachment.cipherId) === false;
     let attachmentKey: string | null = null;
     if (attachment.key) {
       // Usually item-key wrapped (stays); user-key wrapped rewraps.
       attachmentKey = await rewrapKeyString(
         attachment.key, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid)
-        ?? attachment.key;
+        ?? (parentDirect ? null : attachment.key);
+      if (!attachmentKey) {
+        throw new Error(
+          'A legacy attachment on an item without an item key has a key '
+          + 'that does not unwrap under the current user key; rotation aborted');
+      }
+    }
+    const fileName = await transformText(
+      attachment.fileName, oldKey, newKey, parentDirect);
+    if (parentDirect && (!fileName || fileName === attachment.fileName)) {
+      throw new Error(
+        'A legacy attachment on an item without an item key has a file name '
+        + 'that does not decrypt under the current user key; rotation aborted');
     }
     attachments.push({
       id: attachment.id,
-      fileName: (await transformText(attachment.fileName, oldKey, newKey)) ?? attachment.fileName,
+      fileName: fileName ?? attachment.fileName,
       key: attachmentKey,
     });
   }

@@ -220,7 +220,7 @@ test('refresh rotates once under concurrency, rejects old tokens and confines re
   const next = await auth.refreshAccessTokenDetailed(winner.refreshToken);
   assert.ok(next.ok);
   assert.equal((await storage.getRefreshTokenRecord(next.refreshToken))?.absoluteExpiresAt, original?.absoluteExpiresAt);
-  now += 15000;
+  now += 35000;
   const replay = await auth.refreshAccessTokenDetailed(initial);
   assert.ok(!replay.ok && replay.reason === 'token_reused');
   assert.equal(await storage.getRefreshTokenRecord(next.refreshToken), null);

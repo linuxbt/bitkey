@@ -698,7 +698,10 @@ export async function writePendingPromotion(
   db: D1Database,
   quiesce: RestoreQuiesce,
   stagedBlobs: StagedBlob[],
-  previous?: PendingPromotion | null
+  previous?: PendingPromotion | null,
+  // closeout3: pre-swap writes also land in the shadow config so
+  // the record survives the table swap itself.
+  table: string = 'config'
 ): Promise<string | null> {
   const merged = new Map<string, StagedBlob>();
   for (const staged of previous?.stagedBlobs || []) merged.set(staged.liveKey, staged);
@@ -720,10 +723,10 @@ export async function writePendingPromotion(
       // at a mixed old/new shard set. Bounded: at most
       // PENDING_PROMOTION_MAX_SHARDS (100) shard statements + main row.
       const statements = shards.map((shard, i) => db
-        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .prepare(`INSERT INTO ${table}(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
         .bind(`${RESTORE_PENDING_PROMOTION_CONFIG_KEY}.${i}`, JSON.stringify(shard)));
       statements.push(db
-        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .prepare(`INSERT INTO ${table}(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
         .bind(RESTORE_PENDING_PROMOTION_CONFIG_KEY, JSON.stringify({
           stagingPrefix: quiesce.stagingPrefix,
           shards: shards.length,
@@ -737,6 +740,51 @@ export async function writePendingPromotion(
   }
   console.error('Pending-promotion record could not be written', { error: lastError });
   return `pending-promotion record could not be written (${lastError}); staged copies remain under ${quiesce.stagingPrefix}`;
+}
+
+/** Delete the pending-promotion record (main + shards) from a config table. */
+export async function deletePendingPromotion(
+  db: D1Database, table: string = 'config'
+): Promise<void> {
+  await db.prepare(
+    `DELETE FROM ${table === 'config' ? 'config' : 'config__restore'} WHERE key = ? OR key LIKE ?`
+  ).bind(RESTORE_PENDING_PROMOTION_CONFIG_KEY,
+    `${RESTORE_PENDING_PROMOTION_CONFIG_KEY}.%`).run();
+}
+
+/**
+ * closeout3: pre-write the pending-promotion record BEFORE the swap
+ * (live config + shadow config, so it survives the swap), instead
+ * of only writing it in the post-swap failure catch — a DO death
+ * mid-promotion previously left staged blobs with no record at
+ * all. Returns an error message on failure (caller aborts pre-swap,
+ * staged copies are cleaned up and any previous record restored).
+ */
+async function preWritePendingPromotion(
+  db: D1Database,
+  quiesce: RestoreQuiesce,
+  stagedBlobs: StagedBlob[],
+  previous: PendingPromotion | null
+): Promise<string | null> {
+  if (!stagedBlobs.length && !previous?.stagedBlobs.length) return null;
+  const liveError = await writePendingPromotion(db, quiesce, stagedBlobs, previous);
+  if (liveError) return liveError;
+  return writePendingPromotion(
+    db, quiesce, stagedBlobs, previous, shadowTableName('config'));
+}
+
+/** Undo a pre-write after a pre-swap failure: restore the previous record. */
+async function rollbackPreWrittenPendingPromotion(
+  db: D1Database,
+  quiesce: RestoreQuiesce,
+  previous: PendingPromotion | null
+): Promise<void> {
+  try {
+    await deletePendingPromotion(db);
+    if (previous?.stagedBlobs.length) {
+      await writePendingPromotion(db, quiesce, [], previous);
+    }
+  } catch { /* best-effort; staged cleanup still proceeds */ }
 }
 
 /** liveKey -> stagedKey map a re-run may retrieve attachments from. */
@@ -1886,13 +1934,17 @@ export async function importBackupArchiveBytes(
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   let promoted = false;
+  let pendingPreWritten = false;
   // deep31440: post-promotion housekeeping failures collect here
   // and ride the success result as warnings.
   const postPromotionWarnings: string[] = [];
   try {
   const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
-  await assertPlaintextRestoreSignature(env, parsed.files);
+  // closeout3: surface the legacy single-signature warning in the
+  // restore result instead of discarding it.
+  const signatureWarning = await assertPlaintextRestoreSignature(env, parsed.files);
+  if (signatureWarning) postPromotionWarnings.push(signatureWarning);
   const prepared = prepareImportPayloadForTarget(env, parsed.payload, parsed.files);
   await renewRestoreQuiesce(env.DB, quiesce, true);
 
@@ -1967,6 +2019,12 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_finalize_detail',
       replaceExisting,
     });
+    // closeout3: pre-write the pending-promotion record before the
+    // swap (see preWritePendingPromotion); failure aborts pre-swap.
+    const preWriteError = await preWritePendingPromotion(
+      env.DB, quiesce, stagedBlobs, pendingPromotion);
+    if (preWriteError) throw new Error(preWriteError);
+    pendingPreWritten = true;
     await refreshRestoreQuiesceForSwap(env.DB, quiesce);
     // Set swapped before the batch: swapShadowTablesVerified only
     // returns on a committed swap (probed via the marker on error),
@@ -1989,6 +2047,9 @@ export async function importBackupArchiveBytes(
     // reported as "re-run the restore", because anchor clearing
     // tombstones the signer first and a re-run could no longer verify.
     promoted = true;
+    // closeout3: promotion finished; the pre-written record has
+    // served its purpose.
+    await deletePendingPromotion(env.DB).catch(() => undefined);
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
@@ -2109,6 +2170,10 @@ export async function importBackupArchiveBytes(
       // Live database and live blobs were never touched; drop the staging
       // copies so a failed restore leaves no residue.
       await deleteStagedBlobs(env, stagedBlobs);
+      // closeout3: undo the pre-written record (restore any previous).
+      if (pendingPreWritten) {
+        await rollbackPreWrittenPendingPromotion(env.DB, quiesce, pendingPromotion);
+      }
       throw error;
     }
     // The database swap committed but promotion did not finish: keep the
@@ -2158,6 +2223,7 @@ export async function importRemoteBackupArchiveBytes(
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   let promoted = false;
+  let pendingPreWritten = false;
   // deep31440: post-promotion housekeeping failures collect here
   // and ride the success result as warnings.
   const postPromotionWarnings: string[] = [];
@@ -2171,7 +2237,10 @@ export async function importRemoteBackupArchiveBytes(
   validateBackupPayloadContents(parsed.payload, parsed.files, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
-  await assertPlaintextRestoreSignature(env, parsed.files);
+  // closeout3: surface the legacy single-signature warning in the
+  // restore result instead of discarding it.
+  const signatureWarning = await assertPlaintextRestoreSignature(env, parsed.files);
+  if (signatureWarning) postPromotionWarnings.push(signatureWarning);
   await renewRestoreQuiesce(env.DB, quiesce, true);
 
   try {
@@ -2245,6 +2314,12 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_finalize_detail',
       replaceExisting,
     });
+    // closeout3: pre-write the pending-promotion record before the
+    // swap (see preWritePendingPromotion); failure aborts pre-swap.
+    const preWriteError = await preWritePendingPromotion(
+      env.DB, quiesce, stagedBlobs, pendingPromotion);
+    if (preWriteError) throw new Error(preWriteError);
+    pendingPreWritten = true;
     await refreshRestoreQuiesceForSwap(env.DB, quiesce);
     // Set swapped before the batch: swapShadowTablesVerified only
     // returns on a committed swap (probed via the marker on error),
@@ -2263,6 +2338,9 @@ export async function importRemoteBackupArchiveBytes(
     // reported as "re-run the restore", because anchor clearing
     // tombstones the signer first and a re-run could no longer verify.
     promoted = true;
+    // closeout3: promotion finished; the pre-written record has
+    // served its purpose.
+    await deletePendingPromotion(env.DB).catch(() => undefined);
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
@@ -2387,6 +2465,10 @@ export async function importRemoteBackupArchiveBytes(
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (!swapped) {
       await deleteStagedBlobs(env, stagedBlobs);
+      // closeout3: undo the pre-written record (restore any previous).
+      if (pendingPreWritten) {
+        await rollbackPreWrittenPendingPromotion(env.DB, quiesce, pendingPromotion);
+      }
       throw error;
     }
     // Swap committed, promotion did not: keep staged blobs + record them

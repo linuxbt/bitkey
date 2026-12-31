@@ -311,14 +311,9 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
       FOLDER_RENAME_WORDING, stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-    // One proof covers the next allowance block of renames/overwrites.
-    try {
-      await new RateLimitService(db).clearBudgetWithWindow(
-        renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, renameBucketKey
-      );
-    } catch {
-      // Allowance stays exhausted; the next rename proves again.
-    }
+    // closeout3: the allowance clear is deferred until the rename
+    // write lands (below); a failed CAS must not hand out a free
+    // allowance block.
   }
   const refundRenameAllowance = async (): Promise<void> => {
     if (!renameAllowanceConsumed) return;
@@ -351,6 +346,15 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return attachRotatedRecoveryCode(current
       ? errorResponse('The folder was changed by another request. Resync and try again.', 409)
       : errorResponse('Folder not found', 404), stepUpResult);
+  }
+  if (bulkRename) {
+    try {
+      await new RateLimitService(db).clearBudgetWithWindow(
+        renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, renameBucketKey
+      );
+    } catch {
+      // Allowance stays exhausted; the next rename proves again.
+    }
   }
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderUpdate(env, {
