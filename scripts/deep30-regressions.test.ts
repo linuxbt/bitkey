@@ -22,7 +22,7 @@ import {
 } from '../src/crypto/backup-signing.js';
 import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
 import { LIMITS } from '../src/config/limits';
-import type { Attachment, Cipher, Env, Send } from '../src/types';
+import type { Attachment, Cipher, Send } from '../src/types';
 
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');

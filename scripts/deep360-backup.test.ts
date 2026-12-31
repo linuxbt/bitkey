@@ -40,7 +40,7 @@ import { BackupTransferRunner, SCHEDULED_BACKUP_PASSES_PER_INVOCATION } from '..
 import { createBackupDestinationRecord } from '../shared/backup-schema';
 import { exportPublicKey, decryptBackup, encryptHybridPrivateKeyFile, serializeRecoveryFile } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
-import { buildAttachmentsDigestInput, signBackupDigest, BACKUP_SIGNATURE_SCHEME } from '../src/crypto/backup-signing';
+import { buildAttachmentsDigestInput } from '../src/crypto/backup-signing';
 import { decryptBackupArchive } from './bitkey-recovery';
 import type { Env } from '../src/types';
 

@@ -34,7 +34,7 @@ import { BackupTransferRunner } from '../src/durable/backup-transfer-runner';
 import { createBackupDestinationRecord } from '../shared/backup-schema';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
-import { BACKUP_SIGNATURE_SCHEME, buildAttachmentsDigestInput, signBackupDigest } from '../src/crypto/backup-signing';
+import { buildAttachmentsDigestInput } from '../src/crypto/backup-signing';
 import type { Env } from '../src/types';
 
 // Regression tests for the deep120 backup/restore group (shard A):
