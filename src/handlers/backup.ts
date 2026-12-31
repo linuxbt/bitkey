@@ -820,6 +820,35 @@ async function verifyRemoteAttachmentIndexDelegated(
   return response.ok && payload?.verified === true;
 }
 
+// Pre-upload existence check for the new archive name. HEAD on a
+// missing key is not reliably 404: S3 answers 403 when the caller
+// lacks list permission (anti-enumeration), and S3-compatible stores
+// such as Tigris answer 403 for a missing key even when listing
+// works — the archive name is timestamped, so it is missing by
+// construction and a bare 403 must not abort every backup. Confirm
+// via the root listing instead (same fallback loadRemoteAttachmentIndex
+// uses): a successful listing proves absence/presence and that the
+// credentials work; if the listing also fails (real credential or
+// permission error), surface the original existence-check error.
+export async function remoteArchivePreExisted(
+  session: RemoteBackupTransferSession,
+  fileName: string
+): Promise<boolean> {
+  try {
+    return await session.exists(fileName);
+  } catch (error) {
+    try {
+      const listing = await session.list('');
+      return listing.items.some(
+        (item) => !item.isDirectory && item.name === fileName
+      );
+    } catch {
+      throw new Error(
+        `Remote backup existence check failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
 export async function loadRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
   env?: Env,
@@ -1934,17 +1963,13 @@ export async function executeConfiguredBackup(
     let uploadVerificationMethod: 'download' | null = null;
     // deep1080: if an archive with this name already existed, a failed
     // verification must not delete the older good copy. If the
-    // existence check itself fails we cannot tell a pre-existing good
+    // existence check itself cannot be confirmed (HEAD failed and the
+    // listing fallback failed too) we cannot tell a pre-existing good
     // copy from our own partial upload, so abort before uploading:
     // assuming "pre-existed" left a failed-verification ZIP behind as
     // a residual archive that retention/restore then had to judge.
-    let archivePreExisted: boolean;
-    try {
-      archivePreExisted = await remoteSession.exists(archive.fileName);
-    } catch (error) {
-      throw new Error(
-        `Remote backup existence check failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    const archivePreExisted = await remoteArchivePreExisted(
+      remoteSession, archive.fileName);
     let uploadVerificationAttempts = 0;
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
       uploadVerificationAttempts = attempt;

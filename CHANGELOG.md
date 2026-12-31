@@ -7,6 +7,11 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- Remote backup to S3-compatible stores that answer 403 (not 404) for
+  HEAD on a missing key (e.g. Tigris) no longer aborts with "S3
+  existence check failed: 403": the pre-upload archive existence
+  check confirms via the root listing, and only fails when the
+  listing fails too (real credential/permission error).
 - Audit closeout (6 mediums + grandfather anchor): concurrent
   cipher/folder/send/attachment creation can no longer land old-key
   rows across a user-key rotation (entry-captured security-stamp
