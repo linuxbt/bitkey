@@ -6,8 +6,8 @@ type BitwardenCsvFieldLine = {
   value: string;
 };
 
-const NODEWARDEN_CSV_TYPE_FIELD = 'nodewardenType';
-const NODEWARDEN_CSV_PREFIX_TYPES: Record<string, number> = {
+const BITKEY_CSV_TYPE_FIELD = 'bitkeyType';
+const BITKEY_CSV_PREFIX_TYPES: Record<string, number> = {
   card: 3,
   identity: 4,
   sshkey: 5,
@@ -15,8 +15,8 @@ const NODEWARDEN_CSV_PREFIX_TYPES: Record<string, number> = {
   driverslicense: 7,
   passport: 8,
 };
-type NodeWardenCsvObjectPrefix = 'card' | 'identity' | 'sshKey' | 'bankAccount' | 'driversLicense' | 'passport';
-const NODEWARDEN_CSV_TYPE_PREFIXES: Record<number, NodeWardenCsvObjectPrefix> = {
+type BitkeyCsvObjectPrefix = 'card' | 'identity' | 'sshKey' | 'bankAccount' | 'driversLicense' | 'passport';
+const BITKEY_CSV_TYPE_PREFIXES: Record<number, BitkeyCsvObjectPrefix> = {
   3: 'card',
   4: 'identity',
   5: 'sshKey',
@@ -24,7 +24,7 @@ const NODEWARDEN_CSV_TYPE_PREFIXES: Record<number, NodeWardenCsvObjectPrefix> = 
   7: 'driversLicense',
   8: 'passport',
 };
-const NODEWARDEN_CSV_OBJECT_FIELDS: Record<NodeWardenCsvObjectPrefix, readonly string[]> = {
+const BITKEY_CSV_OBJECT_FIELDS: Record<BitkeyCsvObjectPrefix, readonly string[]> = {
   card: ['cardholderName', 'brand', 'number', 'expMonth', 'expYear', 'code'],
   identity: [
     'title',
@@ -53,13 +53,13 @@ const NODEWARDEN_CSV_OBJECT_FIELDS: Record<NodeWardenCsvObjectPrefix, readonly s
 };
 
 // Parse the legacy `fields` CSV column into key-value pairs (exports
-// without the nodewarden_data_json column). The FIRST ': ' is the
+// without the bitkey_data_json column). The FIRST ': ' is the
 // delimiter: values commonly contain ': ' themselves and splitting on
 // the last one mangled both key and value. Lines without a ': '
 // delimiter are continuations of the previous line's value, preserving
 // multiline content such as SSH private keys. This encoding is
 // inherently ambiguous (a value line containing ': ' still splits);
-// current exports carry exact JSON in nodewarden_data_json instead.
+// current exports carry exact JSON in bitkey_data_json instead.
 function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[] {
   return String(rawFields || '')
     .split(/\r\n|\r|\n/)
@@ -85,33 +85,33 @@ function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[
     }, []);
 }
 
-const NODEWARDEN_CSV_ALL_PREFIXES = Object.values(NODEWARDEN_CSV_TYPE_PREFIXES);
+const BITKEY_CSV_ALL_PREFIXES = Object.values(BITKEY_CSV_TYPE_PREFIXES);
 
 // Legacy exports appended the type metadata as a trailing block:
-// custom fields first, then one `nodewardenType: <label>` line, then
+// custom fields first, then one `bitkeyType: <label>` line, then
 // the typed-object lines. Only that exact trailing shape is honored.
-// A custom field that merely happens to be named nodewardenType (or
+// A custom field that merely happens to be named bitkeyType (or
 // card.number etc.) anywhere else stays a custom field and cannot
 // hijack the item type; if metadata-like lines also appear among the
 // custom fields the block is ambiguous, so nothing is restored and
 // every line is preserved as a custom field instead.
-function getLegacyNodeWardenCsvType(
+function getLegacyBitkeyCsvType(
   lines: BitwardenCsvFieldLine[]
 ): { type: number; metadataStart: number } | null {
   const typeIndexes = lines
-    .map((line, index) => (line.key === NODEWARDEN_CSV_TYPE_FIELD ? index : -1))
+    .map((line, index) => (line.key === BITKEY_CSV_TYPE_FIELD ? index : -1))
     .filter((index) => index >= 0);
   if (typeIndexes.length !== 1) return null;
   const metadataStart = typeIndexes[0];
   const normalized = txt(lines[metadataStart].value).toLowerCase().replace(/[\s_-]+/g, '');
-  const type = NODEWARDEN_CSV_PREFIX_TYPES[normalized] ?? null;
+  const type = BITKEY_CSV_PREFIX_TYPES[normalized] ?? null;
   if (!type) return null;
-  const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[type];
+  const prefix = BITKEY_CSV_TYPE_PREFIXES[type];
   const objectLines = lines.slice(metadataStart + 1);
   if (!objectLines.length) return null;
   if (!objectLines.every((line) => line.key.startsWith(`${prefix}.`))) return null;
   const customLines = lines.slice(0, metadataStart);
-  if (customLines.some((line) => NODEWARDEN_CSV_ALL_PREFIXES.some((p) => line.key.startsWith(`${p}.`)))) {
+  if (customLines.some((line) => BITKEY_CSV_ALL_PREFIXES.some((p) => line.key.startsWith(`${p}.`)))) {
     return null;
   }
   return { type, metadataStart };
@@ -123,10 +123,10 @@ function applyBitwardenCustomFields(cipher: Record<string, unknown>, lines: Bitw
   }
 }
 
-function restoreNodeWardenObject(lines: BitwardenCsvFieldLine[], prefix: NodeWardenCsvObjectPrefix): Record<string, unknown> {
+function restoreBitkeyObject(lines: BitwardenCsvFieldLine[], prefix: BitkeyCsvObjectPrefix): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const fieldPrefix = `${prefix}.`;
-  const allowedKeys = new Set(NODEWARDEN_CSV_OBJECT_FIELDS[prefix]);
+  const allowedKeys = new Set(BITKEY_CSV_OBJECT_FIELDS[prefix]);
   for (const line of lines) {
     if (!line.key.startsWith(fieldPrefix)) continue;
     const key = line.key.slice(fieldPrefix.length);
@@ -136,24 +136,24 @@ function restoreNodeWardenObject(lines: BitwardenCsvFieldLine[], prefix: NodeWar
   return out;
 }
 
-function filterNodeWardenObject(raw: unknown, prefix: NodeWardenCsvObjectPrefix): Record<string, unknown> {
+function filterBitkeyObject(raw: unknown, prefix: BitkeyCsvObjectPrefix): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!raw || typeof raw !== 'object') return out;
   const record = raw as Record<string, unknown>;
-  for (const key of NODEWARDEN_CSV_OBJECT_FIELDS[prefix]) {
+  for (const key of BITKEY_CSV_OBJECT_FIELDS[prefix]) {
     const value = record[key];
     out[key] = value == null ? null : String(value);
   }
   return out;
 }
 
-const NODEWARDEN_CSV_FIDO2_FIELDS = [
+const BITKEY_CSV_FIDO2_FIELDS = [
   'credentialId', 'keyValue', 'rpId', 'keyType', 'keyAlgorithm',
   'keyCurve', 'counter', 'discoverable', 'userHandle', 'userName',
   'rpName', 'userDisplayName', 'creationDate',
 ] as const;
 
-interface NodeWardenCsvData {
+interface BitkeyCsvData {
   fields: Array<{ name: string | null; value: string | null; type: number; linkedId: number | null }>;
   object: Record<string, unknown> | null;
   // deep43440 E2: extension-JSON passkeys/history (absent in older
@@ -184,14 +184,14 @@ interface NodeWardenCsvData {
   issues: Array<[string, number]>;
 }
 
-// Parse the nodewarden_data_json column written by current exports.
+// Parse the bitkey_data_json column written by current exports.
 // Returns null when the column is absent/empty (legacy CSV) and
 // 'invalid' when it is present but unreadable: a corrupt extension
 // column must be skipped and counted, never silently reinterpreted
 // through the ambiguous legacy encoding.
-function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData | null | 'invalid' {
-  const raw = typeof row.nodewarden_data_json === 'string' ? row.nodewarden_data_json.trim() : '';
-  const rawType = typeof row.nodewarden_type === 'string' ? row.nodewarden_type.trim() : '';
+function parseBitkeyCsvData(row: Record<string, string>): BitkeyCsvData | null | 'invalid' {
+  const raw = typeof row.bitkey_data_json === 'string' ? row.bitkey_data_json.trim() : '';
+  const rawType = typeof row.bitkey_type === 'string' ? row.bitkey_type.trim() : '';
   if (!raw && !rawType) return null;
   if (!raw) return 'invalid';
   try {
@@ -248,12 +248,12 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
       .map((credential) => {
         const record = credential as Record<string, unknown>;
         for (const [key, value] of Object.entries(record)) {
-          if (!(NODEWARDEN_CSV_FIDO2_FIELDS as readonly string[]).includes(key)
+          if (!(BITKEY_CSV_FIDO2_FIELDS as readonly string[]).includes(key)
             && value != null && value !== '' && value !== false) unknownCredentialKeys += 1;
         }
         if (isMalformedDate(record.creationDate)) malformedDates += 1;
         const out: Record<string, unknown> = {};
-        for (const key of NODEWARDEN_CSV_FIDO2_FIELDS) {
+        for (const key of BITKEY_CSV_FIDO2_FIELDS) {
           const value = record[key];
           out[key] = value == null || typeof value === 'string'
             || typeof value === 'number' || typeof value === 'boolean' ? (value ?? null) : null;
@@ -320,7 +320,7 @@ function typedCsvCipher(
   object: Record<string, unknown> | null,
   fields: Array<Record<string, unknown>>
 ): Record<string, unknown> {
-  const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[type];
+  const prefix = BITKEY_CSV_TYPE_PREFIXES[type];
   return {
     type,
     name: val(row.name, '--'),
@@ -373,8 +373,8 @@ const BITWARDEN_CSV_MAPPED_COLUMNS = new Set([
   'folder', 'favorite', 'type', 'name', 'notes', 'fields', 'reprompt',
   'login_uri', 'uri', 'login_username', 'username',
   'login_password', 'password', 'login_totp', 'totp',
-  'archived_date', 'deleted_date', 'nodewarden_type',
-  'nodewarden_data_json',
+  'archived_date', 'deleted_date', 'bitkey_type',
+  'bitkey_data_json',
 ]);
 
 // deep122640 batch2 D-M1: the次选 alias value (username beside a
@@ -545,7 +545,7 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
 function applyCsvPasswordHistory(
   result: CiphersImportPayload,
   cipher: Record<string, unknown>,
-  data: NodeWardenCsvData
+  data: BitkeyCsvData
 ): void {
   if (!data.passwordHistory.length) return;
   if (data.passwordHistory.length > 100) {
@@ -559,7 +559,7 @@ function applyCsvPasswordHistory(
 // (formula-escaped, trimmed) columns when present; older files
 // without them keep the column values.
 function applyExactCsvNameNotes(
-  cipher: Record<string, unknown>, data: NodeWardenCsvData
+  cipher: Record<string, unknown>, data: BitkeyCsvData
 ): void {
   if (data.exactName !== undefined) cipher.name = data.exactName ? data.exactName : '--';
   if (data.exactNotes !== undefined) cipher.notes = data.exactNotes;
@@ -569,15 +569,15 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    const nodeWardenData = parseNodeWardenCsvData(row);
-    if (nodeWardenData === 'invalid') { skipImportItem(result); continue; }
+    const bitkeyData = parseBitkeyCsvData(row);
+    if (bitkeyData === 'invalid') { skipImportItem(result); continue; }
     // Rows carrying our extension columns restore archived/deleted
     // state instead of being skipped; rows without them keep the
     // third-party rule (deleted/archived entries are skipped and
     // counted, never resurrected as live items).
     let archivedDate: string | null = null;
     let deletedDate: string | null = null;
-    if (nodeWardenData) {
+    if (bitkeyData) {
       const archived = parseCsvStateDate(row.archived_date);
       const deleted = parseCsvStateDate(row.deleted_date);
       if (archived === 'invalid' || deleted === 'invalid') { skipImportItem(result); continue; }
@@ -595,44 +595,44 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       // deep49440 C8: creation time from the extension JSON; the
       // plaintext import pipeline passes it to the server, which
       // validates/clamps it like the JSON import path.
-      if (nodeWardenData && nodeWardenData.creationDate) {
-        cipher.creationDate = nodeWardenData.creationDate;
+      if (bitkeyData && bitkeyData.creationDate) {
+        cipher.creationDate = bitkeyData.creationDate;
       }
       return cipher;
     };
     const type = txt(row.type).toLowerCase() || 'login';
 
-    if (nodeWardenData) {
-      if (nodeWardenData.droppedPasskeyCount > 0) {
+    if (bitkeyData) {
+      if (bitkeyData.droppedPasskeyCount > 0) {
         result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
-          + nodeWardenData.droppedPasskeyCount;
+          + bitkeyData.droppedPasskeyCount;
       }
-      for (const [label, count] of nodeWardenData.issues) {
+      for (const [label, count] of bitkeyData.issues) {
         noteUnsupportedSection(result, label, count);
       }
-      // Current export: nodewarden_type + JSON fields/object are
+      // Current export: bitkey_type + JSON fields/object are
       // authoritative; the legacy `fields` column is ignored so its
       // ambiguous lines cannot split values or hijack the type.
-      const numericType = Number(txt(row.nodewarden_type));
+      const numericType = Number(txt(row.bitkey_type));
       if (!Number.isInteger(numericType) || numericType < 1 || numericType > 8) {
         // A type this vault cannot represent is skipped and counted,
         // not silently downgraded to a note.
         skipImportItem(result);
         noteUnsupportedSection(result,
-          `Bitwarden CSV nodewarden_type "${txt(row.nodewarden_type) || '(blank)'}" (not imported)`);
+          `Bitwarden CSV bitkey_type "${txt(row.bitkey_type) || '(blank)'}" (not imported)`);
         continue;
       }
-      const exactFields = nodeWardenData.fields.map((field) => ({ ...field }));
+      const exactFields = bitkeyData.fields.map((field) => ({ ...field }));
       if (numericType >= 3) {
-        const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[numericType];
+        const prefix = BITKEY_CSV_TYPE_PREFIXES[numericType];
         const cipher = attachState(typedCsvCipher(
-          row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
+          row, numericType, filterBitkeyObject(bitkeyData.object, prefix), exactFields
         ));
-        applyExactCsvNameNotes(cipher, nodeWardenData);
-        applyCsvPasswordHistory(result, cipher, nodeWardenData);
-        if (nodeWardenData.fido2Credentials.length) {
+        applyExactCsvNameNotes(cipher, bitkeyData);
+        applyCsvPasswordHistory(result, cipher, bitkeyData);
+        if (bitkeyData.fido2Credentials.length) {
           result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
-            + nodeWardenData.fido2Credentials.length;
+            + bitkeyData.fido2Credentials.length;
         }
         preserveCsvLoginColumns(cipher, row);
         preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
@@ -651,7 +651,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           login: null,
           card: null,
           identity: null,
-          secureNote: { type: nodeWardenData.secureNoteType ?? 0 },
+          secureNote: { type: bitkeyData.secureNoteType ?? 0 },
           fields: exactFields,
           passwordHistory: null,
           sshKey: null,
@@ -659,11 +659,11 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           driversLicense: null,
           passport: null,
         });
-        applyExactCsvNameNotes(cipher, nodeWardenData);
-        applyCsvPasswordHistory(result, cipher, nodeWardenData);
-        if (nodeWardenData.fido2Credentials.length) {
+        applyExactCsvNameNotes(cipher, bitkeyData);
+        applyCsvPasswordHistory(result, cipher, bitkeyData);
+        if (bitkeyData.fido2Credentials.length) {
           result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
-            + nodeWardenData.fido2Credentials.length;
+            + bitkeyData.fido2Credentials.length;
         }
         preserveCsvLoginColumns(cipher, row);
         preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
@@ -674,7 +674,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       const cipher = makeLoginCipher();
       cipher.name = val(row.name, '--');
       cipher.notes = val(row.notes);
-      applyExactCsvNameNotes(cipher, nodeWardenData);
+      applyExactCsvNameNotes(cipher, bitkeyData);
       cipher.favorite = txt(row.favorite) === '1';
       cipher.reprompt = Number(row.reprompt ?? 0) || 0;
       cipher.fields = exactFields;
@@ -689,7 +689,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       const uris = parseSerializedUriList(txt(row.login_uri) ? row.login_uri : row.uri || '', true);
       // Login settings + per-URI match types ride in the extension
       // JSON (no CSV columns exist for them); restore both.
-      const csvLogin = nodeWardenData.login;
+      const csvLogin = bitkeyData.login;
       if (csvLogin) {
         login.autofillOnPageLoad = csvLogin.autofillOnPageLoad;
         login.passwordRevisionDate = csvLogin.passwordRevisionDate;
@@ -709,13 +709,13 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       login.uris = uriPairs.length ? uriPairs : null;
       // deep43440 E2: restore passkeys/history from the extension
       // JSON, truncating to the vault caps with dropped counts.
-      if (nodeWardenData.fido2Credentials.length > 50) {
+      if (bitkeyData.fido2Credentials.length > 50) {
         result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
-          + nodeWardenData.fido2Credentials.length - 50;
+          + bitkeyData.fido2Credentials.length - 50;
       }
-      login.fido2Credentials = nodeWardenData.fido2Credentials.length
-        ? nodeWardenData.fido2Credentials.slice(0, 50) : null;
-      applyCsvPasswordHistory(result, cipher, nodeWardenData);
+      login.fido2Credentials = bitkeyData.fido2Credentials.length
+        ? bitkeyData.fido2Credentials.slice(0, 50) : null;
+      applyCsvPasswordHistory(result, cipher, bitkeyData);
       preserveBitwardenCsvAliasSeconds(cipher, row);
       preserveUnmappedColumns(cipher, row, BITWARDEN_CSV_MAPPED_COLUMNS);
       const idx = result.ciphers.push(attachState(cipher)) - 1;
@@ -726,11 +726,11 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     // Legacy CSV (no extension columns): typed items 3-8 restore from
     // the trailing metadata block only.
     const fieldLines = parseBitwardenCsvFieldLines(row.fields);
-    const legacy = type === 'note' ? getLegacyNodeWardenCsvType(fieldLines) : null;
+    const legacy = type === 'note' ? getLegacyBitkeyCsvType(fieldLines) : null;
     if (legacy) {
-      const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[legacy.type];
+      const prefix = BITKEY_CSV_TYPE_PREFIXES[legacy.type];
       const cipher = typedCsvCipher(
-        row, legacy.type, restoreNodeWardenObject(fieldLines.slice(legacy.metadataStart + 1), prefix), []
+        row, legacy.type, restoreBitkeyObject(fieldLines.slice(legacy.metadataStart + 1), prefix), []
       );
       applyBitwardenCustomFields(cipher, fieldLines.slice(0, legacy.metadataStart));
       preserveCsvLoginColumns(cipher, row);

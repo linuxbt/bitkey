@@ -247,7 +247,7 @@ test('refresh responses replace the cookie or the native client token without cl
     const initial = await auth.generateRefreshToken(user);
     const refresh = () => handleToken(new Request('https://vault.example.test/identity/connect/token', {
       method: 'POST', headers: { 'CF-Connecting-IP': '192.0.2.2', ...(web ? {
-        'X-NodeWarden-Web-Session': '1', Cookie: `nodewarden_web_refresh=${encodeURIComponent(initial)}`,
+        'X-Bitkey-Web-Session': '1', Cookie: `bitkey_web_refresh=${encodeURIComponent(initial)}`,
       } : {}) }, body: new URLSearchParams({ grant_type: 'refresh_token', ...(web ? {} : { refresh_token: initial }) }),
     }), env);
     const response = await refresh();
@@ -258,7 +258,7 @@ test('refresh responses replace the cookie or the native client token without cl
       assert.equal(data.refresh_token, undefined);
       assert.match(cookie!, /HttpOnly/i);
     } else assert.equal(cookie, null);
-    const updated = web ? decodeURIComponent(cookie!.split(';')[0].slice('nodewarden_web_refresh='.length)) : data.refresh_token;
+    const updated = web ? decodeURIComponent(cookie!.split(';')[0].slice('bitkey_web_refresh='.length)) : data.refresh_token;
     assert.ok(updated && updated !== initial);
     const duplicate = await refresh();
     assert.equal(duplicate.status, 503);

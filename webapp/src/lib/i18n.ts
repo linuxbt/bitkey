@@ -19,7 +19,7 @@ export type Locale =
   | 'ja';
 
 import enMessages from './i18n/locales/en';
-export const LOCALE_STORAGE_KEY = 'nodewarden.locale';
+export const LOCALE_STORAGE_KEY = 'bitkey.locale';
 
 type MessageTable = Record<string, string>;
 

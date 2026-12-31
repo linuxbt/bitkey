@@ -352,7 +352,7 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
   if (!normalizedHost) return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon(true);
 
   const encodedHost = encodeURIComponent(normalizedHost);
-  const requestHeaders = { 'User-Agent': 'NodeWarden/1.0' };
+  const requestHeaders = { 'User-Agent': 'Bitkey/1.0' };
   const upstreamSources: IconSource[] = [
     {
           url: `https://favicon.im/${encodedHost}?larger=true&throw-error-on-404=true`,

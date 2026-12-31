@@ -97,7 +97,7 @@ test('.gitignore covers recovery private keys and backup packages', () => {
     .split('\n').map((line) => line.trim());
   for (const pattern of [
     '*.key', '*.pem', '*.bitkey', 'backup-private*.json',
-    'bitkey_backup*.zip', 'nodewarden_backup*.zip', '*_backup_*.zip',
+    'bitkey_backup*.zip', 'bitkey_backup*.zip', '*_backup_*.zip',
   ]) {
     assert.ok(lines.includes(pattern), pattern);
   }

@@ -58,7 +58,7 @@ const {
   isServiceWorkerRequestPath,
 } = await import('../src/web-vault-visibility');
 
-const OFFLINE_KEY = 'nodewarden.web.offline-unlock.v1';
+const OFFLINE_KEY = 'bitkey.web.offline-unlock.v1';
 const email = 'owner@example.test';
 
 async function offlineFixture() {
@@ -159,7 +159,7 @@ test('20: HIDE_WEB_VAULT serves a self-destroying service worker', async () => {
   assert.equal(source, HIDDEN_WEB_VAULT_SERVICE_WORKER_SOURCE);
   assert.match(source, /registration\.unregister\(\)/);
   assert.match(source, /caches\.delete/);
-  assert.match(source, /nodewarden-pwa-/);
+  assert.match(source, /bitkey-pwa-/);
   assert.match(source, /client\.navigate/);
   assert.doesNotMatch(source, /addEventListener\('fetch'/, 'retiring worker must not intercept fetches');
   // Wiring: index checks /sw.js inside the hidden branch; the webapp

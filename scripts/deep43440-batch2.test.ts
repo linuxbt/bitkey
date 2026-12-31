@@ -23,7 +23,7 @@ import {
   normalizeBitwardenEncryptedAccountImport,
   normalizeBitwardenImport,
 } from '../webapp/src/lib/import-formats-bitwarden';
-import { parseNodeWardenAttachmentArray } from '../webapp/src/lib/import-attachments';
+import { parseBitkeyAttachmentArray } from '../webapp/src/lib/import-attachments';
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 const enc = (seed: number) =>
@@ -519,16 +519,16 @@ test('E13 KeePassX recycle/trash segment anywhere skips and counts', () => {
 
 // ---- E9/E10 ----
 
-test('E9 NodeWarden attachments estimate before decode; oversized/total skip counted', async () => {
+test('E9 Bitkey attachments estimate before decode; oversized/total skip counted', async () => {
   const bigBase64 = 'A'.repeat(Math.ceil((101 * 1024 * 1024) * 4 / 3));
-  const result = await parseNodeWardenAttachmentArray([
+  const result = await parseBitkeyAttachmentArray([
     { fileName: 'big.bin', data: bigBase64, cipherIndex: 0 },
     { fileName: 'small.bin', data: Buffer.from('hi').toString('base64'), cipherIndex: 0 },
     'string-entry',
   ]);
   assert.equal(result.attachments.length, 1);
   assert.equal(result.skippedCount, 2);
-  const nonArray = await parseNodeWardenAttachmentArray('nope');
+  const nonArray = await parseBitkeyAttachmentArray('nope');
   assert.equal(nonArray.skippedCount, 1);
 });
 

@@ -4,7 +4,7 @@ import { clearOfflineUnlockRecord, hasOfflineUnlockRecord, isOfflineUnlockEnable
 import { loadSession, loadProfileSnapshot, saveProfileSnapshot, clearProfileSnapshot } from '../webapp/src/lib/api/auth';
 import { bytesToBase64, createXaesKey, encryptLegacyBw, hkdfExpand } from '../webapp/src/lib/crypto';
 
-const key = 'nodewarden.web.offline-unlock.v1';
+const key = 'bitkey.web.offline-unlock.v1';
 const consent = 'bitkey.offline-unlock.enabled';
 const email = 'owner@example.test';
 const args = { email, profile: { id: 'owner-id', email, name: 'Owner Name', key: '2.wrapped', privateKey: '2.private',
@@ -134,7 +134,7 @@ test('offline records require a wrapped key and complete, valid Argon2id setting
 test('startup removes the legacy profile copy and new snapshots stay in memory', ctx => {
   const entries = storage(ctx);
   ctx.after(clearProfileSnapshot);
-  const key = 'nodewarden.web.profile-snapshot.v1';
+  const key = 'bitkey.web.profile-snapshot.v1';
   entries.set(key, JSON.stringify(args.profile));
   loadSession();
   assert.equal(entries.has(key), false);

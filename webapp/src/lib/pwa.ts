@@ -1,7 +1,7 @@
 import { dispatchAppNotify } from './app-notify';
 import { t } from './i18n';
 
-export function registerNodeWardenServiceWorker(): void {
+export function registerBitkeyServiceWorker(): void {
   if (typeof window === 'undefined') return;
   if (!('serviceWorker' in navigator)) return;
   if (import.meta.env.DEV) return;

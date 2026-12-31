@@ -3,7 +3,7 @@ import { constantTimeEquals } from './api-key';
 import { base64UrlToBytes, bytesToBase64Url } from './passkey';
 import { isCanonicalBase64UrlSegment } from './canonical-base64';
 
-const USER_VERIFICATION_TOKEN_TYPE = 'nodewarden.user-verification.v1';
+const USER_VERIFICATION_TOKEN_TYPE = 'bitkey.user-verification.v1';
 const USER_VERIFICATION_TOKEN_TTL_MS = 5 * 60 * 1000;
 
 export type UserVerificationPurpose = 'backup.settings.repair';

@@ -403,7 +403,7 @@ test('C1: manual remote delete unregisters index; unauthenticated/corrupt left w
   await saveBackupSettings(f.storage, f.env, { destinations: [record] } as any);
 
   const remote = new Map<string, Uint8Array>();
-  const indexPath = 'attachments/.nodewarden-attachment-index.v1.json';
+  const indexPath = 'attachments/.bitkey-attachment-index.v1.json';
   ctx.mock.method(globalThis, 'fetch', async (input: unknown, init: RequestInit = {}) => {
     const key = decodeURIComponent(new URL(String(input)).pathname).slice(1);
     const method = init.method || 'GET';

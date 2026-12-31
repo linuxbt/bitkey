@@ -3,7 +3,7 @@ import { LIMITS } from '../config/limits';
 import { isCanonicalBase64UrlSegment } from './canonical-base64';
 import { constantTimeEquals } from './api-key';
 
-const ISSUER = 'nodewarden';
+const ISSUER = 'bitkey';
 const AUDIENCES = {
   access: 'bitkey-api',
   attachment_download: 'bitkey-attachment-download',

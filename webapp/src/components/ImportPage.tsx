@@ -11,7 +11,7 @@ import {
   derivePasswordProtectedKey,
   EXPORT_FORMATS,
   INVALID_PASSWORD_PROTECTED_SALT_ERROR,
-  NODEWARDEN_JSON_MAX_IMPORT_BYTES,
+  BITKEY_JSON_MAX_IMPORT_BYTES,
   type ExportFormatId,
   type ExportRequest,
 } from '@/lib/export-formats';
@@ -29,7 +29,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
-import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget, sha256HexOfBytes } from '@/lib/import-attachments';
+import { parseBitkeyAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget, sha256HexOfBytes } from '@/lib/import-attachments';
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
 import { importCipherToDraft } from '@/lib/app-support';
 import { getLocale, t } from '@/lib/i18n';
@@ -125,7 +125,7 @@ const COMMON_IMPORT_SOURCE_IDS: ImportSourceId[] = [
   'bitwarden_json',
   'bitwarden_csv',
   'bitwarden_zip',
-  'nodewarden_json',
+  'bitkey_json',
   'onepassword_1pux',
   'onepassword_1pif',
   'onepassword_mac_csv',
@@ -149,10 +149,10 @@ const COMMON_IMPORT_SOURCE_IDS: ImportSourceId[] = [
 const MAX_IMPORT_ZIP_BYTES = 256 * 1024 * 1024;
 const MAX_IMPORT_ZIP_ENTRY_COUNT = 10_000;
 const MAX_IMPORT_TEXT_ENTRY_BYTES = 32 * 1024 * 1024;
-// NodeWarden JSON embeds attachment bytes base64-in-JSON, so a vault
+// Bitkey JSON embeds attachment bytes base64-in-JSON, so a vault
 // with ~24 MiB of attachments exports past the 32 MiB text cap and
 // could not be re-imported at all. That source gets the same 256 MiB
-// ceiling as a ZIP bundle (NODEWARDEN_JSON_MAX_IMPORT_BYTES, shared
+// ceiling as a ZIP bundle (BITKEY_JSON_MAX_IMPORT_BYTES, shared
 // with the exporter); other text formats stay at 32 MiB.
 const MAX_IMPORT_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES = 512 * 1024 * 1024;
@@ -161,10 +161,10 @@ const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES = 512 * 1024 * 1024;
 // import limit cannot be re-imported as-is; warn after export
 // instead of reporting a clean success. Text formats share the
 // 32 MiB import-text cap, ZIP bundles the 256 MiB bundle cap,
-// and NodeWarden JSON its 256 MiB source cap.
+// and Bitkey JSON its 256 MiB source cap.
 export function exportImportLimitBytes(format: ExportFormatId): number {
-  if (format === 'nodewarden_json' || format === 'nodewarden_encrypted_json') {
-    return NODEWARDEN_JSON_MAX_IMPORT_BYTES;
+  if (format === 'bitkey_json' || format === 'bitkey_encrypted_json') {
+    return BITKEY_JSON_MAX_IMPORT_BYTES;
   }
   if (format === 'bitwarden_json_zip' || format === 'bitwarden_encrypted_json_zip') {
     return MAX_IMPORT_ZIP_BYTES;
@@ -186,7 +186,7 @@ function isPasswordProtectedExport(value: unknown): value is BitwardenPasswordPr
   return isRecord(value) && value.encrypted === true && value.passwordProtected === true;
 }
 
-// An attachment carrying a source cipher index (NodeWarden bundles)
+// An attachment carrying a source cipher index (Bitkey bundles)
 // whose index names no cipher in the payload can never be routed to
 // a chunk: chunk routing matches by index range, so it used to vanish
 // silently — not imported, not counted as failed. Partition those
@@ -488,7 +488,7 @@ async function readImportText(
   if (source !== 'onepassword_1pux' && source !== 'protonpass_json') {
     assertImportTextFileSize(
       file.size,
-      source === 'nodewarden_json' ? NODEWARDEN_JSON_MAX_IMPORT_BYTES : MAX_IMPORT_TEXT_ENTRY_BYTES
+      source === 'bitkey_json' ? BITKEY_JSON_MAX_IMPORT_BYTES : MAX_IMPORT_TEXT_ENTRY_BYTES
     );
     // Decode from bytes, not file.text(): UTF-16 CSV/JSON exports
     // must be detected and decoded (or rejected), not turned into
@@ -517,7 +517,7 @@ interface ImportOptionsSnapshot {
 
 interface PendingPasswordImportContext {
   parsed: BitwardenPasswordProtectedInput;
-  source: 'bitwarden_json' | 'nodewarden_json' | 'bitwarden_zip';
+  source: 'bitwarden_json' | 'bitkey_json' | 'bitwarden_zip';
   attachments: ImportAttachmentFile[];
   options: ImportOptionsSnapshot;
   // deep37440: ignored ZIP entries counted before the password
@@ -669,23 +669,23 @@ export async function readBitwardenZipPayload(
 }
 
 
-// deep55440 E1: a NodeWarden JSON fed to the plain Bitwarden JSON
+// deep55440 E1: a Bitkey JSON fed to the plain Bitwarden JSON
 // (or ZIP) source carries its attachment bytes in
-// nodewardenAttachments / nodewardenAttachmentsEnc records. Those
+// bitkeyAttachments / bitkeyAttachmentsEnc records. Those
 // used to be ignored entirely — the items imported and every
 // attachment silently vanished. Detect the records in
-// runBitwardenJsonImport and mount them like the NodeWarden
+// runBitwardenJsonImport and mount them like the Bitkey
 // source does.
-export function hasNodeWardenAttachmentRecords(parsed: unknown): boolean {
+export function hasBitkeyAttachmentRecords(parsed: unknown): boolean {
   if (!isRecord(parsed)) return false;
-  return parsed.nodewardenAttachments != null
-    || (typeof parsed.nodewardenAttachmentsEnc === 'string'
-      && parsed.nodewardenAttachmentsEnc.trim() !== '');
+  return parsed.bitkeyAttachments != null
+    || (typeof parsed.bitkeyAttachmentsEnc === 'string'
+      && parsed.bitkeyAttachmentsEnc.trim() !== '');
 }
 
-// Merge extracted NodeWarden attachments with attachments already
+// Merge extracted Bitkey attachments with attachments already
 // bundled by another route (a ZIP's attachments/ entries, or the
-// NodeWarden source's own extraction) without double-mounting the
+// Bitkey source's own extraction) without double-mounting the
 // same file: identity is resolved target cipher + content hash.
 // ZIP entries carry no recorded hash, so theirs is computed.
 // Attachments whose target cannot be resolved uniquely keep a
@@ -1137,31 +1137,31 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     attachments: ImportAttachmentFile[],
     extraSkippedCount: number,
     options: ImportOptionsSnapshot,
-    nodeWardenAlreadyExtracted = false
+    bitkeyAlreadyExtracted = false
   ): Promise<ImportResultSummary> {
-    // deep55440 E1: wrong-source NodeWarden records (see
-    // hasNodeWardenAttachmentRecords) are extracted and mounted
-    // here; the NodeWarden source passes
-    // nodeWardenAlreadyExtracted so its records are not read (or
+    // deep55440 E1: wrong-source Bitkey records (see
+    // hasBitkeyAttachmentRecords) are extracted and mounted
+    // here; the Bitkey source passes
+    // bitkeyAlreadyExtracted so its records are not read (or
     // their skipped count charged) twice.
     let extractedAttachments: ImportAttachmentFile[] = [];
     let extractedSkippedCount = 0;
     let unmountedEncryptedAttachments = false;
-    if (!nodeWardenAlreadyExtracted && hasNodeWardenAttachmentRecords(parsed)) {
+    if (!bitkeyAlreadyExtracted && hasBitkeyAttachmentRecords(parsed)) {
       const record = parsed as Record<string, unknown>;
-      const hasEncryptedRecords = typeof record.nodewardenAttachmentsEnc === 'string'
-        && record.nodewardenAttachmentsEnc.trim() !== '';
+      const hasEncryptedRecords = typeof record.bitkeyAttachmentsEnc === 'string'
+        && record.bitkeyAttachmentsEnc.trim() !== '';
       if (hasEncryptedRecords && (!accountKeys?.encB64 || !accountKeys?.macB64)) {
         // No account key to open the encrypted records on this
         // route: import the items and warn, instead of silently
         // dropping the attachments or failing the whole import.
         // Plain records alongside still mount.
         unmountedEncryptedAttachments = true;
-        const direct = await parseNodeWardenAttachmentArray(record.nodewardenAttachments);
+        const direct = await parseBitkeyAttachmentArray(record.bitkeyAttachments);
         extractedAttachments = direct.attachments;
         extractedSkippedCount = direct.skippedCount;
       } else {
-        const bundled = await extractNodeWardenAttachments(parsed);
+        const bundled = await extractBitkeyAttachments(parsed);
         extractedAttachments = bundled.attachments;
         extractedSkippedCount = bundled.skippedCount;
       }
@@ -1172,7 +1172,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       payload.unsupportedSectionCount = (payload.unsupportedSectionCount || 0) + 1;
       payload.unsupportedSections = [...new Set([
         ...(payload.unsupportedSections || []),
-        'nodewardenAttachmentsEnc (encrypted attachment records not imported)',
+        'bitkeyAttachmentsEnc (encrypted attachment records not imported)',
       ])];
     };
     if (isRecord(parsed) && parsed.encrypted === true) {
@@ -1200,7 +1200,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             attachments, extractedAttachments, encryptedPayload.ciphers)
         : attachments;
       // Attachment metadata only counts as dropped when the bytes are
-      // not bundled with this import (ZIP / NodeWarden attachments).
+      // not bundled with this import (ZIP / Bitkey attachments).
       // Bundled bytes whose cipher index is out of range mount
       // nothing, so they do not offset the dropped warning.
       encryptedPayload.droppedAttachmentCount = Math.max(
@@ -1228,12 +1228,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     return runImportWithChunks(onImport, payload, attachments, options, true);
   }
 
-  async function extractNodeWardenAttachments(
+  async function extractBitkeyAttachments(
     parsed: unknown
   ): Promise<{ attachments: ImportAttachmentFile[]; skippedCount: number }> {
     if (!isRecord(parsed)) return { attachments: [], skippedCount: 0 };
-    const direct = await parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
-    const encryptedPayload = String(parsed.nodewardenAttachmentsEnc || '').trim();
+    const direct = await parseBitkeyAttachmentArray(parsed.bitkeyAttachments);
+    const encryptedPayload = String(parsed.bitkeyAttachmentsEnc || '').trim();
     // deep37440: both the plain and encrypted attachment arrays
     // present — the encrypted half used to be silently ignored
     // whenever the plain half had anything in it. Parse both and
@@ -1252,7 +1252,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       accountMac.fill(0);
     }
     const unpacked = JSON.parse(plain) as Record<string, unknown>;
-    const encrypted = await parseNodeWardenAttachmentArray(unpacked.nodewardenAttachments);
+    const encrypted = await parseBitkeyAttachmentArray(unpacked.bitkeyAttachments);
     const seen = new Set<string>();
     const attachments: ImportAttachmentFile[] = [];
     for (const attachment of [...direct.attachments, ...encrypted.attachments]) {
@@ -1271,16 +1271,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     };
   }
 
-  async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[], options: ImportOptionsSnapshot): Promise<ImportResultSummary> {
-    const bundled = await extractNodeWardenAttachments(parsed);
+  async function runBitkeyJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[], options: ImportOptionsSnapshot): Promise<ImportResultSummary> {
+    const bundled = await extractBitkeyAttachments(parsed);
     return runBitwardenJsonImport(
       parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount, options, true);
   }
 
   async function processPasswordProtectedImport(ctx: PendingPasswordImportContext): Promise<ImportResultSummary> {
     const parsed = await decryptPasswordProtectedExport(ctx.parsed, importPassword);
-    if (ctx.source === 'nodewarden_json') {
-      return runNodeWardenJsonImport(parsed, ctx.attachments, ctx.options);
+    if (ctx.source === 'bitkey_json') {
+      return runBitkeyJsonImport(parsed, ctx.attachments, ctx.options);
     }
     return runBitwardenJsonImport(parsed, ctx.attachments, ctx.extraSkippedCount || 0, ctx.options);
   }
@@ -1333,7 +1333,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       }
 
       const { text, droppedAttachmentCount: zipDroppedAttachmentCount, ignoredEntryCount: zipIgnoredEntryCount } = await readImportText(snapshotFile, options.source);
-      if (options.source === 'bitwarden_json' || options.source === 'nodewarden_json') {
+      if (options.source === 'bitwarden_json' || options.source === 'bitkey_json') {
         let parsed: unknown;
         try {
           parsed = JSON.parse(text);
@@ -1352,8 +1352,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           return;
         }
         const summary =
-          options.source === 'nodewarden_json'
-            ? await runNodeWardenJsonImport(parsed, [], options)
+          options.source === 'bitkey_json'
+            ? await runBitkeyJsonImport(parsed, [], options)
             : await runBitwardenJsonImport(parsed, [], 0, options);
         setImportSummary(summary);
       } else {
@@ -1457,7 +1457,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const exportNeedsMode =
     exportFormat === 'bitwarden_encrypted_json' ||
     exportFormat === 'bitwarden_encrypted_json_zip' ||
-    exportFormat === 'nodewarden_encrypted_json';
+    exportFormat === 'bitkey_encrypted_json';
   const exportNeedsFilePassword = exportNeedsMode && encryptedJsonMode === 'password';
   const exportIsZip = exportFormat === 'bitwarden_json_zip' || exportFormat === 'bitwarden_encrypted_json_zip';
 
@@ -1572,10 +1572,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const exportIsPlaintext =
     exportFormat === 'bitwarden_json' ||
     exportFormat === 'bitwarden_csv' ||
-    exportFormat === 'nodewarden_json' ||
+    exportFormat === 'bitkey_json' ||
     (exportFormat === 'bitwarden_json_zip' && !zipPassword);
   // deep127440 batchB: plain/encrypted Bitwarden JSON carry no
-  // attachment files (only ZIP and NodeWarden formats do); CSV
+  // attachment files (only ZIP and Bitkey formats do); CSV
   // already warns about this, JSON silently dropped them.
   const exportExcludesAttachments =
     exportFormat === 'bitwarden_json' || exportFormat === 'bitwarden_encrypted_json';

@@ -21,11 +21,11 @@ import { importCipherToDraft } from '../webapp/src/lib/app-support';
 import {
   buildAccountEncryptedBitwardenJsonString,
   buildBitwardenZipBytes,
-  buildNodeWardenAttachmentRecords,
+  buildBitkeyAttachmentRecords,
 } from '../webapp/src/lib/export-formats';
 import {
   consumeExistingAttachmentByContent,
-  parseNodeWardenAttachmentArray,
+  parseBitkeyAttachmentArray,
 } from '../webapp/src/lib/import-attachments';
 import {
   countDroppedAttachmentsInValue,
@@ -326,20 +326,20 @@ test('B4/B5: domain alias conflicts are semantic; duplicate excluded refused', a
   }
 });
 
-test('D-M2/D lows: NodeWarden zero-byte round-trip and size validation', async () => {
-  const records = await buildNodeWardenAttachmentRecords([{
+test('D-M2/D lows: Bitkey zero-byte round-trip and size validation', async () => {
+  const records = await buildBitkeyAttachmentRecords([{
     cipherId: 'c1', attachmentId: 'a1', fileName: 'empty.bin', bytes: new Uint8Array(0),
   }]);
   assert.equal(records[0].size, 0);
   assert.equal(records[0].sha256, EMPTY_SHA256);
   assert.equal(records[0].data, '');
-  const parsed = await parseNodeWardenAttachmentArray(records);
+  const parsed = await parseBitkeyAttachmentArray(records);
   assert.equal(parsed.skippedCount, 0);
   assert.equal(parsed.attachments.length, 1);
   assert.equal(parsed.attachments[0].bytes.byteLength, 0);
 
   // Empty data in any other shape stays skipped; size mismatch too.
-  const bad = await parseNodeWardenAttachmentArray([
+  const bad = await parseBitkeyAttachmentArray([
     { cipherId: 'c1', fileName: 'x', data: '', size: 0, sha256: 'abcd' },
     { cipherId: 'c1', fileName: 'x', data: '', size: 3, sha256: EMPTY_SHA256 },
     { cipherId: 'c1', fileName: 'x', data: Buffer.from('abc').toString('base64'), size: 2 },
@@ -356,7 +356,7 @@ test('D-M3: export refuses a single attachment over the 100 MiB import limit', a
     bytes: new Uint8Array(100 * 1024 * 1024 + 1),
   };
   assert.throws(() => buildBitwardenZipBytes('{}', [oversized]), /100 MiB/);
-  await assert.rejects(buildNodeWardenAttachmentRecords([oversized]), /100 MiB/);
+  await assert.rejects(buildBitkeyAttachmentRecords([oversized]), /100 MiB/);
   const hook = read('webapp/src/hooks/useVaultSendActions.ts');
   assert.ok(hook.indexOf('skippedOversizedAttachments += 1') >= 0,
     'export flow skips-and-warns instead of shipping an unrestorable package');
@@ -561,7 +561,7 @@ test('D lows: plaintext draft keeps legacy login.uri and secureNote.type', () =>
 });
 
 test('D lows: CSV duplicate URI keeps uriMatches aligned', () => {
-  const header = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,nodewarden_type,nodewarden_data_json';
+  const header = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,bitkey_type,bitkey_data_json';
   const dataJson = JSON.stringify({
     v: 1, fields: [], object: null,
     login: {
@@ -594,7 +594,7 @@ test('D lows: CSV typed/note rows preserve login columns', () => {
     ]);
   assert.equal(noteFields[2].type, 1, 'preserved password is a hidden field');
 
-  const header2 = `${header},archived_date,deleted_date,nodewarden_type,nodewarden_data_json`;
+  const header2 = `${header},archived_date,deleted_date,bitkey_type,bitkey_data_json`;
   const dataJson = JSON.stringify({
     v: 1, fields: [],
     object: { cardholderName: 'Holder', brand: null, number: '4111', expMonth: null, expYear: null, code: null },
@@ -696,9 +696,9 @@ test('D lows: 1Password/Proton ZIP multiple JSON refused, canonical chosen', () 
   assert.equal(readZipText(single, 'protonpass_json').text, '{"only":1}');
 });
 
-test('D lows: NodeWarden dual attachment arrays both parsed', () => {
+test('D lows: Bitkey dual attachment arrays both parsed', () => {
   const page = read('webapp/src/components/ImportPage.tsx');
-  const extract = page.slice(page.indexOf('async function extractNodeWardenAttachments'));
+  const extract = page.slice(page.indexOf('async function extractBitkeyAttachments'));
   assert.equal(extract.indexOf('if (direct.attachments.length || direct.skippedCount) return direct;'), -1,
     'plain array no longer short-circuits the encrypted array');
   assert.ok(extract.indexOf('direct.skippedCount + encrypted.skippedCount') >= 0);

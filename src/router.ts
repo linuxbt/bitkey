@@ -45,7 +45,7 @@ function canServeWithUnsafeJwtSecret(path: string, method: string): boolean {
 }
 
 function isImportRequest(request: Request, path: string, method: string): boolean {
-  if (request.headers.get('X-NodeWarden-Import') !== '1') return false;
+  if (request.headers.get('X-Bitkey-Import') !== '1') return false;
 
   if (method === 'POST') {
     if (path === '/api/ciphers/import') return true;
@@ -56,7 +56,7 @@ function isImportRequest(request: Request, path: string, method: string): boolea
   return false;
 }
 
-const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
+const ACTING_DEVICE_HEADER = 'X-Bitkey-Acting-Device-Id';
 
 function isVaultWrite(path: string, method: string): boolean {
   if (method !== 'POST' && method !== 'PUT') return false;
@@ -310,7 +310,7 @@ async function handleRequestInner(
     return errorResponse('Not found', 404);
   }
 
-  // X-NodeWarden-Acting-Device-Id is an internal header that is derived from the
+  // X-Bitkey-Acting-Device-Id is an internal header that is derived from the
   // verified access token below. Never trust a client-supplied copy: strip it
   // before any public or authenticated handler can read it.
   if (request.headers.has(ACTING_DEVICE_HEADER)) {

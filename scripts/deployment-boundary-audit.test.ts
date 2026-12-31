@@ -140,12 +140,12 @@ test('PWA activation purges older-than-previous caches, keeps the previous pair,
   const generator = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const swSource = vm.runInNewContext(generator + '\nbuildServiceWorkerSource([], "new-release")');
   const listeners: Record<string, (event: any) => void> = {};
-  const cacheNames = new Set(['nodewarden-pwa-old-runtime', 'nodewarden-pwa-runtime', 'nodewarden-pwa-new-release-shell', 'nodewarden-pwa-new-release-runtime', 'other-app']);
+  const cacheNames = new Set(['bitkey-pwa-old-runtime', 'bitkey-pwa-runtime', 'bitkey-pwa-new-release-shell', 'bitkey-pwa-new-release-runtime', 'other-app']);
   const opened: string[] = [];
   vm.runInNewContext(swSource, {
     self: { addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; }, location: { origin: 'https://vault.test' }, clients: { claim: async () => {} } },
     caches: { keys: async () => [...cacheNames], delete: async (name: string) => cacheNames.delete(name),
-      open: async (name: string) => { opened.push(name); return { match: async () => name === 'nodewarden-pwa-runtime' ? new Response('old connector') : undefined }; } },
+      open: async (name: string) => { opened.push(name); return { match: async () => name === 'bitkey-pwa-runtime' ? new Response('old connector') : undefined }; } },
     URL, Response, navigator: { onLine: false }, fetch: async () => { throw new Error('offline'); },
   });
   let activation!: Promise<unknown>;
@@ -153,11 +153,11 @@ test('PWA activation purges older-than-previous caches, keeps the previous pair,
   await activation;
   // The previous version's pair survives activation (a pre-deploy
   // page may still lazy-load its chunks); anything older is purged.
-  assert.deepEqual([...cacheNames].sort(), ['nodewarden-pwa-new-release-runtime', 'nodewarden-pwa-new-release-shell', 'nodewarden-pwa-runtime', 'other-app']);
+  assert.deepEqual([...cacheNames].sort(), ['bitkey-pwa-new-release-runtime', 'bitkey-pwa-new-release-shell', 'bitkey-pwa-runtime', 'other-app']);
   let response!: Promise<Response>;
   listeners.fetch({ request: new Request('https://vault.test/webauthn-connector.html'), respondWith: (promise: Promise<Response>) => { response = promise; }, waitUntil: () => {} });
   assert.equal((await response).status, 503);
-  assert.ok(opened.every(name => name.startsWith('nodewarden-pwa-new-release-')));
+  assert.ok(opened.every(name => name.startsWith('bitkey-pwa-new-release-')));
 });
 
 test('PWA navigation is network-first with the cached shell as offline fallback', async () => {
@@ -180,7 +180,7 @@ test('PWA navigation is network-first with the cached shell as offline fallback'
       delete: async (request: any) => store.delete(keyOf(request)),
     };
   };
-  stores.set('nodewarden-pwa-new-release-shell', new Map([['/', 'stale shell'], ['/index.html', 'stale shell']]));
+  stores.set('bitkey-pwa-new-release-shell', new Map([['/', 'stale shell'], ['/index.html', 'stale shell']]));
   let fetchImpl: () => Promise<Response> = async () => new Response(
     '<html><body><div id="root">fresh shell</div><script src="/assets/app-fresh.js"></script></body></html>',
     { headers: { 'Content-Type': 'text/html' } },
@@ -210,7 +210,7 @@ test('PWA navigation is network-first with the cached shell as offline fallback'
   };
   // Online: the fresh shell wins over the cached one and replaces it.
   assert.match(await (await navigate()).text(), /fresh shell/);
-  assert.match(stores.get('nodewarden-pwa-new-release-shell')!.get('/')!, /fresh shell/);
+  assert.match(stores.get('bitkey-pwa-new-release-shell')!.get('/')!, /fresh shell/);
   // Offline: the last known-good shell is served instead of an error page.
   fetchImpl = async () => { throw new Error('offline'); };
   assert.match(await (await navigate()).text(), /fresh shell/);

@@ -246,7 +246,7 @@ test('M2: trust revocation, untrust, clear-token and delete-all require password
   const consumed = await f.currentRecovery();
   res = await handleRevokeTrustedDevice(f.req('/api/devices/authorized/dev-a', 'DELETE', await proof()), f.env, OWNER, 'dev-a');
   assert.equal(res.status, 200); assert.equal(f.tokenCount('dev-a'), 0); assert.equal(f.tokenCount('dev-b'), 1);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.notEqual(await f.currentRecovery(), consumed, 'recovery code rotated');
 
   // Revoke all trust.
@@ -284,7 +284,7 @@ test('M2: trust revocation, untrust, clear-token and delete-all require password
   const user = f.sqlite.prepare('SELECT security_stamp, totp_recovery_code FROM users WHERE id = ?').get(OWNER) as any;
   assert.notEqual(user.security_stamp, 'stamp-1', 'stamp rotated');
   // The consumed recovery code must not be resurrected by the stamp save.
-  assert.equal(await f.currentRecovery(), res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.equal(await f.currentRecovery(), res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.notEqual(await f.currentRecovery(), consumedForDeleteAll);
 });
 

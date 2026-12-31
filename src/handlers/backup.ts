@@ -359,7 +359,7 @@ function ensureBackupBlobName(value: string): string {
   return normalized;
 }
 
-const REMOTE_ATTACHMENT_INDEX_PATH = 'attachments/.nodewarden-attachment-index.v1.json';
+const REMOTE_ATTACHMENT_INDEX_PATH = 'attachments/.bitkey-attachment-index.v1.json';
 
 interface RemoteAttachmentIndexPayload {
   version: 1;
@@ -887,7 +887,7 @@ export async function loadRemoteAttachmentIndex(
       try {
         const listing = await session.list('attachments');
         present = listing.items.some(
-          (item) => !item.isDirectory && item.name === '.nodewarden-attachment-index.v1.json'
+          (item) => !item.isDirectory && item.name === '.bitkey-attachment-index.v1.json'
         );
       } catch {
         present = null;
@@ -3195,7 +3195,7 @@ export async function runImportAndAudit(
   keepAlive?: () => Promise<void>
 ): Promise<BackupImportExecutionResult> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
+  const targetDeviceIdentifier = String(request.headers.get('X-Bitkey-Acting-Device-Id') || '').trim() || null;
   const progress: BackupRestoreProgressReporter = async (event) => {
     await keepAlive?.();
     await notifyUserBackupRestoreProgress(
@@ -3270,7 +3270,7 @@ export async function importAndAuditLocalExternalBackupFile(
       downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames, externalAttachmentBlobSizes),
     downloadSingle: (blobName, maxBytes) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName, maxBytes),
   });
-  const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
+  const targetDeviceIdentifier = String(request.headers.get('X-Bitkey-Acting-Device-Id') || '').trim() || null;
   const progress: BackupRestoreProgressReporter = async (event) => {
     await keepAlive?.();
     await notifyUserBackupRestoreProgress(
@@ -3700,7 +3700,7 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
       actorUserId: actorUser.id,
       auditMetadata: auditRequestMetadata(request),
       destinationId: body?.destinationId || null,
-      targetDeviceIdentifier: String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null,
+      targetDeviceIdentifier: String(request.headers.get('X-Bitkey-Acting-Device-Id') || '').trim() || null,
       trigger: 'manual',
     });
     if (!outcome) {
@@ -4265,7 +4265,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
-    const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
+    const targetDeviceIdentifier = String(request.headers.get('X-Bitkey-Acting-Device-Id') || '').trim() || null;
     // Bind the confirmation to the exact bytes verified here. The durable
     // runner re-downloads by path; importAndAuditRemoteBackupFile consumes
     // this stash and refuses a swapped archive (exportedAt TOCTOU).
@@ -4344,7 +4344,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
+  const targetDeviceIdentifier = String(request.headers.get('X-Bitkey-Acting-Device-Id') || '').trim() || null;
   let body: { includeAttachments?: boolean; masterPasswordHash?: string } | null = null;
   try {
     if ((request.headers.get('Content-Type') || '').includes('application/json')) {
@@ -4609,11 +4609,11 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   const stepUpResult: TwoFactorStepUpResult = {};
   const verificationError = await requireBackupUserVerification(
     actorUser,
-    String(request.headers.get('X-NodeWarden-Master-Password-Hash') || ''),
+    String(request.headers.get('X-Bitkey-Master-Password-Hash') || ''),
     env,
     {
-      currentTotpToken: String(request.headers.get('X-NodeWarden-Current-Totp-Token') || ''),
-      recoveryCode: String(request.headers.get('X-NodeWarden-Recovery-Code') || ''),
+      currentTotpToken: String(request.headers.get('X-Bitkey-Current-Totp-Token') || ''),
+      recoveryCode: String(request.headers.get('X-Bitkey-Recovery-Code') || ''),
     },
     { stepUpResult }
   );

@@ -9,11 +9,11 @@ import { importCiphers } from '../webapp/src/lib/api/vault';
 import { encryptStr } from '../webapp/src/lib/crypto';
 import {
   buildBitwardenCsvString,
-  buildNodeWardenAttachmentRecords,
+  buildBitkeyAttachmentRecords,
 } from '../webapp/src/lib/export-formats';
 import {
   consumeExistingAttachmentByContent,
-  parseNodeWardenAttachmentArray,
+  parseBitkeyAttachmentArray,
   resolveImportAttachmentTarget,
   sha256HexOfBytes,
 } from '../webapp/src/lib/import-attachments';
@@ -77,7 +77,7 @@ test('7: CSV round-trip preserves archived state and types 6/7/8', () => {
     ],
   };
   const csv = buildBitwardenCsvString(doc as any);
-  assert.match(csv, /archived_date,deleted_date,nodewarden_type,nodewarden_data_json/);
+  assert.match(csv, /archived_date,deleted_date,bitkey_type,bitkey_data_json/);
   const reimported = parseImportPayloadBySource('bitwarden_csv', csv);
   assert.equal(reimported.skippedCount ?? 0, 0);
   assert.equal(reimported.ciphers.length, 4);
@@ -104,7 +104,7 @@ test('7: CSV round-trip preserves archived state and types 6/7/8', () => {
 
 test('8: CSV fields JSON encoding round-trips hostile names/values without type hijack', () => {
   const hostileFields = [
-    { name: 'nodewardenType', value: 'card', type: 0, linkedId: null },
+    { name: 'bitkeyType', value: 'card', type: 0, linkedId: null },
     { name: 'card.number', value: '4111', type: 1, linkedId: null },
     { name: 'Ratio', value: 'a: b: c', type: 0, linkedId: null },
     { name: 'Multiline', value: 'line1\nkey: value\nline3: x', type: 1, linkedId: null },
@@ -130,7 +130,7 @@ test('8: CSV fields JSON encoding round-trips hostile names/values without type 
   const reimported = parseImportPayloadBySource('bitwarden_csv', csv);
   assert.equal(reimported.ciphers.length, 2);
   const [note, login] = reimported.ciphers;
-  assert.equal(note.type, 2, 'nodewardenType custom field does not hijack the note into a card');
+  assert.equal(note.type, 2, 'bitkeyType custom field does not hijack the note into a card');
   assert.deepEqual(fieldsOf(note), hostileFields, 'fields round-trip exactly, incl. empty/linked/typed');
   assert.equal(login.type, 1);
   assert.deepEqual(fieldsOf(login), [
@@ -142,7 +142,7 @@ test('7/8: legacy CSV restores 6/7/8 trailing metadata but custom fields cannot 
   const header = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp';
   const legacyBank = [
     header,
-    ',0,note,Old Bank,,"nodewardenType: bankAccount\nbankAccount.bankName: Legacy Bank\nbankAccount.accountNumber: 42",0,,,,',
+    ',0,note,Old Bank,,"bitkeyType: bankAccount\nbankAccount.bankName: Legacy Bank\nbankAccount.accountNumber: 42",0,,,,',
   ].join('\n');
   const bank = parseImportPayloadBySource('bitwarden_csv', legacyBank);
   assert.equal(bank.ciphers.length, 1);
@@ -153,18 +153,18 @@ test('7/8: legacy CSV restores 6/7/8 trailing metadata but custom fields cannot 
   // the item stays a note and every line is preserved as a field.
   const hijack = [
     header,
-    ',0,note,Just a note,,"nodewardenType: card\ncard.number: 4111\nordinary: field",0,,,,',
+    ',0,note,Just a note,,"bitkeyType: card\ncard.number: 4111\nordinary: field",0,,,,',
   ].join('\n');
   const note = parseImportPayloadBySource('bitwarden_csv', hijack);
   assert.equal(note.ciphers[0].type, 2, 'metadata-like custom fields do not hijack the type');
   const names = fieldsOf(note.ciphers[0]).map((f) => f.name);
-  assert.ok(names.includes('nodewardenType') && names.includes('card.number') && names.includes('ordinary'));
+  assert.ok(names.includes('bitkeyType') && names.includes('card.number') && names.includes('ordinary'));
 
   // Metadata-like custom field before a genuine trailing block makes
   // it ambiguous: no restore, nothing dropped.
   const ambiguous = [
     header,
-    ',0,note,Card? ,,"card.number: mine\nnodewardenType: card\ncard.number: 4111",0,,,,',
+    ',0,note,Card? ,,"card.number: mine\nbitkeyType: card\ncard.number: 4111",0,,,,',
   ].join('\n');
   const amb = parseImportPayloadBySource('bitwarden_csv', ambiguous);
   assert.equal(amb.ciphers[0].type, 2);
@@ -195,7 +195,7 @@ test('7: archived rows without extension columns are skipped/counted; corrupt ex
   assert.equal(parsed.skippedCount, 1, 'archived third-party row counted, not resurrected');
 
   const corrupt = [
-    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,nodewarden_type,nodewarden_data_json',
+    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,bitkey_type,bitkey_data_json',
     ',0,login,Bad date,,,0,,alice,pw,,not-a-date,,1,"{""v"":1,""fields"":[],""object"":null}"',
     ',0,login,Bad json,,,0,,alice,pw,,,,1,not-json',
     ',0,note,Future type,,,0,,,,,,,99,"{""v"":1,""fields"":[],""object"":null}"',
@@ -315,9 +315,9 @@ test('9: already-imported detection is by content hash, not file name', async ()
   assert.deepEqual(downloads, []);
 });
 
-test('9: NodeWarden attachment records carry identity+hash; import verifies and keeps null index null', async () => {
+test('9: Bitkey attachment records carry identity+hash; import verifies and keeps null index null', async () => {
   const bytes = new TextEncoder().encode('file-body');
-  const records = await buildNodeWardenAttachmentRecords(
+  const records = await buildBitkeyAttachmentRecords(
     [{ cipherId: 'c1', attachmentId: 'att-1', fileName: 'a.txt', bytes }],
     new Map([['c1', 3]])
   );
@@ -326,7 +326,7 @@ test('9: NodeWarden attachment records carry identity+hash; import verifies and 
   assert.equal(records[0].size, bytes.byteLength);
   assert.equal(records[0].sha256, await sha256HexOfBytes(bytes));
 
-  const parsed = await parseNodeWardenAttachmentArray([
+  const parsed = await parseBitkeyAttachmentArray([
     { cipherId: 'c1', cipherIndex: null, attachmentId: 'att-1', fileName: 'a.txt', sha256: records[0].sha256, data: records[0].data },
     { cipherId: 'c2', fileName: 'b.txt', sha256: '0'.repeat(64), data: records[0].data },
     { cipherId: 'c3', cipherIndex: 2, fileName: 'c.txt', data: records[0].data },

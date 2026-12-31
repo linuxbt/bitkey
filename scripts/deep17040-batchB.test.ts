@@ -114,8 +114,8 @@ test('deep17040 B: corrupt index self-heals by signed overwrite, generation mono
 test('deep17040 B: over-cap download is corrupt only with existence confirmed', async () => {
   const oversize = async () => { throw new Error('Remote backup response exceeds size limit'); };
   const presentItem = {
-    path: 'attachments/.nodewarden-attachment-index.v1.json',
-    name: '.nodewarden-attachment-index.v1.json',
+    path: 'attachments/.bitkey-attachment-index.v1.json',
+    name: '.bitkey-attachment-index.v1.json',
     isDirectory: false, size: 20 * 1024 * 1024, modifiedAt: null,
   };
   const session = (over: Record<string, unknown>): any => ({

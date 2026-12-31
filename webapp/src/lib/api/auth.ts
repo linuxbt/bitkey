@@ -25,15 +25,15 @@ import type {
   YubiKeyOtpSettings,
 } from '../types';
 import type { AccountPasskeyAssertion, AccountPasskeyPrfKeySet } from '../account-passkeys';
-import { recordNodeWardenReachable, recordNodeWardenUnreachable } from '../network-status';
+import { recordBitkeyReachable, recordBitkeyUnreachable } from '../network-status';
 import { captureRotatedRecoveryCode, parseJson, type AuthedFetch, type SessionSetter } from './shared';
 
-const SESSION_KEY = 'nodewarden.web.session.v4';
-const LEGACY_PROFILE_SNAPSHOT_KEY = 'nodewarden.web.profile-snapshot.v1';
-const DEVICE_IDENTIFIER_KEY = 'nodewarden.web.device.identifier.v1';
-const LEGACY_TOTP_REMEMBER_TOKEN_KEY = 'nodewarden.web.totp.remember-token.v1';
+const SESSION_KEY = 'bitkey.web.session.v4';
+const LEGACY_PROFILE_SNAPSHOT_KEY = 'bitkey.web.profile-snapshot.v1';
+const DEVICE_IDENTIFIER_KEY = 'bitkey.web.device.identifier.v1';
+const LEGACY_TOTP_REMEMBER_TOKEN_KEY = 'bitkey.web.totp.remember-token.v1';
 const DEVICE_TRUST_OPT_IN_KEY = 'bitkey.web.device-trust-opt-in.v1';
-const WEB_SESSION_HEADER = 'X-NodeWarden-Web-Session';
+const WEB_SESSION_HEADER = 'X-Bitkey-Web-Session';
 
 export interface PreloginResult extends PreloginKdfConfig {
   hash: string;
@@ -149,7 +149,7 @@ export function loadSession(): SessionState | null {
     const legacyTotpSecretKeys: string[] = [];
     for (let index = 0; index < localStorage.length; index += 1) {
       const key = localStorage.key(index);
-      if (key?.startsWith('nodewarden.totp.secret.')) legacyTotpSecretKeys.push(key);
+      if (key?.startsWith('bitkey.totp.secret.')) legacyTotpSecretKeys.push(key);
     }
     for (const key of legacyTotpSecretKeys) safeStorageRemove(key);
     const raw = localStorage.getItem(SESSION_KEY);
@@ -631,15 +631,15 @@ export function createAuthedFetch(
       } catch { /* non-JSON body */ }
     }
     // deep115440 batch11: header-carried proofs (backup import rides
-    // master-password hash + step-up in X-NodeWarden-* headers over a
+    // master-password hash + step-up in X-Bitkey-* headers over a
     // multipart body the JSON scan above cannot see) are one-time the
     // same way; without this a 401 refresh replayed the import with a
     // spent TOTP/recovery code.
     if (!carriesOneTimeCode) {
       const proofHeaders = new Headers(init.headers || {});
-      carriesOneTimeCode = proofHeaders.has('X-NodeWarden-Master-Password-Hash')
-        || proofHeaders.has('X-NodeWarden-Current-Totp-Token')
-        || proofHeaders.has('X-NodeWarden-Recovery-Code');
+      carriesOneTimeCode = proofHeaders.has('X-Bitkey-Master-Password-Hash')
+        || proofHeaders.has('X-Bitkey-Current-Totp-Token')
+        || proofHeaders.has('X-Bitkey-Recovery-Code');
     }
     const idempotent = !carriesOneTimeCode
       && (method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE');
@@ -663,9 +663,9 @@ export function createAuthedFetch(
       }
       const bareHeaders = new Headers(init.headers || {});
       bareHeaders.delete('Authorization');
-      bareHeaders.delete('X-NodeWarden-Master-Password-Hash');
-      bareHeaders.delete('X-NodeWarden-Current-Totp-Token');
-      bareHeaders.delete('X-NodeWarden-Recovery-Code');
+      bareHeaders.delete('X-Bitkey-Master-Password-Hash');
+      bareHeaders.delete('X-Bitkey-Current-Totp-Token');
+      bareHeaders.delete('X-Bitkey-Recovery-Code');
       return fetch(input, { ...init, cache: init.cache ?? 'no-store', headers: bareHeaders });
     }
     const session = getSession();
@@ -685,7 +685,7 @@ export function createAuthedFetch(
           // deep2760: authenticated responses must not sit in the HTTP
           // cache; an explicit caller cache mode still wins.
           const response = await fetch(input, { ...init, cache: init.cache ?? 'no-store', headers });
-          recordNodeWardenReachable();
+          recordBitkeyReachable();
           captureRotatedRecoveryCode(response);
           if (response.status !== 429 && (response.status < 500 || response.status >= 600)) {
             return response;
@@ -707,7 +707,7 @@ export function createAuthedFetch(
         } catch (error) {
           lastError = error;
           if (attempt === maxAttempts - 1) {
-            recordNodeWardenUnreachable();
+            recordBitkeyUnreachable();
             throw error;
           }
         }

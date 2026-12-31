@@ -41,7 +41,7 @@ const fixtureJwt = () =>
   createHash('sha256').update(`batch4:loop3-device-webdav:jwt`).digest('hex');
 const OWNER = 'owner';
 const RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
-const ACTING = 'X-NodeWarden-Acting-Device-Id';
+const ACTING = 'X-Bitkey-Acting-Device-Id';
 
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -236,7 +236,7 @@ test('M1: note rename of another device needs master password + step-up', async 
   );
   assert.equal(res.status, 200);
   assert.equal(f.deviceRow('dev-a').device_note, 'Work phone');
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   // Web Vault collects and sends that proof when renaming another device.
   const page = readFileSync(new URL('../webapp/src/components/SecurityDevicesPage.tsx', import.meta.url), 'utf8');
   const api = readFileSync(new URL('../webapp/src/lib/api/auth.ts', import.meta.url), 'utf8');

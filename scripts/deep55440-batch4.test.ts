@@ -10,7 +10,7 @@ import {
   saveSession,
 } from '../webapp/src/lib/api/auth';
 import { setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
-import { probeNodeWardenService } from '../webapp/src/lib/network-status';
+import { probeBitkeyService } from '../webapp/src/lib/network-status';
 import { installDirtyDraftLinkGuard } from '../webapp/src/lib/dirty-draft-navigation';
 
 // deep55440 batch 4: F1 localStorage throw guards, F2 connector
@@ -148,21 +148,21 @@ test('F5: forced probe bypasses the cache window and navigator.onLine', async ()
     return Response.json({ defaultKdfIterations: 6, registrationEnabled: true });
   });
   try {
-    assert.equal(await probeNodeWardenService({ force: true }), true);
+    assert.equal(await probeBitkeyService({ force: true }), true);
     assert.equal(fetches, 1);
     // Unforced: served from the 5s cache.
-    assert.equal(await probeNodeWardenService(), true);
+    assert.equal(await probeBitkeyService(), true);
     assert.equal(fetches, 1);
     // Forced: a fresh fetch even inside the cache window.
-    assert.equal(await probeNodeWardenService({ force: true }), true);
+    assert.equal(await probeBitkeyService({ force: true }), true);
     assert.equal(fetches, 2);
     // Browser reports offline: unforced trusts it, forced fetches.
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true, writable: true, value: { onLine: false },
     });
-    assert.equal(await probeNodeWardenService(), false);
+    assert.equal(await probeBitkeyService(), false);
     assert.equal(fetches, 2);
-    assert.equal(await probeNodeWardenService({ force: true }), true);
+    assert.equal(await probeBitkeyService({ force: true }), true);
     assert.equal(fetches, 3);
   } finally {
     restoreFetch();
@@ -171,8 +171,8 @@ test('F5: forced probe bypasses the cache window and navigator.onLine', async ()
   }
   // Every offline determination in app-auth uses the forced probe.
   const appAuth = read('webapp/src/lib/app-auth.ts');
-  assert.doesNotMatch(appAuth, /probeNodeWardenService\(\)/);
-  assert.match(appAuth, /probeNodeWardenService\(\{ force: true \}\)/);
+  assert.doesNotMatch(appAuth, /probeBitkeyService\(\)/);
+  assert.match(appAuth, /probeBitkeyService\(\{ force: true \}\)/);
 });
 
 test('F4: dirty draft guard covers hash-route clicks and bare hashchange', () => {

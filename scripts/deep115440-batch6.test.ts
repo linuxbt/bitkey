@@ -61,7 +61,7 @@ test('batch6-1: export caller returns byteLength through to ImportPage', () => {
   for (const format of [
     'bitwarden_json', 'bitwarden_csv', 'bitwarden_encrypted_json',
     'bitwarden_json_zip', 'bitwarden_encrypted_json_zip',
-    'nodewarden_json', 'nodewarden_encrypted_json',
+    'bitkey_json', 'bitkey_encrypted_json',
   ] as const) {
     const limit = exportImportLimitBytes(format);
     assert.equal(exportExceedsImportLimit(format, limit), false, format);

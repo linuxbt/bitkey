@@ -304,7 +304,7 @@ test('auth-request routes stay refused even with a spoofed acting-device header'
     headers: {
       'Content-Type': 'application/json',
       Authorization: 'Bearer token',
-      'X-NodeWarden-Acting-Device-Id': 'spoofed-device',
+      'X-Bitkey-Acting-Device-Id': 'spoofed-device',
     },
     body: JSON.stringify({ requestApproved: false }),
   }), { JWT_SECRET } as unknown as Env);
@@ -473,7 +473,7 @@ test('registering a login passkey while a factor exists requires step-up at atte
   const issued = await submit({ recoveryCode: STEP_UP_RECOVERY });
   assert.equal(issued.status, 200);
   // One-time recovery-code step-up: replacement rides the response header.
-  const rotated = issued.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = issued.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== STEP_UP_RECOVERY);
 });
 
@@ -528,7 +528,7 @@ test('backup and admin operations require step-up beyond the master password', a
   assert.equal(invites, 1);
   // Recovery-code step-up is one-time now that admin wires the sink: the
   // replacement rides the response header and is the only valid code.
-  const rotatedAfterInvite = created.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotatedAfterInvite = created.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotatedAfterInvite && rotatedAfterInvite !== STEP_UP_RECOVERY);
 
   // Backup public-key replacement (the TOTP-exfiltration chain) is gated too:
@@ -585,7 +585,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   const deleted = await del({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY });
   assert.equal(deleted.status, 204);
   assert.equal(deletedCode, storedCode);
-  const rotatedAfterDelete = deleted.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotatedAfterDelete = deleted.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotatedAfterDelete && rotatedAfterDelete !== STEP_UP_RECOVERY);
 
   const saveSettings = (body: Record<string, unknown>) => handleAdminUpdateAuditLogSettings(
@@ -596,7 +596,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.equal((await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash' })).status, 400);
   const savedSettings = await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash', recoveryCode: rotatedAfterDelete });
   assert.equal(savedSettings.status, 200);
-  const rotatedAfterSettings = savedSettings.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotatedAfterSettings = savedSettings.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotatedAfterSettings && rotatedAfterSettings !== rotatedAfterDelete);
 
   const post = (handler: any, body: Record<string, unknown>) => handler(
@@ -610,7 +610,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   // replacement rides the response header for the next call.
   const getYubiKey = await post(handleGetTwoFactorYubiKey, { recoveryCode: rotatedAfterSettings });
   assert.equal(getYubiKey.status, 200);
-  const rotated1 = getYubiKey.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated1 = getYubiKey.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated1 && rotated1 !== rotatedAfterSettings);
   const yubicoSecret = Buffer.alloc(20, 7).toString('base64');
   assert.equal((await post(handlePutTwoFactorYubiKeyConfig, { yubicoClientId: '1', yubicoSecretKey: yubicoSecret })).status, 400);
@@ -627,7 +627,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.equal(putConfig.status, 200);
   assert.notEqual(admin.securityStamp, stampBeforeConfig, 'credential replacement rotates the stamp');
   assert.equal(deleteRefresh.mock.callCount(), 1, 'credential replacement revokes refresh tokens');
-  const rotated2 = putConfig.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated2 = putConfig.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated2 && rotated2 !== rotated1);
   // OTP shape is judged before proof: a malformed OTP neither reaches
   // step-up nor burns the one-time recovery code.
@@ -644,7 +644,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   assert.match(await bootstrapPassed.text(), /Unable to initialize Yubico validation credentials/);
   // Step-up consumed rotated2 before the credential request failed: the replacement
   // must ride the header or the recovery path is silently destroyed.
-  const rotated3 = bootstrapPassed.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated3 = bootstrapPassed.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated3 && rotated3 !== rotated2);
   assert.equal(admin.totpRecoveryCode, rotated3);
 });

@@ -19,7 +19,7 @@ import { isLowEntropyServerKey, serverSecretsShareBytes } from '../config/known-
 // New admin-entered provider secrets, such as mail API keys, should use this
 // pattern or a deliberately documented replacement. Do not store provider
 // secrets as plain config JSON.
-const RUNTIME_SALT = 'nodewarden.backup-settings.runtime.v2';
+const RUNTIME_SALT = 'bitkey.backup-settings.runtime.v2';
 const RUNTIME_INFO = 'runtime';
 const AES_GCM_ALGORITHM = 'AES-GCM';
 const AES_GCM_IV_BYTES = 12;

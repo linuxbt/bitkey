@@ -262,7 +262,7 @@ function mockWebDavTree(ctx: test.TestContext, deleted: string[]) {
       entry('/attachments/', true),
     ].join(''),
     '/attachments': [
-      entry('/attachments/.nodewarden-attachment-index.v1.json', false),
+      entry('/attachments/.bitkey-attachment-index.v1.json', false),
       entry('/attachments/c1/', true),
       entry('/attachments/c2/', true),
     ].join(''),

@@ -137,7 +137,7 @@ test('deep5040: static wiring for the remaining fixes', () => {
   for (const file of ['src/handlers/backup.ts', 'src/handlers/domains.ts', 'src/handlers/accounts.ts']) {
     assert.ok(read(file).includes('freshActorAfterProof'), file);
   }
-  assert.ok(read('src/utils/response.ts').includes('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(read('src/utils/response.ts').includes('X-Bitkey-New-Recovery-Code'));
   const devices = read('src/handlers/devices.ts');
   assert.ok(devices.includes('refundNewDeviceBudget'));
   assert.ok(devices.includes('removedTrusted > 0 || removedSessions > 0'));

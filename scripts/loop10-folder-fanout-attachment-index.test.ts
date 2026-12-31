@@ -180,8 +180,8 @@ test('M2: confirmed-absent index is empty; valid and legacy indexes parse', asyn
 
 test('M2: 403/corrupt/malformed index throws instead of reading as empty', async () => {
   const present = {
-    path: 'attachments/.nodewarden-attachment-index.v1.json',
-    name: '.nodewarden-attachment-index.v1.json',
+    path: 'attachments/.bitkey-attachment-index.v1.json',
+    name: '.bitkey-attachment-index.v1.json',
     isDirectory: false, size: 10, modifiedAt: null,
   };
   const cases: Array<[string, any]> = [

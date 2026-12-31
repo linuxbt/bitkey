@@ -168,7 +168,7 @@ test('M: re-enable, maxAccessCount raise/unlimited, expiration extend/clear requ
   res = await handleUpdateSend(f.req({ disabled: false, ...proofWith(RECOVERY) }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
   assert.equal(f.row('s1').disabled, 0);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   // The old code is dead for the next widening; the rotated one works
   // and covers raising the cap and clearing the expiration together.
@@ -280,7 +280,7 @@ test('M: one proof covers widening plus protection removal plus earlier deletion
   assert.equal(f.row('s1').password_hash, null);
   assert.equal(f.row('s1').deletion_date, earlier);
   assert.equal(f.row('s1').disabled, 0);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
 });
 
 test('Web Vault: proof condition mirrors widening; untouched expiration echoes verbatim', () => {

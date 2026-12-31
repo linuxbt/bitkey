@@ -9,7 +9,7 @@ import { StorageService } from '../src/services/storage';
 import { encryptStr } from '../webapp/src/lib/crypto';
 import {
   buildBitwardenZipBytes,
-  buildNodeWardenAttachmentRecords,
+  buildBitkeyAttachmentRecords,
   encryptZipBytesWithPassword,
 } from '../webapp/src/lib/export-formats';
 import { createBackupDestinationRecord } from '../shared/backup-schema';
@@ -195,7 +195,7 @@ test('2: export ZIP entry names cannot traverse or break Windows extraction', as
   assert.ok(names.some((name) => name.endsWith('/_CON.txt')), 'reserved name rewritten');
   assert.ok(names.some((name) => name.endsWith('/attachment.bin')), 'dot-only name falls back');
 
-  const records = await buildNodeWardenAttachmentRecords([
+  const records = await buildBitkeyAttachmentRecords([
     { cipherId: 'c1', attachmentId: 'a', fileName: '../secret.txt', bytes: strToU8('x') },
   ] as any);
   assert.ok(!records[0].fileName.includes('/'), 'record fileName sanitized');

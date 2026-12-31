@@ -8,7 +8,7 @@ import test from 'node:test';
 import { createXaesKey, encryptBwFileData, decryptBwFileData, encryptStr, decryptStr } from '../webapp/src/lib/crypto';
 import { defaultGeneratorSettings, generatorSettingsForStorage } from '../webapp/src/lib/password-generator';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
-import { buildExportableCipherIndexById, buildExportableCipherIndexByIdentity, buildNodeWardenAttachmentRecords } from '../webapp/src/lib/export-formats';
+import { buildExportableCipherIndexById, buildExportableCipherIndexByIdentity, buildBitkeyAttachmentRecords } from '../webapp/src/lib/export-formats';
 import { broadcastLockSync, clearStoredLockSyncMessage } from '../webapp/src/lib/lock-sync';
 
 test('file data over 1 MiB round-trips', async () => {
@@ -67,11 +67,11 @@ test('unencodable preserved value counted, import does not throw', () => {
   assert.equal(draft.droppedUnencodableCount, 1);
 });
 
-test('nodewarden duplicate cipher ids indexed by identity', async () => {
+test('bitkey duplicate cipher ids indexed by identity', async () => {
   const a: any = { id: 'dup', deletedDate: null };
   const b: any = { id: 'dup', deletedDate: null };
   const ciphers = [a, b];
-  const records = await buildNodeWardenAttachmentRecords([
+  const records = await buildBitkeyAttachmentRecords([
     { cipherId: 'dup', cipherRef: a, attachmentId: '1', fileName: 'a.txt', bytes: new Uint8Array([1]) },
     { cipherId: 'dup', cipherRef: b, attachmentId: '2', fileName: 'b.txt', bytes: new Uint8Array([2]) },
   ], buildExportableCipherIndexById(ciphers), buildExportableCipherIndexByIdentity(ciphers));

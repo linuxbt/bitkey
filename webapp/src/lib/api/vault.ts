@@ -37,7 +37,7 @@ type CipherLoginData = NonNullable<Cipher['login']>;
 export type VaultDraftWithPasskeyBaseline = VaultDraft & {
   loginFido2BaselineCredentials?: Array<Record<string, unknown>>;
 };
-const NODEWARDEN_WEB_REPAIR_HEADER = 'X-NodeWarden-Web';
+const BITKEY_WEB_REPAIR_HEADER = 'X-Bitkey-Web';
 
 export async function getFolders(authedFetch: AuthedFetch, cacheKey: string): Promise<Folder[]> {
   const body = await loadVaultCoreSyncSnapshot(authedFetch, cacheKey);
@@ -1499,7 +1499,7 @@ export async function repairCipherUriChecksums(
 
     const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cipher.id)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', [NODEWARDEN_WEB_REPAIR_HEADER]: '1' },
+      headers: { 'Content-Type': 'application/json', [BITKEY_WEB_REPAIR_HEADER]: '1' },
       body: JSON.stringify(payload),
     });
     if (!resp.ok) continue; // one item must not block the repair chain
@@ -1989,7 +1989,7 @@ export async function updateCipher(
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
-      ...(options?.webRepair ? { [NODEWARDEN_WEB_REPAIR_HEADER]: '1' } : {}),
+      ...(options?.webRepair ? { [BITKEY_WEB_REPAIR_HEADER]: '1' } : {}),
     },
     body: JSON.stringify(payload),
   });

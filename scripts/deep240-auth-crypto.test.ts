@@ -162,7 +162,7 @@ test('19: DELETE yubikey disables only YubiKey; body type cannot redirect per-pr
   assert.equal(row.yubikey_key1, null, 'YubiKey disabled');
   assert.equal(row.yubikey_nfc, 0);
   assert.ok(row.totp_secret, 'TOTP stays enabled');
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY, 'step-up recovery code rotated, TOTP remains');
 
   // Re-arm YubiKey, then hit the authenticator route with a body type
@@ -196,7 +196,7 @@ test('20: bulk soft-delete budget — 21 refused proof-less, one proof covers an
   res = await handleBulkDeleteCiphers(f.req({ ids, ...proofWith(RECOVERY) }), f.env, OWNER);
   assert.equal(res.status, 204);
   assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers WHERE deleted_at IS NOT NULL'), 21);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
 
   // Allowance reset by the proof: exactly 20 more go proof-less, the
@@ -270,7 +270,7 @@ test('21: text-Send overwrite budget — round-trips free, 21st rewrite needs pr
 
   res = await update({ type: 0, text: { text: enc(99), hidden: false }, ...proofWith(RECOVERY) });
   assert.equal(res.status, 200, 'proof covers the rewrite');
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   res = await update({ type: 0, text: { text: enc(100), hidden: false } });
   assert.equal(res.status, 200, 'allowance reset by proof');
 });

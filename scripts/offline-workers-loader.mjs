@@ -1,7 +1,7 @@
 import { registerHooks } from 'node:module';
 
 // Vite injects this build constant into modules shared with Web draft helpers.
-globalThis.__NODEWARDEN_DEMO__ = false;
+globalThis.__BITKEY_DEMO__ = false;
 
 // Node lacks the Workers known-length stream; model its byte checks for unit tests.
 globalThis.FixedLengthStream = class extends TransformStream {

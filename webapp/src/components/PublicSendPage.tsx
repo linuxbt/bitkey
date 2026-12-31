@@ -214,8 +214,8 @@ export default function PublicSendPage(props: PublicSendPageProps) {
     setError('');
     try {
       if (IS_DEMO_MODE) {
-        const bytes = new TextEncoder().encode('NodeWarden demo file Send.\nThis download is generated locally in demo mode.\n');
-        downloadBytesAsFile(bytes, plainSendFileName(sendData.decFileName) || plainSendFileName(sendData.file?.fileName) || 'nodewarden-demo-send.txt', 'application/octet-stream');
+        const bytes = new TextEncoder().encode('Bitkey demo file Send.\nThis download is generated locally in demo mode.\n');
+        downloadBytesAsFile(bytes, plainSendFileName(sendData.decFileName) || plainSendFileName(sendData.file?.fileName) || 'bitkey-demo-send.txt', 'application/octet-stream');
         return;
       }
       const url = await accessPublicSendFile(sendData.id, sendData.file.id, props.keyPart, password || undefined);
@@ -289,8 +289,8 @@ export default function PublicSendPage(props: PublicSendPageProps) {
   return (
     <div className="auth-page public-send-page">
       <StandalonePageFrame
-        title={sendData ? (sendData.decName || t('txt_no_name')) : t('txt_nodewarden_send')}
-        eyebrow={sendData ? t('txt_nodewarden_send') : undefined}
+        title={sendData ? (sendData.decName || t('txt_no_name')) : t('txt_bitkey_send')}
+        eyebrow={sendData ? t('txt_bitkey_send') : undefined}
       >
         {effectiveLoading && <p className="muted">{t('txt_loading')}</p>}
 

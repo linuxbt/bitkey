@@ -121,8 +121,8 @@ test('deep25440 A-L1: token_reused deletes device trust and clears trust cookie'
   const initial = await f.auth.generateRefreshToken(
     f.user, { identifier: 'dev-a', sessionStamp: 'device-stamp-a' }, 'web');
   const webHeaders = {
-    'X-NodeWarden-Web-Session': '1',
-    Cookie: `nodewarden_web_refresh=${encodeURIComponent(initial)}; __Secure-bitkey_2fa=web-trust-a`,
+    'X-Bitkey-Web-Session': '1',
+    Cookie: `bitkey_web_refresh=${encodeURIComponent(initial)}; __Secure-bitkey_2fa=web-trust-a`,
   };
   const rotated = await handleToken(
     f.req({ grant_type: 'refresh_token' }, '/identity/connect/token', webHeaders), f.env);
@@ -137,7 +137,7 @@ test('deep25440 A-L1: token_reused deletes device trust and clears trust cookie'
   assert.equal(replay.status, 400);
   assert.equal(f.trustedCount('dev-a'), 0, 'compromised device trust deleted');
   assert.equal(f.trustedCount('dev-b'), 1, 'other device trust untouched');
-  assert.ok(clearedCookie(replay, 'nodewarden_web_refresh'), 'refresh cookie cleared');
+  assert.ok(clearedCookie(replay, 'bitkey_web_refresh'), 'refresh cookie cleared');
   assert.ok(clearedCookie(replay, '__Secure-bitkey_2fa'), 'trust cookie cleared');
 });
 
@@ -194,13 +194,13 @@ test('deep25440 H3: malformed revocation body still revokes and clears cookies',
     await f.storage.saveTrustedTwoFactorDeviceToken('web-trust-a', OWNER, 'dev-a', undefined, true),
     true);
   const res = await handleRevocation(f.req('{malformed-json', '/identity/connect/revocation', {
-    'X-NodeWarden-Web-Session': '1',
-    Cookie: `nodewarden_web_refresh=${encodeURIComponent(refresh)}; __Secure-bitkey_2fa=web-trust-a`,
+    'X-Bitkey-Web-Session': '1',
+    Cookie: `bitkey_web_refresh=${encodeURIComponent(refresh)}; __Secure-bitkey_2fa=web-trust-a`,
   }), f.env);
   assert.equal(res.status, 200, 'RFC 7009 answer unchanged');
   assert.equal(await f.storage.getRefreshTokenRecord(refresh), null, 'cookie refresh token revoked');
   assert.equal(f.trustedCount('dev-a'), 0, 'cookie trust token revoked');
-  assert.ok(clearedCookie(res, 'nodewarden_web_refresh'), 'refresh cookie cleared');
+  assert.ok(clearedCookie(res, 'bitkey_web_refresh'), 'refresh cookie cleared');
   assert.ok(clearedCookie(res, '__Secure-bitkey_2fa'), 'trust cookie cleared');
 });
 

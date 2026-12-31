@@ -233,7 +233,7 @@ function installWebDavMock(ctx: test.TestContext, state: MockState): void {
         body = state.archives.map((name) => entry(`/${name}`, false)).join('')
           + entry('/attachments/', true);
       } else if (path === 'attachments') {
-        body = entry('/attachments/.nodewarden-attachment-index.v1.json', false)
+        body = entry('/attachments/.bitkey-attachment-index.v1.json', false)
           + [...state.blobs.keys()].sort().map((dir) => entry(`/attachments/${dir}/`, true)).join('');
       } else if (path.startsWith('attachments/')) {
         const dir = path.slice('attachments/'.length);

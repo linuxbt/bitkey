@@ -226,7 +226,7 @@ test('2: registry rebuilds from signed archives; credential rotation keeps bindi
   // Credential rotation: full identity changes (fencing), index
   // binding identity does not — the signed index stays authenticated.
   const record = createBackupDestinationRecord('webdav', 0);
-  record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'old', remotePath: 'nodewarden' };
+  record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'old', remotePath: 'bitkey' };
   const rotated = {
     ...record,
     destination: { ...record.destination, username: 'user2', password: 'new' },

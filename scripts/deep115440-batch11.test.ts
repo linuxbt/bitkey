@@ -41,7 +41,7 @@ import { clearCopiedClipboardNow, copyTextToClipboard } from '../webapp/src/lib/
 //    refused, not grandfathered.
 // 2. authedFetch never replays currentTotpToken /
 //    userVerificationToken / popChallengeId / popResponse bodies
-//    or X-NodeWarden-* header proofs.
+//    or X-Bitkey-* header proofs.
 // 3. updateProfile verifies the returned profile's account keys
 //    against the pin, like getProfile.
 // 4. The three WebAuthn connectors allowlist extensions to appid
@@ -342,9 +342,9 @@ test('batch11-2: authedFetch never replays one-time body keys or header proofs',
 
   // Header proofs over a non-JSON (multipart) body.
   for (const header of [
-    'X-NodeWarden-Master-Password-Hash',
-    'X-NodeWarden-Current-Totp-Token',
-    'X-NodeWarden-Recovery-Code',
+    'X-Bitkey-Master-Password-Hash',
+    'X-Bitkey-Current-Totp-Token',
+    'X-Bitkey-Recovery-Code',
   ]) {
     let calls = 0;
     const restore = stubFetch(async () => {

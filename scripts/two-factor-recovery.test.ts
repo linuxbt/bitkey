@@ -307,7 +307,7 @@ for (const changed of [true, false] as const) {
       assert.equal(saveUser.mock.callCount(), 0, 'stamp/recovery code untouched');
       assert.equal(consume.mock.callCount(), 0, 'challenge not consumed by the refusal');
       assert.equal(freshUser.totpRecoveryCode, null, 'no recovery code minted');
-      assert.equal(response.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+      assert.equal(response.headers.get('X-Bitkey-New-Recovery-Code'), null);
     } else {
       assert.equal(response.status, 200);
       assert.equal(saveCredential.mock.callCount(), 1);
@@ -315,7 +315,7 @@ for (const changed of [true, false] as const) {
       assert.equal(saved.purpose, 'twoFactor');
       assert.ok(freshUser.totpRecoveryCode, 'first-factor recovery code minted');
       assert.equal(
-        response.headers.get('X-NodeWarden-New-Recovery-Code'), freshUser.totpRecoveryCode);
+        response.headers.get('X-Bitkey-New-Recovery-Code'), freshUser.totpRecoveryCode);
       assert.notEqual(freshUser.securityStamp, 'stamp-at-issuance', 'stamp rotated on enrollment');
     }
   });

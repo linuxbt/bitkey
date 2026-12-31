@@ -34,14 +34,14 @@ Security reports are welcome for issues affecting Bitkey itself, including:
 * Import, export, backup, and restore.
 * Passkey, WebAuthn, and two-factor authentication.
 * Secret handling and provider credentials.
-* Cloudflare Workers, D1, R2, KV, WebDAV, or S3 behavior caused by NodeWarden code or documentation.
+* Cloudflare Workers, D1, R2, KV, WebDAV, or S3 behavior caused by Bitkey code or documentation.
 
 ## Out of Scope
 
 The following are usually out of scope:
 
 * Issues only affecting third-party services or user infrastructure.
-* Misconfigured personal deployments not caused by NodeWarden defaults.
+* Misconfigured personal deployments not caused by Bitkey defaults.
 * Social engineering or phishing.
 * Denial-of-service testing.
 * Scanner-only reports without a practical exploit path.
@@ -196,7 +196,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | Recovery public-key registration | Registration requires proof of possession: `POST /api/admin/backup/public-key/challenge` issues a single-use, 10-minute challenge encrypted to the candidate hybrid key, and registration consumes the decrypted response. A wrong or foreign public key can no longer be silently registered. |
 | Signer sealing-key rotation | `POST /api/admin/backup/signer-key/reset` (master password + step-up) replaces the Worker-held signer when `ACCOUNT_ENCRYPTION_KEY` (or legacy `JWT_SECRET`) rotation makes the stored private key unsealable; optionally pins the previous signer so its archives still restore. Unseal failures name this recovery path instead of surfacing a raw WebCrypto error. |
 | Backup size limits | The `db.enc` restore cap is the db.json limit plus the actual V4 container overhead formula (header, manifest block, per-chunk framing), and export checks the produced `db.enc` against the same cap, so a near-limit backup is restorable instead of rejected by its own instance. |
-| Recovery-code lifecycle | A recovery code used as step-up proof is one-time: it rotates immediately and the replacement is returned (`newRecoveryCode` field / `X-NodeWarden-New-Recovery-Code` header). Codes are minted fresh when the first factor is enabled, cleared when the last factor is disabled, and cannot be pre-minted while no factor is enrolled. |
+| Recovery-code lifecycle | A recovery code used as step-up proof is one-time: it rotates immediately and the replacement is returned (`newRecoveryCode` field / `X-Bitkey-New-Recovery-Code` header). Codes are minted fresh when the first factor is enabled, cleared when the last factor is disabled, and cannot be pre-minted while no factor is enrolled. |
 
 ### Audit follow-up (2026-12-22: deep120)
 
@@ -216,7 +216,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | Placeholder secrets | The dummy-secret guard covers `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ENCRYPTION_KEY` and `ADMIN_SETUP_KEY`: any known dummy/placeholder value makes the whole site return `500` and skips all cron work, including scheduled backups, purges and maintenance sweeps. Docs now state placeholders must be replaced with real random values (or the variable deleted/not set), so a placeholder instance never silently runs without backups. |
 | Deploy/CI | GitHub Actions CI executes `npm ci`, supply-chain/registry validation, both TypeScript checks and the full test suite; Workers Builds runs the lockfile/registry validation, `npm ci --legacy-peer-deps` and then `build:ci` (local lockfile/domain validation, then web assets) with `SKIP_DEPENDENCY_INSTALL=1`, and `deploy`/`deploy:kv`/`deploy:local` only run the local lockfile/domain checks before deploying, so a deployment takes seconds instead of minutes. `deploy:kv` removes any pre-existing `wrangler.deploy.toml` (including a symlink) before copying the template, the web build refuses symlinked `webapp/public/` entries or a symlinked `dist/`, and the Vite dev server denies `wrangler.toml`/`wrangler.kv.toml` like every other Wrangler config. Do not deploy a commit whose CI is red. The global-domain sync uploads its generated files as an artifact before the gate checks, and meta `resolvedSha` is mandatory and pins the upstream commit. |
 | Backup/restore | Long-running writes whose write point lands inside a restore window return `503` for retry after the restore. Remote backups extracting past 64 MiB store attachment bytes as external blobs on the destination; the archive alone is not self-contained, restores must come from that destination (superseded by deep360: destination-selected import and CLI `--external-blobs-dir` merge both restore them). Local exports over the limit fail with an error. Session/audit/trusted tables have hard caps trimmed by cron, and orphaned attachment blobs are deleted automatically by cron. |
-| Import | Large imports chunk by bytes, not only item count; NodeWarden JSON import is capped at 256 MiB (use ZIP beyond that); attachments of skipped exact-duplicate items attach to the kept copy; overlong folder names warn at preflight; ~8 KB notes no longer false-positive the size limit. |
+| Import | Large imports chunk by bytes, not only item count; Bitkey JSON import is capped at 256 MiB (use ZIP beyond that); attachments of skipped exact-duplicate items attach to the kept copy; overlong folder names warn at preflight; ~8 KB notes no longer false-positive the size limit. |
 | Authentication / UI | Deleting a YubiKey disables only that YubiKey, not other second factors. Bulk move/archive/soft-delete affecting more than 20 items/hour and text-Send overwrite/deletion-deferral beyond 20/hour require step-up (official clients refused past the limit; use the Web Vault). Missing i18n keys fall back to English instead of rendering blank or the raw key. |
 
 ### Audit follow-up (2026-12-22: deep360, group 5 — config/CI/auth residue)
@@ -244,7 +244,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | Quota / lifecycle (23-28, 32, 33, MH1) | Per-user row caps (20,000 ciphers / 2,000 folders / 2,000 Sends) beside byte quotas, enforced by triggers over a derived `user_vault_usage` counter (reconciled at schema bootstrap; migration synced, schema version bumped). Single-item soft-delete/archive share the bulk volume step-up budget. Orphan sweep requires completed setup, a non-empty vault, and KV age proof. Pending/claimed uploads reclaim after 24h (superseded: 2h since deep19440 — see `pendingUploadTtlMs` in `src/config/limits.ts`). Account budget windows are anchored and authenticated proof attempts use a separated budget row (`{authenticated: true}` in master-password verify and step-up). Folder-clear uses expression indexes for legacy JSON folder refs. |
 | Offline expiry binding (18) | `expiresAt` lives inside the encrypted offline profile and in the profile-cipher context; editing the outer value fails unlock and drops the record. Pre-binding v2 and legacy v1 records are discarded — one online sign-in re-saves them. |
 | Snapshot integrity (19) | The IndexedDB vault snapshot carries a generation/prev-hash chain MAC'd with session key material when available (App threads the vault MAC key through vault-sync). Tamper (incl. reprompt flag, saved-at, stamp), rollback to an older record (localStorage generation marker), and pre-binding legacy records clear the cache. Unkeyed fallback is a plain hash chain a local editor can recompute; a full profile rollback remains locally undetectable. |
-| Hidden vault SW (20) | `HIDE_WEB_VAULT=1` serves a self-destroying `/sw.js` (clears `nodewarden-pwa-*` caches, unregisters, reloads clients) so an installed PWA cannot keep serving its cached shell; the webapp forces a registration update check on load. |
+| Hidden vault SW (20) | `HIDE_WEB_VAULT=1` serves a self-destroying `/sw.js` (clears `bitkey-pwa-*` caches, unregisters, reloads clients) so an installed PWA cannot keep serving its cached shell; the webapp forces a registration update check on load. |
 | Reprompt oracle (21) | Reprompt ciphers are excluded from password-health eligibility/counts/breach checks and from all duplicate-detection modes. |
 | Auto-lock relaxation (22) | Lengthening the timeout (incl. Never) or logout→lock requires master-password proof; tightening is free. Idle activity is recorded independently of the timeout value, so changing settings never resets the idle clock, and storage-event relaxations are not applied to an unlocked tab. |
 

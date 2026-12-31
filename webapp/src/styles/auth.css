@@ -357,12 +357,12 @@
   @apply shrink-0 object-contain;
   width: 0.9em;
   height: 0.9em;
-  filter: drop-shadow(0 8px 18px rgba(43, 102, 217, 0.22));
+  filter: drop-shadow(0 8px 18px rgba(23, 93, 220, 0.25));
 }
 
 .not-found-wordmark {
   @apply block max-w-full font-extrabold leading-none;
-  color: #175ddc;
+  color: #0f172a;
   font-size: inherit;
   letter-spacing: -0.035em;
 }
@@ -462,12 +462,12 @@
   @apply shrink-0 object-contain;
   width: 0.9em;
   height: 0.9em;
-  filter: drop-shadow(0 8px 18px rgba(43, 102, 217, 0.22));
+  filter: drop-shadow(0 8px 18px rgba(23, 93, 220, 0.25));
 }
 
 .standalone-brand-wordmark {
   @apply block max-w-full font-extrabold leading-none;
-  color: #175ddc;
+  color: #0f172a;
   font-size: inherit;
   letter-spacing: -0.035em;
 }

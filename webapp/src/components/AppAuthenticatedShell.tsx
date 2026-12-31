@@ -28,7 +28,7 @@ interface AppAuthenticatedShellProps {
   mainRoutesProps: AppMainRoutesProps;
 }
 
-const NAV_GROUPS_STORAGE_KEY = 'nodewarden.navGroups';
+const NAV_GROUPS_STORAGE_KEY = 'bitkey.navGroups';
 
 const DEFAULT_EXPANDED_GROUPS = {
   tools: true,
@@ -173,7 +173,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
       <div className="app-shell">
         <header className="topbar">
           <div className="brand">
-            <img src="/nodewarden-logo.svg" alt="" className="brand-logo" />
+            <img src="/bitkey-logo.svg" alt="" className="brand-logo" />
             <span className="brand-wordmark">Bitkey</span>
             <h1 className="mobile-page-title">{props.currentPageTitle}</h1>
           </div>

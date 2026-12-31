@@ -18,8 +18,8 @@ export const EXPORT_FORMATS = [
   { id: 'bitwarden_encrypted_json', label: 'Bitwarden (encrypted vault as json)' },
   { id: 'bitwarden_json_zip', label: 'Bitwarden (vault + attachments as zip)' },
   { id: 'bitwarden_encrypted_json_zip', label: 'Bitwarden (encrypted vault + attachments as zip)' },
-  { id: 'nodewarden_json', label: 'NodeWarden (vault + attachments as json)' },
-  { id: 'nodewarden_encrypted_json', label: 'NodeWarden (encrypted vault + attachments as json)' },
+  { id: 'bitkey_json', label: 'Bitkey (vault + attachments as json)' },
+  { id: 'bitkey_encrypted_json', label: 'Bitkey (encrypted vault + attachments as json)' },
 ] as const;
 
 export type ExportFormatId = (typeof EXPORT_FORMATS)[number]['id'];
@@ -47,14 +47,14 @@ export interface ZipAttachmentEntry {
   // attachment on the item it was collected from.
   cipherRef?: object;
   // Source attachment id: the unique identity of this file within its
-  // cipher, carried into NodeWarden records so import can deduplicate
+  // cipher, carried into Bitkey records so import can deduplicate
   // by identity instead of by file name.
   attachmentId?: string | null;
   fileName: string;
   bytes: Uint8Array;
 }
 
-export interface NodeWardenAttachmentRecord {
+export interface BitkeyAttachmentRecord {
   cipherId: string;
   cipherIndex: number | null;
   attachmentId: string | null;
@@ -140,7 +140,7 @@ function buildSingleRowCsvString(values: string[]): string {
   return values.map((value) => escapeCsvCell(value, true)).join(',');
 }
 
-// Largest NodeWarden JSON export the importer accepts. Attachment
+// Largest Bitkey JSON export the importer accepts. Attachment
 // bytes ride base64-in-JSON, so ~24 MiB of attachments already
 // export past the generic 32 MiB import-text cap and the file could
 // not be re-imported. The importer allows this source up to the
@@ -148,7 +148,7 @@ function buildSingleRowCsvString(values: string[]): string {
 // 190 MiB of attachments) should use the ZIP format instead, whose
 // attachments are separate entries. Shared so exporter and importer
 // cannot drift apart.
-export const NODEWARDEN_JSON_MAX_IMPORT_BYTES = 256 * 1024 * 1024;
+export const BITKEY_JSON_MAX_IMPORT_BYTES = 256 * 1024 * 1024;
 
 function normalizeString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
@@ -701,7 +701,7 @@ function filterExportableCiphers(ciphers: Cipher[]): Cipher[] {
   return ciphers.filter((cipher) => !cipher.deletedDate);
 }
 
-// deep3600: NodeWarden attachment records point at items by index in
+// deep3600: Bitkey attachment records point at items by index in
 // the exported items array. Derive that index from the same
 // filterExportableCiphers order both document builders use, straight
 // from the raw snapshot — the account-encrypted export must not need
@@ -759,7 +759,7 @@ export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs):
 
   // Abort instead of emitting a plaintext file with ciphertext mixed in
   // (or fields silently blanked). CSV, password-protected JSON and
-  // NodeWarden plaintext exports all build on this document, so they
+  // Bitkey plaintext exports all build on this document, so they
   // abort the same way; account-encrypted export does not decrypt and
   // remains available for damaged items.
   if (failures.length) throw new PlainExportDecryptError(failures);
@@ -794,17 +794,17 @@ const BITWARDEN_CSV_HEADERS = [
   // these, re-importing our own CSV resurrected archived items as live
   // ones and downgraded bank-account / drivers-license / passport
   // items (types 6/7/8) to secure notes. archived_date/deleted_date
-  // carry the state, nodewarden_type the numeric item type, and
-  // nodewarden_data_json the exact custom fields plus the typed
+  // carry the state, bitkey_type the numeric item type, and
+  // bitkey_data_json the exact custom fields plus the typed
   // object (card/identity/sshKey/bankAccount/driversLicense/passport)
   // as JSON, so values containing ': ' or newlines and field names
-  // that look like metadata (nodewardenType, card.number, ...) can no
+  // that look like metadata (bitkeyType, card.number, ...) can no
   // longer be split wrong or hijack the item type on re-import. The
   // legacy `fields` column is still written for other importers.
   'archived_date',
   'deleted_date',
-  'nodewarden_type',
-  'nodewarden_data_json',
+  'bitkey_type',
+  'bitkey_data_json',
 ] as const;
 
 function bitwardenCsvType(type: number): 'login' | 'note' {
@@ -897,7 +897,7 @@ function buildBitwardenCsvFields(item: Record<string, unknown>, type: number): s
   }
   if (type !== 1 && type !== 2) {
     const sourceLabel = sourceTypeLabel(type);
-    appendFieldLine(lines, 'nodewardenType', sourceLabel);
+    appendFieldLine(lines, 'bitkeyType', sourceLabel);
     appendKnownRecordFieldLines(lines, sourceLabel, item[sourceLabel]);
   }
   for (const field of unknownCsvExportFields(item, type)) {
@@ -907,11 +907,11 @@ function buildBitwardenCsvFields(item: Record<string, unknown>, type: number): s
 }
 
 // Exact custom fields + typed object as JSON for the
-// nodewarden_data_json column. Unlike the legacy `name: value` lines
+// bitkey_data_json column. Unlike the legacy `name: value` lines
 // in `fields`, this preserves empty values, field type/linkedId, and
 // values or names containing ': ' or newlines byte-for-byte, and a
-// custom field named e.g. nodewardenType stays a custom field.
-function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: number): string {
+// custom field named e.g. bitkeyType stays a custom field.
+function buildBitwardenCsvBitkeyData(item: Record<string, unknown>, type: number): string {
   const fieldsRaw = Array.isArray(item.fields) ? item.fields : [];
   const fields = [
     ...fieldsRaw
@@ -1123,7 +1123,7 @@ function buildBitwardenCsvRows(bitwardenJsonDoc: Record<string, unknown>): strin
       csvText(itemRaw.archivedDate),
       csvText(itemRaw.deletedDate),
       String(type),
-      buildBitwardenCsvNodeWardenData(itemRaw, type),
+      buildBitwardenCsvBitkeyData(itemRaw, type),
     ]);
   }
   return rows;
@@ -1493,11 +1493,11 @@ export function buildExportFileName(format: ExportFormatId, zipEncrypted = false
     format === 'bitwarden_csv' ||
     format === 'bitwarden_json' ||
     format === 'bitwarden_encrypted_json' ||
-    format === 'nodewarden_json' ||
-    format === 'nodewarden_encrypted_json'
+    format === 'bitkey_json' ||
+    format === 'bitkey_encrypted_json'
   ) {
     if (format === 'bitwarden_csv') return `bitwarden_export_${stamp}.csv`;
-    if (format.startsWith('nodewarden_')) return `nodewarden_export_${stamp}.json`;
+    if (format.startsWith('bitkey_')) return `bitkey_export_${stamp}.json`;
     return `bitwarden_export_${stamp}.json`;
   }
   if (format === 'bitwarden_json_zip' || format === 'bitwarden_encrypted_json_zip') {
@@ -1507,13 +1507,13 @@ export function buildExportFileName(format: ExportFormatId, zipEncrypted = false
   return `bitwarden_export_${stamp}.bin`;
 }
 
-export async function buildNodeWardenAttachmentRecords(
+export async function buildBitkeyAttachmentRecords(
   attachments: ZipAttachmentEntry[],
   cipherIndexById?: Map<string, number>,
   cipherIndexByIdentity?: Map<object, number>
-): Promise<NodeWardenAttachmentRecord[]> {
+): Promise<BitkeyAttachmentRecord[]> {
   assertExportAttachmentSizes(attachments);
-  const out: NodeWardenAttachmentRecord[] = [];
+  const out: BitkeyAttachmentRecord[] = [];
   for (const attachment of attachments) {
     const cipherId = String(attachment.cipherId || '').trim();
     if (!cipherId) continue;
@@ -1535,21 +1535,21 @@ export async function buildNodeWardenAttachmentRecords(
   return out;
 }
 
-export function buildNodeWardenPlainJsonDocument(
+export function buildBitkeyPlainJsonDocument(
   bitwardenJsonDoc: Record<string, unknown>,
-  attachments: NodeWardenAttachmentRecord[]
+  attachments: BitkeyAttachmentRecord[]
 ): Record<string, unknown> {
   return {
     ...bitwardenJsonDoc,
-    nodewardenFormat: 'nodewarden_json',
-    nodewardenVersion: 1,
-    nodewardenAttachments: attachments,
+    bitkeyFormat: 'bitkey_json',
+    bitkeyVersion: 1,
+    bitkeyAttachments: attachments,
   };
 }
 
-export async function attachNodeWardenEncryptedAttachmentPayload(
+export async function attachBitkeyEncryptedAttachmentPayload(
   encryptedBitwardenJson: string,
-  attachments: NodeWardenAttachmentRecord[],
+  attachments: BitkeyAttachmentRecord[],
   userEncB64: string,
   userMacB64: string
 ): Promise<string> {
@@ -1557,12 +1557,12 @@ export async function attachNodeWardenEncryptedAttachmentPayload(
   const userEnc = base64ToBytes(userEncB64);
   const userMac = base64ToBytes(userMacB64);
   const payload = JSON.stringify({
-    nodewardenFormat: 'nodewarden_json',
-    nodewardenVersion: 1,
-    nodewardenAttachments: attachments,
+    bitkeyFormat: 'bitkey_json',
+    bitkeyVersion: 1,
+    bitkeyAttachments: attachments,
   });
-  parsed.nodewardenFormat = 'nodewarden_json';
-  parsed.nodewardenVersion = 1;
-  parsed.nodewardenAttachmentsEnc = await encryptStr(payload, userEnc, userMac);
+  parsed.bitkeyFormat = 'bitkey_json';
+  parsed.bitkeyVersion = 1;
+  parsed.bitkeyAttachmentsEnc = await encryptStr(payload, userEnc, userMac);
   return JSON.stringify(parsed, null, 2);
 }

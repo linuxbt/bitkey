@@ -76,7 +76,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 4. 如果向导提供创建自己仓库的选项，建议创建到自己的 GitHub 账号下。
 5. 项目名使用 bitkey。
 6. 如出现资源选择，D1 创建/选择 bitkey-db；KV 创建/选择 bitkey。
-7. 本文默认 KV 路线不需要选择 R2。如果页面仍强制要求 R2，请核对是否导入了当前 Bitkey 仓库，而不是旧版本或原 NodeWarden 模板。
+7. 本文默认 KV 路线不需要选择 R2。如果页面仍强制要求 R2，请核对是否导入了当前 Bitkey 仓库，而不是旧版本或原 Bitkey 模板。
 8. 构建配置按下面填写，然后部署。
 
 | 选项 | 填写内容 |
@@ -800,7 +800,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`/`BACKUP_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这几把钥匙，不要先怀疑数据库。
 - 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 设构建变量 `SKIP_DEPENDENCY_INSTALL=1`、构建命令为 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，即 lockfile 先做本地与 registry 双校验、通过后才 `npm ci`，再由 `npm run build:ci` 跑本地 lockfile/域名/双模板配置校验（不要求 `wrangler.my.toml`）并构建前端资源；`npm run deploy` 同样先跑这三项本地校验。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 是通用数据库初始化失败提示（具体原因只记服务端日志，不回给未登录调用者），先查四把钥匙与 D1 绑定，不要反复改 KV。
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复，或用恢复 CLI 合并 blob（`--external-blobs-dir`，见下 Deep360 说明）；只保留归档文件会丢附件。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。审计日志保留选「永久保留」或「不限制条数」仍受该硬上限约束：每位操作者最多保留最新 50,000 条。
-- 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
+- 导入补充：大导入分片按字节切，不只按条数，单片不会过大。Bitkey JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。Web Vault 登录表单有可选 TOTP 验证码框：已启用 TOTP 时可与主密码一次提交，省一轮两步验证请求；填错或过期仍会进入原两步验证流程，不填则与旧流程相同。
 - 安全完善（IP 分类 / Passkey 二步 UV / 资源 ID）：备份目的地、图标代理、WebAuthn 允许源与 DNS 解析结果共用同一套 IP 分类——回环、私网、链路本地、CGNAT、文档/基准/特殊用途段、IPv4-mapped/compatible、NAT64 与 6to4 内嵌地址一律拒绝，IPv6 只放行全球单播 2000::/3 内的正常地址，无法解析的 IP 形式默认拒绝；正常公网备份端点与域名不受影响。Passkey 二步验证现在强制用户验证（UV）：注册与登录断言都要求 PIN/指纹/人脸，服务端同时校验 userVerified，只支持触摸的老式 FIDO 密钥将无法再用于 Passkey 二步验证（主密码、TOTP、YubiKey 不受影响，官方客户端的 PIN/生物识别照常）。生产 D1/KV 资源 ID 固定方式不变：写进本地被 gitignore 的 `wrangler.my.toml` 并用 `npm run deploy:local` 部署（缺失/占位 ID 会中止）；Git 集成构建无法 pin ID（校验器拒绝受跟踪模板里固定的生产 ID）、只能按名称解析——改名或第二实例时切到本地 `npm run deploy:local`，或明确接受按名称解析的风险；生产 ID 不要提交进任何 fork，也不要填假 ID。
 - deep840 校验收紧：备份目的地改账号或路径时需重新输入凭据（只改显示名等不影响）；条目 type/name、文件夹空名、Send 日期与密码迭代次数、TOTP 密钥长度等非法值会被拒绝，正常客户端不受影响。网站图标变量已从模板移除（默认关闭不变）。

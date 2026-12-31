@@ -581,7 +581,7 @@ export async function downloadRemoteBackup(
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_download_failed')));
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
-  const fileName = parseContentDispositionFileName(resp, 'nodewarden_remote_backup.zip');
+  const fileName = parseContentDispositionFileName(resp, 'bitkey_remote_backup.zip');
   const bytes = await readResponseBytesWithProgress(resp, (progress) => onProgress?.(progress.percent));
   // Remote archives report skipped pending attachments through the
   // run's sizeWarnings at backup time; a later download has no
@@ -855,10 +855,10 @@ export async function importAdminBackup(
   // server can check master password + step-up before buffering/parsing
   // the archive body.
   const headers: Record<string, string> = {
-    'X-NodeWarden-Master-Password-Hash': masterPasswordHash,
+    'X-Bitkey-Master-Password-Hash': masterPasswordHash,
   };
-  if (stepUp.currentTotpToken) headers['X-NodeWarden-Current-Totp-Token'] = stepUp.currentTotpToken;
-  if (stepUp.recoveryCode) headers['X-NodeWarden-Recovery-Code'] = stepUp.recoveryCode;
+  if (stepUp.currentTotpToken) headers['X-Bitkey-Current-Totp-Token'] = stepUp.currentTotpToken;
+  if (stepUp.recoveryCode) headers['X-Bitkey-Recovery-Code'] = stepUp.recoveryCode;
 
   const resp = await authedFetch('/api/admin/backup/import', {
     method: 'POST',

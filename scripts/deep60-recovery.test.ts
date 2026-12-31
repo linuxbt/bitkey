@@ -396,7 +396,7 @@ test('6b. no pre-mint without a factor; disable clears; re-enable mints fresh', 
   assert.equal(disabled.status, 200);
   assert.equal(user.totpSecret, null);
   assert.equal(user.totpRecoveryCode, null);
-  assert.equal(disabled.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+  assert.equal(disabled.headers.get('X-Bitkey-New-Recovery-Code'), null);
   const disabledBody = await disabled.json() as any;
   assert.equal(disabledBody.recoveryCodeCleared, true);
   assert.equal(disabledBody.newRecoveryCode, undefined);
@@ -448,7 +448,7 @@ test('6c. recovery-code endpoint returns the rotated replacement after step-up u
   const body = await resp.json() as any;
   assert.notEqual(body.code, RECOVERY);
   assert.equal(body.code, body.newRecoveryCode);
-  assert.equal(resp.headers.get('X-NodeWarden-New-Recovery-Code'), body.code);
+  assert.equal(resp.headers.get('X-Bitkey-New-Recovery-Code'), body.code);
 });
 
 
@@ -474,7 +474,7 @@ test('6d. validation failures never burn the code; post-step-up failures surface
   const expectUnconsumedFailure = async (resp: Response, pattern: RegExp) => {
     assert.equal(resp.status, 400);
     assert.match(await resp.text(), pattern);
-    assert.equal(resp.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+    assert.equal(resp.headers.get('X-Bitkey-New-Recovery-Code'), null);
     assert.equal(user.totpRecoveryCode, code);
   };
 
@@ -499,7 +499,7 @@ test('6d. validation failures never burn the code; post-step-up failures surface
   });
   assert.equal(totpFailure.status, 400);
   assert.match(await totpFailure.text(), /Invalid TOTP token/);
-  const rotated = totpFailure.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = totpFailure.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== code);
   assert.equal(user.totpRecoveryCode, rotated);
   code = rotated;
@@ -512,7 +512,7 @@ test('6d. validation failures never burn the code; post-step-up failures surface
   });
   assert.equal(failed.status, 400);
   assert.match(await failed.text(), /step-up verification failed/);
-  assert.equal(failed.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+  assert.equal(failed.headers.get('X-Bitkey-New-Recovery-Code'), null);
   assert.equal(user.totpRecoveryCode, code);
 });
 

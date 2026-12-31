@@ -15,7 +15,7 @@ import { base64UrlToBytes, bytesToBase64Url } from './passkey';
 import { isCanonicalBase64UrlSegment } from './canonical-base64';
 import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from './origins';
 
-const ACCOUNT_PASSKEY_TOKEN_TYPE = 'nodewarden.account-passkey.challenge.v1';
+const ACCOUNT_PASSKEY_TOKEN_TYPE = 'bitkey.account-passkey.challenge.v1';
 const ACCOUNT_PASSKEY_TOKEN_TTL_MS = 17 * 60 * 1000;
 // deep1560: authentication ceremonies get 5 minutes (the WebAuthn
 // timeout itself is 60s); creation keeps 7 and UpdateKeySet keeps 17.

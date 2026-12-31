@@ -272,8 +272,8 @@ test('deep17040-7: refresh cookie fallback token capped at 4096', async (ctx) =>
   const f = await fixture(ctx);
   const res = await handleToken(f.req(
     { grant_type: 'refresh_token' }, '/identity/connect/token', {
-      'X-NodeWarden-Web-Session': '1',
-      Cookie: `nodewarden_web_refresh=${'a'.repeat(4097)}`,
+      'X-Bitkey-Web-Session': '1',
+      Cookie: `bitkey_web_refresh=${'a'.repeat(4097)}`,
     }), f.env);
   assert.equal(res.status, 400);
   assert.match(await res.text(), /invalid_request/);
@@ -288,15 +288,15 @@ test('deep17040-7: revocation cookie fallback token capped at 4096', async (ctx)
   });
   ctx.mock.method(StorageService.prototype, 'getSpentRefreshTokenRecord', async () => null);
   const huge = await handleRevocation(f.req({}, '/identity/connect/revocation', {
-    'X-NodeWarden-Web-Session': '1',
-    Cookie: `nodewarden_web_refresh=${'a'.repeat(4097)}`,
+    'X-Bitkey-Web-Session': '1',
+    Cookie: `bitkey_web_refresh=${'a'.repeat(4097)}`,
   }), f.env);
   assert.equal(huge.status, 200, 'RFC 7009 answer unchanged');
   assert.equal(lookups, 0, 'overlong cookie token never looked up');
 
   const normal = await handleRevocation(f.req({}, '/identity/connect/revocation', {
-    'X-NodeWarden-Web-Session': '1',
-    Cookie: 'nodewarden_web_refresh=short-token',
+    'X-Bitkey-Web-Session': '1',
+    Cookie: 'bitkey_web_refresh=short-token',
   }), f.env);
   assert.equal(normal.status, 200);
   assert.equal(lookups, 1, 'normal cookie token still resolved');

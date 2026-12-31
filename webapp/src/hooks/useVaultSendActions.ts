@@ -4,15 +4,15 @@ import { cipherFieldMetadata } from '@/lib/cipher-fields';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import type { ExportRequest, ZipAttachmentEntry } from '@/lib/export-formats';
 import {
-  attachNodeWardenEncryptedAttachmentPayload,
+  attachBitkeyEncryptedAttachmentPayload,
   buildAccountEncryptedBitwardenJsonString,
   buildExportableCipherIndexById,
   buildExportableCipherIndexByIdentity,
   buildBitwardenCsvString,
   buildBitwardenZipBytes,
   buildExportFileName,
-  buildNodeWardenAttachmentRecords,
-  buildNodeWardenPlainJsonDocument,
+  buildBitkeyAttachmentRecords,
+  buildBitkeyPlainJsonDocument,
   buildPasswordProtectedBitwardenJsonString,
   buildPlainBitwardenJsonString,
   encryptZipBytesWithPassword,
@@ -1606,7 +1606,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         let plainJsonCache: string | null = null;
         let plainJsonDocCache: Record<string, unknown> | null = null;
         let encryptedJsonCache: string | null = null;
-        let nodeWardenAttachmentsCache: Awaited<ReturnType<typeof buildNodeWardenAttachmentRecords>> | null = null;
+        let bitkeyAttachmentsCache: Awaited<ReturnType<typeof buildBitkeyAttachmentRecords>> | null = null;
         // deep2040: attachments whose blob is gone (404) are skipped
         // and counted, not fatal to the whole export; the count is
         // surfaced as a warning after the download.
@@ -1688,7 +1688,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             const attachments = Array.isArray(cipher.attachments) ? cipher.attachments : [];
             // deep23040: an empty-id cipher/attachment can never be
             // fetched; count it into the skipped warning (ZIP and
-            // NodeWarden share this collection) instead of dropping
+            // Bitkey share this collection) instead of dropping
             // it silently.
             if (!cipherId) {
               skippedInvalidAttachments += attachments.length;
@@ -1827,19 +1827,19 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           return out;
         };
 
-        const getNodeWardenAttachmentRecords = async () => {
-          if (nodeWardenAttachmentsCache) return nodeWardenAttachmentsCache;
+        const getBitkeyAttachmentRecords = async () => {
+          if (bitkeyAttachmentsCache) return bitkeyAttachmentsCache;
           // deep3600: index from the fresh raw snapshot, not the
-          // plaintext document — the account-encrypted NodeWarden
+          // plaintext document — the account-encrypted Bitkey
           // export stays available for items whose fields no longer
           // decrypt, exactly like the plain account-encrypted export.
-          // Plain/password NodeWarden exports still build (and abort
+          // Plain/password Bitkey exports still build (and abort
           // on) the plaintext document in their own branch.
           const attachments = await zipAttachments();
-          nodeWardenAttachmentsCache = await buildNodeWardenAttachmentRecords(
+          bitkeyAttachmentsCache = await buildBitkeyAttachmentRecords(
             attachments, buildExportableCipherIndexById(rawCiphers),
             buildExportableCipherIndexByIdentity(rawCiphers));
-          return nodeWardenAttachmentsCache;
+          return bitkeyAttachmentsCache;
         };
 
         let result: { fileName: string; mimeType: string; bytes: Uint8Array } | null = null;
@@ -1886,21 +1886,21 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               bytes: new TextEncoder().encode(await getEncryptedJson()),
             };
           }
-        } else if (format === 'nodewarden_json') {
-          const [plainDoc, attachments] = await Promise.all([getPlainJsonDoc(), getNodeWardenAttachmentRecords()]);
-          const nodeWardenDoc = buildNodeWardenPlainJsonDocument(plainDoc, attachments);
+        } else if (format === 'bitkey_json') {
+          const [plainDoc, attachments] = await Promise.all([getPlainJsonDoc(), getBitkeyAttachmentRecords()]);
+          const bitkeyDoc = buildBitkeyPlainJsonDocument(plainDoc, attachments);
           result = {
             fileName: buildExportFileName(format),
             mimeType: 'application/json',
-            bytes: new TextEncoder().encode(JSON.stringify(nodeWardenDoc, null, 2)),
+            bytes: new TextEncoder().encode(JSON.stringify(bitkeyDoc, null, 2)),
           };
-        } else if (format === 'nodewarden_encrypted_json') {
+        } else if (format === 'bitkey_encrypted_json') {
           if (request.encryptedJsonMode === 'password') {
-            const [plainDoc, attachments] = await Promise.all([getPlainJsonDoc(), getNodeWardenAttachmentRecords()]);
-            const nodeWardenDoc = buildNodeWardenPlainJsonDocument(plainDoc, attachments);
+            const [plainDoc, attachments] = await Promise.all([getPlainJsonDoc(), getBitkeyAttachmentRecords()]);
+            const bitkeyDoc = buildBitkeyPlainJsonDocument(plainDoc, attachments);
             const kdf = await getPreloginKdfConfig(profile?.email || session.email, defaultKdfIterations);
             const encrypted = await buildPasswordProtectedBitwardenJsonString({
-              plaintextJson: JSON.stringify(nodeWardenDoc, null, 2),
+              plaintextJson: JSON.stringify(bitkeyDoc, null, 2),
               password: String(request.filePassword || ''),
               kdf,
             });
@@ -1910,8 +1910,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               bytes: new TextEncoder().encode(encrypted),
             };
           } else {
-            const [encryptedJson, attachments] = await Promise.all([getEncryptedJson(), getNodeWardenAttachmentRecords()]);
-            const withAttachments = await attachNodeWardenEncryptedAttachmentPayload(
+            const [encryptedJson, attachments] = await Promise.all([getEncryptedJson(), getBitkeyAttachmentRecords()]);
+            const withAttachments = await attachBitkeyEncryptedAttachmentPayload(
               encryptedJson,
               attachments,
               session.symEncKey!,

@@ -31,7 +31,7 @@
 
 > **免责声明**  
 > 本项目仅供学习与交流使用，请定期备份你的密码库。  
-> Bitkey 是 NodeWarden 的独立分支，与 Bitwarden 官方无关。Bitkey 的问题请反馈到本仓库，不要向 Bitwarden 或上游 NodeWarden 团队提交本分支的问题。
+> 本项目基于 NodeWarden 二次开发，感谢 NodeWarden 提供开源框架和 Bitwarden 提供客户端支持。Bitkey 与 Bitwarden 官方无关。Bitkey 的问题请反馈到本仓库，不要向 Bitwarden 或上游 NodeWarden 团队提交本分支的问题。
 
 ---
 

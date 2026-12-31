@@ -12,16 +12,16 @@ import {
   parseImportPayloadBySource,
 } from '../webapp/src/lib/import-formats';
 import {
-  parseNodeWardenAttachmentArray,
+  parseBitkeyAttachmentArray,
   remapImportAttachmentsAfterDedupe,
   resolveImportAttachmentTarget,
 } from '../webapp/src/lib/import-attachments';
 import { parseSerializedUris } from '../webapp/src/lib/import-format-shared';
 import {
   buildBitwardenCsvString,
-  buildNodeWardenAttachmentRecords,
-  buildNodeWardenPlainJsonDocument,
-  NODEWARDEN_JSON_MAX_IMPORT_BYTES,
+  buildBitkeyAttachmentRecords,
+  buildBitkeyPlainJsonDocument,
+  BITKEY_JSON_MAX_IMPORT_BYTES,
 } from '../webapp/src/lib/export-formats';
 import { LIMITS } from '../src/config/limits';
 
@@ -45,7 +45,7 @@ test('5: attachments of a skipped duplicate land on the kept copy', () => {
   const attachments = [
     // ZIP bundle shape: source id only, pointing at the skipped copy.
     { sourceCipherId: 'dup-id', sourceCipherIndex: null, fileName: 'zip.txt', bytes },
-    // NodeWarden shape: index + id of the skipped copy.
+    // Bitkey shape: index + id of the skipped copy.
     { sourceCipherId: 'dup-id', sourceCipherIndex: 1, fileName: 'nw.txt', bytes },
     // Index/id already disagree in the source: must stay a loud failure.
     { sourceCipherId: 'someone-else', sourceCipherIndex: 1, fileName: 'bad.txt', bytes },
@@ -100,22 +100,22 @@ test('6: chunking bounds estimated wire bytes, not only item count', () => {
   assert.equal(chunkImportPayload(tiny).length, 6); // 1000/chunk (closeout P2)
 });
 
-test('7: NodeWarden JSON export with ~24MiB attachments fits the import cap', async () => {
+test('7: Bitkey JSON export with ~24MiB attachments fits the import cap', async () => {
   const attachmentBytes = new Uint8Array(24 * 1024 * 1024 + 1024).fill(7);
-  const records = await buildNodeWardenAttachmentRecords(
+  const records = await buildBitkeyAttachmentRecords(
     [{ cipherId: 'c1', attachmentId: 'a1', fileName: 'big.bin', bytes: attachmentBytes }],
     new Map([['c1', 0]])
   );
-  const doc = buildNodeWardenPlainJsonDocument(
+  const doc = buildBitkeyPlainJsonDocument(
     { folders: [], items: [{ id: 'c1', type: 2, name: 'Note' }] },
     records
   );
   const text = JSON.stringify(doc);
   assert.ok(text.length > 32 * 1024 * 1024, 'export exceeds the generic 32MiB text cap');
-  assert.ok(text.length <= NODEWARDEN_JSON_MAX_IMPORT_BYTES, 'export fits the NodeWarden import cap');
+  assert.ok(text.length <= BITKEY_JSON_MAX_IMPORT_BYTES, 'export fits the Bitkey import cap');
 
   const parsed = JSON.parse(text);
-  const roundTripped = await parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
+  const roundTripped = await parseBitkeyAttachmentArray(parsed.bitkeyAttachments);
   assert.equal(roundTripped.skippedCount, 0);
   assert.equal(roundTripped.attachments.length, 1);
   assert.equal(roundTripped.attachments[0].bytes.byteLength, attachmentBytes.byteLength);
@@ -123,7 +123,7 @@ test('7: NodeWarden JSON export with ~24MiB attachments fits the import cap', as
 
   // The import page applies the raised cap to this source only.
   const page = readFileSync(new URL('../webapp/src/components/ImportPage.tsx', import.meta.url), 'utf8');
-  assert.match(page, /source === 'nodewarden_json' \? NODEWARDEN_JSON_MAX_IMPORT_BYTES/);
+  assert.match(page, /source === 'bitkey_json' \? BITKEY_JSON_MAX_IMPORT_BYTES/);
 });
 
 test('8: CSV login_uri with commas/quotes round-trips exactly', () => {

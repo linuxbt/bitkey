@@ -9,7 +9,7 @@ import {
   normalizeBitwardenImport,
 } from '../webapp/src/lib/import-formats-bitwarden';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
-import { parseNodeWardenAttachmentArray } from '../webapp/src/lib/import-attachments';
+import { parseBitkeyAttachmentArray } from '../webapp/src/lib/import-attachments';
 import {
   exportExceedsImportLimit,
   exportImportLimitBytes,
@@ -128,10 +128,10 @@ test('batch5-3: export over the corresponding import limit warns', () => {
   assert.equal(exportImportLimitBytes('bitwarden_json'), 32 * 1024 * 1024);
   assert.equal(exportImportLimitBytes('bitwarden_csv'), 32 * 1024 * 1024);
   assert.equal(exportImportLimitBytes('bitwarden_json_zip'), 256 * 1024 * 1024);
-  assert.equal(exportImportLimitBytes('nodewarden_json'), 256 * 1024 * 1024);
+  assert.equal(exportImportLimitBytes('bitkey_json'), 256 * 1024 * 1024);
   assert.equal(exportExceedsImportLimit('bitwarden_json', 32 * 1024 * 1024), false);
   assert.equal(exportExceedsImportLimit('bitwarden_json', 32 * 1024 * 1024 + 1), true);
-  assert.equal(exportExceedsImportLimit('nodewarden_json', 33 * 1024 * 1024), false);
+  assert.equal(exportExceedsImportLimit('bitkey_json', 33 * 1024 * 1024), false);
   const page = read('webapp/src/components/ImportPage.tsx');
   assert.ok(page.indexOf('exportExceedsImportLimit(exportFormat, exportedBytes)') >= 0);
   assert.ok(page.indexOf('cannot be re-imported as-is') >= 0);
@@ -205,7 +205,7 @@ test('batch5-7/8: Bitwarden CSV dedupe keeps match variants; central URI cap tru
     ],
     passwordHistory: [{ password: 'old', lastUsedDate: 'bad' }],
   }).replace(/"/g, '""');
-  const csv = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,nodewarden_type,nodewarden_data_json\n'
+  const csv = 'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,bitkey_type,bitkey_data_json\n'
     + `,,login,Item,, ,0,"https://example.test,https://example.test,https://example.test",u,p,,1,"${dataJson}"\n`;
   const payload = parseImportPayloadBySource('bitwarden_csv', csv);
   const uris = (payload.ciphers[0].login as any).uris;
@@ -229,9 +229,9 @@ test('batch5-7/8: Bitwarden CSV dedupe keeps match variants; central URI cap tru
   assert.ok((many.unsupportedSectionCount || 0) >= 6);
 });
 
-test('batch5-9: NodeWarden attachment budget charged only after validation', async () => {
+test('batch5-9: Bitkey attachment budget charged only after validation', async () => {
   const good = Buffer.from('hello').toString('base64');
-  const result = await parseNodeWardenAttachmentArray([
+  const result = await parseBitkeyAttachmentArray([
     { fileName: 'bad.bin', data: good, size: 999, cipherIndex: 0 },
     { fileName: 'good.bin', data: good, size: 5, cipherIndex: 0 },
   ]);

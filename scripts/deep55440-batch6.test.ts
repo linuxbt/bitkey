@@ -143,7 +143,7 @@ test('H3: account-passkey token requires canonical segments and exact header', a
   // A correctly signed payload with an extra claim is refused too.
   const now = Date.now();
   const extraPayload = jsonSegment({
-    typ: 'nodewarden.account-passkey.challenge.v1',
+    typ: 'bitkey.account-passkey.challenge.v1',
     scope: 'Authentication',
     challenge: 'challenge-1',
     userId: null,

@@ -257,7 +257,7 @@ async function withSnapshotLock<T>(
   });
 }
 
-const DB_NAME = 'nodewarden-web-cache';
+const DB_NAME = 'bitkey-web-cache';
 const DB_VERSION = 1;
 const VAULT_CORE_STORE = 'vault-core';
 

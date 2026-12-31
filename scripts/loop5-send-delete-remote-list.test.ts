@@ -159,7 +159,7 @@ test('M: Send single delete requires proof, guidance on refusal, recovery rotate
   // (the 404 above did not burn it).
   res = await handleDeleteSend(f.req(PROOF, 'DELETE'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   assert.equal(f.sendCount(), 1);
   assert.equal(f.blobs.has(getSendFileObjectKey('s1', fileId)), false);
@@ -170,7 +170,7 @@ test('M: Send single delete requires proof, guidance on refusal, recovery rotate
   res = await handleDeleteSend(
     f.req({ masterPasswordHash: 'proof-hash', recoveryCode: rotated }, 'DELETE'), f.env, OWNER, 's2');
   assert.equal(res.status, 200);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.sendCount(), 0);
 });
 
@@ -195,7 +195,7 @@ test('M: Send bulk delete takes one proof for the batch; empty batch is a no-op'
   // One proof covers the whole batch and rotates via the header.
   res = await handleBulkDeleteSends(f.req({ ids: ['s1', 's2', 'missing'], ...PROOF }), f.env, OWNER);
   assert.equal(res.status, 200);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.sendCount(), 0);
 });
 

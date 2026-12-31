@@ -31,7 +31,7 @@
 
 > **Disclaimer**  
 > This project is for learning and discussion purposes only. Please back up your vault regularly.  
-> Bitkey is an independent fork of NodeWarden and is not affiliated with Bitwarden. Report Bitkey issues to this repository rather than to the Bitwarden or upstream NodeWarden teams.
+> Bitkey is a secondary development based on NodeWarden. Thanks to NodeWarden for providing the open-source framework and to Bitwarden for providing client support. Bitkey is not affiliated with Bitwarden. Report Bitkey issues to this repository rather than to the Bitwarden or upstream NodeWarden teams.
 
 ---
 

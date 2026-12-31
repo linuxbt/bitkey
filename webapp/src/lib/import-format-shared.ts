@@ -134,7 +134,7 @@ export function skipImportItem(result: CiphersImportPayload): void {
 
 // Third-party import formats carry attachment references (and sometimes
 // the file bytes) that this importer cannot upload: only Bitwarden /
-// NodeWarden bundles have a byte-carrying attachment path. Count those
+// Bitkey bundles have a byte-carrying attachment path. Count those
 // references so the import summary warns that the attachments were not
 // imported and must be migrated manually, instead of silently dropping
 // them. Keys are matched narrowly (attachment/file collections and

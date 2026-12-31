@@ -6,7 +6,7 @@ export interface AppNotifyDetail {
   persistent?: boolean;
 }
 
-export const APP_NOTIFY_EVENT = 'nodewarden:notify';
+export const APP_NOTIFY_EVENT = 'bitkey:notify';
 
 export function dispatchAppNotify(
   type: AppNotifyType,

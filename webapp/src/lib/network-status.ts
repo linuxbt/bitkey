@@ -37,13 +37,13 @@ export function subscribeNetworkStatus(listener: (status: NetworkStatus) => void
   };
 }
 
-export function recordNodeWardenReachable(): void {
+export function recordBitkeyReachable(): void {
   consecutiveProbeFailures = 0;
   lastProbeResult = true;
   setCurrentNetworkStatus('online');
 }
 
-export function recordNodeWardenUnreachable(): void {
+export function recordBitkeyUnreachable(): void {
   lastProbeResult = false;
   consecutiveProbeFailures += 1;
   if (browserReportsOffline() || consecutiveProbeFailures >= PROBE_FAILURES_BEFORE_OFFLINE) {
@@ -51,7 +51,7 @@ export function recordNodeWardenUnreachable(): void {
   }
 }
 
-export async function probeNodeWardenService(
+export async function probeBitkeyService(
   options: { force?: boolean } = {}
 ): Promise<boolean> {
   // deep55440 F5: offline-unlock decisions must rest on a fresh
@@ -103,9 +103,9 @@ export async function probeNodeWardenService(
     .then((result) => {
       lastProbeAt = Date.now();
       if (result) {
-        recordNodeWardenReachable();
+        recordBitkeyReachable();
       } else {
-        recordNodeWardenUnreachable();
+        recordBitkeyUnreachable();
       }
       return result;
     })

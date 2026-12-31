@@ -146,7 +146,7 @@ test('M: moving deletionDate earlier requires master password + step-up', async 
   res = await handleUpdateSend(f.req({ deletionDate: earlier, ...PROOF }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
   assert.equal(f.row('s1').deletion_date, earlier);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   // The old code is dead for the next earlier move; the rotated one works.
   const evenEarlier = new Date(Date.now() + 30000).toISOString();
@@ -231,7 +231,7 @@ test('M: one proof covers protection removal plus an earlier deletion date', asy
   assert.equal(f.row('s1').password_hash, null);
   assert.equal(Number(f.row('s1').auth_type), 2); // SendAuthType.None
   assert.equal(f.row('s1').deletion_date, earlier);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
 });
 
 test('Web Vault editor collects proof when deletion days are shortened', () => {

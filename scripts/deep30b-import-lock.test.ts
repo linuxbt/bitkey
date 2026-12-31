@@ -242,7 +242,7 @@ test('App wiring: lock/logout broadcast, remote lock clears keys and caches', ()
   assert.ok(lockBody.includes('queryClient.clear()'));
 });
 
-const OFFLINE_KEY = 'nodewarden.web.offline-unlock.v1';
+const OFFLINE_KEY = 'bitkey.web.offline-unlock.v1';
 const email = 'owner@example.test';
 
 async function offlineFixture() {

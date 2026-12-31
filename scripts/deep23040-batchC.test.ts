@@ -37,7 +37,7 @@ import type { Env } from '../src/types';
 // C4 manual backup / local export read-only precheck before
 //    step-up: active hybrid key, destination config, origin.
 // C5 S3 listing dedupes during accumulation; cap counts deduped.
-// C7 ZIP/NodeWarden export counts empty-id attachments as skipped;
+// C7 ZIP/Bitkey export counts empty-id attachments as skipped;
 //    server backup export skips empty-id rows into the same count.
 // C8 pending-cleanup owner query failure skips cleanup that round.
 
@@ -315,7 +315,7 @@ test('C5: S3 listing dedupes during accumulation and caps the deduped size', asy
   assert.equal(relisted.items[0].size, 9);
 });
 
-test('C7: empty-id attachments count as skipped in ZIP/NodeWarden and server export', async (ctx) => {
+test('C7: empty-id attachments count as skipped in ZIP/Bitkey and server export', async (ctx) => {
   const hook = readFileSync(
     new URL('../webapp/src/hooks/useVaultSendActions.ts', import.meta.url), 'utf8');
   assert.match(hook, /if \(!cipherId\) \{\s*skippedInvalidAttachments \+= attachments\.length;/);

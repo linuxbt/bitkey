@@ -318,8 +318,8 @@ test('public suffixes cover cloudfront and regional AWS tenants', () => {
 });
 
 test('supply-chain gate: root lifecycle scripts and .npmrc', () => {
-  const root = { name: 'nodewarden', version: '2.2.0' };
-  const pkg = { name: 'nodewarden', version: '2.2.0', scripts: { postinstall: 'evil' } };
+  const root = { name: 'bitkey', version: '2.2.0' };
+  const pkg = { name: 'bitkey', version: '2.2.0', scripts: { postinstall: 'evil' } };
   assert.ok(validateLockfileRoot(root, pkg).some((p: string) => p.includes('postinstall')));
   assert.deepEqual(validateLockfileRoot(root, { ...pkg, scripts: { build: 'vite build' } }), []);
   assert.ok(validateNpmrc('registry=https://evil.example/\n').length > 0);

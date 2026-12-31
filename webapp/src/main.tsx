@@ -2,7 +2,7 @@ import { render } from 'preact';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { initI18n } from './lib/i18n';
-import { registerNodeWardenServiceWorker } from './lib/pwa';
+import { registerBitkeyServiceWorker } from './lib/pwa';
 import './tailwind.css';
 
 const queryClient = new QueryClient({
@@ -33,5 +33,5 @@ function renderApp(): void {
 
 void initI18n().finally(() => {
   renderApp();
-  registerNodeWardenServiceWorker();
+  registerBitkeyServiceWorker();
 });

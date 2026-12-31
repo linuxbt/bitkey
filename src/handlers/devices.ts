@@ -28,7 +28,7 @@ const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
 // claim (client-supplied copies are stripped there). Keep in sync with
 // ACTING_DEVICE_HEADER in src/router.ts. This — never a client-supplied
 // Device-Identifier header — is the acting device trust changes bind to.
-const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
+const ACTING_DEVICE_HEADER = 'X-Bitkey-Acting-Device-Id';
 
 function actingDeviceIdentifier(request: Request): string {
   return normalizeIdentifier(request.headers.get(ACTING_DEVICE_HEADER));

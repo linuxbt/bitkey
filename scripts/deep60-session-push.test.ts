@@ -33,7 +33,7 @@ import type { Device, Env, User } from '../src/types';
 
 const recoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 const ACCOUNT_KEY = 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=';
-const ACTING = 'X-NodeWarden-Acting-Device-Id';
+const ACTING = 'X-Bitkey-Acting-Device-Id';
 
 function baseUser(): User {
   return {
@@ -299,7 +299,7 @@ test('update-trust: other-device re-wrap needs proof; current device binds to ac
   assert.equal(rewrapped.status, 200);
   assert.equal(f.devices.get('device-b')?.encryptedUserKey, 'new-user-key');
   // The presented recovery code rotated; the replacement rides the header.
-  const rotated = rewrapped.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = rewrapped.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== recoveryCode);
 
   // Client-supplied Device-Identifier pointing at another device is a

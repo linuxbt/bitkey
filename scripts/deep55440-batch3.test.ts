@@ -7,7 +7,7 @@ import { handleCiphersImport } from '../src/handlers/import';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env } from '../src/types';
 import {
-  hasNodeWardenAttachmentRecords,
+  hasBitkeyAttachmentRecords,
   mergeImportAttachmentsByTargetHash,
 } from '../webapp/src/components/ImportPage';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
@@ -18,7 +18,7 @@ import {
 } from '../webapp/src/lib/import-formats';
 import { normalizeBitwardenImport } from '../webapp/src/lib/import-formats-bitwarden';
 
-// deep55440 batch3 (import E1-E10): wrong-source NodeWarden
+// deep55440 batch3 (import E1-E10): wrong-source Bitkey
 // attachment records mount instead of vanishing; top-level unknown
 // sections counted/named; plaintext draft preserves non-matching
 // payloads and unknown keys; explicit empty folders/vaults kept;
@@ -39,26 +39,26 @@ const fieldTypes = (cipher: Cipher, name: string) =>
 const folderNames = (payload: { folders: Array<{ name: string }> }) =>
   payload.folders.map((f) => f.name).sort();
 
-// ---- E1: NodeWarden records under the wrong source ----
+// ---- E1: Bitkey records under the wrong source ----
 
-test('E1 NodeWarden attachment records are detected and merged by target+hash', async () => {
+test('E1 Bitkey attachment records are detected and merged by target+hash', async () => {
   const bytes = new TextEncoder().encode('hello attachment');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const doc = {
     encrypted: false,
     folders: [],
     items: [{ id: 'c1', type: 1, name: 'Site', login: { username: 'alice' } }],
-    nodewardenFormat: 'nodewarden_json',
-    nodewardenVersion: 1,
-    nodewardenAttachments: [{
+    bitkeyFormat: 'bitkey_json',
+    bitkeyVersion: 1,
+    bitkeyAttachments: [{
       cipherId: 'c1', cipherIndex: 0, attachmentId: 'a1',
       fileName: 'a.txt', size: bytes.byteLength, sha256,
       data: Buffer.from(bytes).toString('base64'),
     }],
   };
-  assert.equal(hasNodeWardenAttachmentRecords(doc), true);
-  assert.equal(hasNodeWardenAttachmentRecords({ items: [] }), false);
-  assert.equal(hasNodeWardenAttachmentRecords(null), false);
+  assert.equal(hasBitkeyAttachmentRecords(doc), true);
+  assert.equal(hasBitkeyAttachmentRecords({ items: [] }), false);
+  assert.equal(hasBitkeyAttachmentRecords(null), false);
 
   // The same file already bundled by a ZIP (id-only, no hash) must
   // not mount twice; a different file on the same cipher must.
@@ -82,9 +82,9 @@ test('E1 NodeWarden attachment records are detected and merged by target+hash', 
   // the component flow itself needs a mounted page).
   const page = readFileSync(
     new URL('../webapp/src/components/ImportPage.tsx', import.meta.url), 'utf8');
-  assert.match(page, /hasNodeWardenAttachmentRecords\(parsed\)/);
+  assert.match(page, /hasBitkeyAttachmentRecords\(parsed\)/);
   assert.match(page, /mergeImportAttachmentsByTargetHash\(/);
-  assert.match(page, /nodeWardenAlreadyExtracted/);
+  assert.match(page, /bitkeyAlreadyExtracted/);
 });
 
 test('E1 non-empty unknown top-level sections are counted and named', () => {
@@ -96,9 +96,9 @@ test('E1 non-empty unknown top-level sections are counted and named', () => {
     policies: { type: 1 },
     emptySection: [],
     blankScalar: '  ',
-    nodewardenFormat: 'nodewarden_json',
-    nodewardenVersion: 1,
-    nodewardenAttachments: [{ cipherId: 'c1' }],
+    bitkeyFormat: 'bitkey_json',
+    bitkeyVersion: 1,
+    bitkeyAttachments: [{ cipherId: 'c1' }],
   } as any);
   assert.equal(payload.unsupportedSectionCount, 3);
   assert.deepEqual(

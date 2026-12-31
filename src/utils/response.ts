@@ -21,7 +21,7 @@ const DEFAULT_CORS_HEADERS = [
   'Is-Prerelease',
   'X-Device-Identifier',
   'X-Device-Name',
-  'X-NodeWarden-Web-Session',
+  'X-Bitkey-Web-Session',
 ];
 
 function isWildcardCorsPath(path: string): boolean {
@@ -79,7 +79,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
     // deep5040: the rotated recovery-code header (two-factor-step-up
     // ROTATED_RECOVERY_CODE_HEADER) must be readable cross-origin or
     // an extension/desktop client loses the only copy of the new code.
-    'Access-Control-Expose-Headers': 'Retry-After, X-RateLimit-Remaining, Content-Disposition, Content-Length, X-NodeWarden-New-Recovery-Code',
+    'Access-Control-Expose-Headers': 'Retry-After, X-RateLimit-Remaining, Content-Disposition, Content-Length, X-Bitkey-New-Recovery-Code',
     'Access-Control-Max-Age': String(LIMITS.cors.preflightMaxAgeSeconds),
   };
 

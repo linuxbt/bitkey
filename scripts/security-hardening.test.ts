@@ -353,7 +353,7 @@ test('the instance write budget spans users, preserves cleanup and keeps imports
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   const env = { DB: db, ['JWT_SECRET']: crypto.randomUUID() + crypto.randomUUID() } as Env;
   const call = (path: string, method = 'POST', body = '{}') => handleRequest(new Request('https://vault.example.test' + path, {
-    method, headers: { 'X-NodeWarden-Import': '1' }, body,
+    method, headers: { 'X-Bitkey-Import': '1' }, body,
   }), env);
   assert.equal(await enforceInstanceDailyLimit(db, 'vaultWrites', LIMITS.instanceDaily.vaultWrites - 1), null);
   assert.equal((await call('/api/ciphers', 'POST', '{')).status, 400);
@@ -379,7 +379,7 @@ test('an import header grants a bounded import budget and cannot skip rate limit
   const env = { DB: database(ctx).db, JWT_SECRET: crypto.randomUUID() + crypto.randomUUID() } as Env;
   for (const path of ['/api/ciphers/import', '/api/ciphers/abc/attachment/v2', '/api/ciphers/abc/attachment/def', '/api/ciphers']) {
     const response = await handleRequest(new Request(`https://vault.example.test${path}`, {
-      method: 'POST', headers: { Authorization: 'Bearer test', 'X-NodeWarden-Import': '1' },
+      method: 'POST', headers: { Authorization: 'Bearer test', 'X-Bitkey-Import': '1' },
     }), env);
     assert.equal(response.status, 429);
   }

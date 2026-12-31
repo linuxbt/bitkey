@@ -147,7 +147,7 @@ test('import page warns about dropped attachments and reuses one idempotency key
   assert.match(page, /txt_import_dropped_attachments_warning/);
   assert.match(page, /importAttemptRef/);
   assert.match(page, /currentImportIdempotencyKey\(options\)/);
-  // Bundled ZIP/NodeWarden bytes offset the metadata count, but only
+  // Bundled ZIP/Bitkey bytes offset the metadata count, but only
   // when they can mount (deep480: out-of-range cipherIndex bytes must
   // not cancel the dropped-attachment warning).
   assert.match(page, /countMountableBundledAttachments\(attachments,/);

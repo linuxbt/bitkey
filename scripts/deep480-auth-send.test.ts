@@ -167,7 +167,7 @@ test('1: full-update archive counts toward the 20/hour bulk budget', async (ctx)
   // One proof archives and resets the allowance for the next block.
   const proven = await archive('c20', { masterPasswordHash: 'proof-hash', recoveryCode: RECOVERY });
   assert.equal(proven.status, 200);
-  assert.ok(proven.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(proven.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal((await archive('c0')).status, 200, 'proof reset the bulk allowance');
 });
 

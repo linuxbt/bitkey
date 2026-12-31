@@ -511,7 +511,7 @@ test('SW navigation: rejected shell cache write neither fails nor replaces the r
   assert.match(await response.text(), /genuine shell/);
   await assert.doesNotReject(waitPromise, 'warming failure is swallowed');
   // Warming still ran past the failed shell writes.
-  const runtime = sw.stores.get('nodewarden-pwa-deep37440-runtime');
+  const runtime = sw.stores.get('bitkey-pwa-deep37440-runtime');
   assert.equal(runtime?.get('/assets/app-abc.js')?.body, 'chunk', 'assets still warmed');
 });
 
@@ -534,7 +534,7 @@ test('SW navigation: slow shell cache write does not delay the network response'
   assert.equal(waitSettled, false, 'cache write still pending in waitUntil, response already served');
   releasePut();
   await assert.doesNotReject(waitPromise);
-  const shell = sw.stores.get('nodewarden-pwa-deep37440-shell');
+  const shell = sw.stores.get('bitkey-pwa-deep37440-shell');
   assert.match(shell?.get('/')?.body || '', /genuine shell/, 'shell cached once the write lands');
 });
 
@@ -553,7 +553,7 @@ test('SW navigation: warming still refuses a shell redirected outside shell path
   const response = await responseWithin(responsePromise, 'navigation');
   assert.match(await response.text(), /redirected shell/, 'network response still served');
   await assert.doesNotReject(waitPromise);
-  const shell = sw.stores.get('nodewarden-pwa-deep37440-shell');
+  const shell = sw.stores.get('bitkey-pwa-deep37440-shell');
   assert.equal(shell?.has('/') ?? false, false, 'redirected shell not cached as the app shell');
 });
 
@@ -589,7 +589,7 @@ test('SW connector: slow cache write does not delay the connector page', async (
   assert.equal(waitSettled, false, 'cache write still pending in waitUntil, page already served');
   releasePut();
   await assert.doesNotReject(waitPromise);
-  const runtime = sw.stores.get('nodewarden-pwa-deep37440-runtime');
+  const runtime = sw.stores.get('bitkey-pwa-deep37440-runtime');
   assert.ok(runtime?.has('/webauthn-connector.html'), 'connector cached once the write lands');
 });
 

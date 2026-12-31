@@ -73,7 +73,7 @@ const MAX_SOURCE_BYTES = 1024 * 1024;
 
 async function fetchText(url, accept = 'text/plain') {
   const headers = {
-    'User-Agent': 'NodeWarden global domains sync',
+    'User-Agent': 'Bitkey global domains sync',
     Accept: accept,
   };
   // Optional: lifts the GitHub API rate limit in CI. Never required, and

@@ -16,7 +16,7 @@ import { inviteId } from '../src/utils/invite-id';
 // 3. first userKeyId binding writes account.user_key_id.set audit
 //    (same shape as replace); proof bar unchanged.
 
-const ACTING = 'X-NodeWarden-Acting-Device-Id';
+const ACTING = 'X-Bitkey-Acting-Device-Id';
 const newKeys = {
   encryptedUserKey: 'new-user-key',
   encryptedPublicKey: 'new-public-key',

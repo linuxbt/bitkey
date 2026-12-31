@@ -9,7 +9,7 @@ import { defineConfig, type Plugin } from 'vite';
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
 function buildServiceWorkerSource(precacheUrls: string[], version: string): string {
-  return `const CACHE_VERSION = ${JSON.stringify(`nodewarden-pwa-${version}`)};
+  return `const CACHE_VERSION = ${JSON.stringify(`bitkey-pwa-${version}`)};
 const APP_SHELL_CACHE = \`\${CACHE_VERSION}-shell\`;
 const RUNTIME_CACHE = \`\${CACHE_VERSION}-runtime\`;
 
@@ -65,7 +65,7 @@ const STATIC_CONTENT_TYPES = {
   ttf: ['font/ttf', 'application/x-font-ttf'],
   otf: ['font/otf', 'application/x-font-otf'],
 };
-const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Bitkey</title><meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'; img-src \\'self\\'; style-src \\'unsafe-inline\\'; base-uri \\'none\\'; form-action \\'none\\'"><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/nodewarden-logo.svg" alt=""><div class="boot-title">Bitkey</div><div class="boot-sub">Offline cache is not ready on this device. Open Bitkey once while online, then try offline again.</div></div></div></body></html>';
+const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Bitkey</title><meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'; img-src \\'self\\'; style-src \\'unsafe-inline\\'; base-uri \\'none\\'; form-action \\'none\\'"><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/bitkey-logo.svg" alt=""><div class="boot-title">Bitkey</div><div class="boot-sub">Offline cache is not ready on this device. Open Bitkey once while online, then try offline again.</div></div></div></body></html>';
 
 function pathExtension(pathname) {
   const segment = pathname.slice(pathname.lastIndexOf('/') + 1);
@@ -93,7 +93,7 @@ function isStaticPath(pathname) {
   }
   if (pathname.startsWith('/payment-logos/')) return extension === 'svg';
   if (pathname === '/manifest.webmanifest') return true;
-  return /^\\/(?:icon-|logo-|favicon|apple-touch-icon|nodewarden-)[^/]*$/.test(pathname);
+  return /^\\/(?:icon-|logo-|favicon|apple-touch-icon|bitkey-)[^/]*$/.test(pathname);
 }
 
 function destinationMatchesStaticPath(request, pathname) {
@@ -228,7 +228,7 @@ self.addEventListener('activate', (event) => {
         // the previous one; anything older is purged.
         let previousVersion = null;
         for (const key of keys) {
-          if (!key.startsWith('nodewarden-pwa-')) continue;
+          if (!key.startsWith('bitkey-pwa-')) continue;
           const version = key.replace(/-(?:shell|runtime)$/, '');
           if (version !== CACHE_VERSION) previousVersion = version;
         }
@@ -239,7 +239,7 @@ self.addEventListener('activate', (event) => {
         }
         return Promise.all(
           keys
-            .filter((key) => key.startsWith('nodewarden-pwa-') && !keep.has(key))
+            .filter((key) => key.startsWith('bitkey-pwa-') && !keep.has(key))
             .map((key) => caches.delete(key))
         );
       })
@@ -620,16 +620,16 @@ function buildCacheVersion(isDemo: boolean, urls: string[], bundle: BundleConten
 
 function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
   return {
-    name: 'nodewarden-pwa-service-worker',
+    name: 'bitkey-pwa-service-worker',
     generateBundle(_, bundle) {
       const urls = new Set<string>([
         '/',
         '/index.html',
         '/vault',
         '/manifest.webmanifest',
-        '/nodewarden-logo.svg',
-        '/nodewarden-logo-bg.svg',
-        '/nodewarden-wordmark.svg',
+        '/bitkey-logo.svg',
+        '/bitkey-logo-bg.svg',
+        '/bitkey-wordmark.svg',
         '/favicon.ico',
         '/favicon-32.png',
         '/apple-touch-icon.png',
@@ -673,7 +673,7 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
 
 function searchIndexPolicyPlugin(isDemo: boolean): Plugin {
   return {
-    name: 'nodewarden-search-index-policy',
+    name: 'bitkey-search-index-policy',
     transformIndexHtml(html: string) {
       if (isDemo) return html;
       return html.replace(
@@ -826,7 +826,7 @@ export default defineConfig(({ mode }) => {
   return {
     root: rootDir,
     plugins: [preact(), tailwindcss(), {
-      name: 'nodewarden-development-csp',
+      name: 'bitkey-development-csp',
       apply: 'serve',
       // Preact's development refresh preamble is inline. Production keeps the
       // strict source policy and uses only the external bundled scripts.
@@ -840,7 +840,7 @@ export default defineConfig(({ mode }) => {
       },
     }, searchIndexPolicyPlugin(isDemo), pwaServiceWorkerPlugin(isDemo)],
     define: {
-      __NODEWARDEN_DEMO__: JSON.stringify(isDemo),
+      __BITKEY_DEMO__: JSON.stringify(isDemo),
       __BITKEY_ENABLE_API_KEY__: JSON.stringify(process.env.ENABLE_API_KEY === '1'),
       __BITKEY_ENABLE_SEND__: JSON.stringify(process.env.ENABLE_SEND === '1'),
       __BITKEY_ENABLE_INVITES__: JSON.stringify(process.env.ENABLE_INVITES === '1'),
@@ -1152,7 +1152,7 @@ export default defineConfig(({ mode }) => {
           '**/*backup-settings*.txt',
           '**/*backup-destination*.json',
           '**/id_dsa*',
-          '**/id_nodewarden*',
+          '**/id_bitkey*',
           '**/secrets.yml',
           '**/secrets.txt',
           '**/*secret*.yml',
@@ -1298,8 +1298,8 @@ export default defineConfig(({ mode }) => {
           '**/vault-export*.txt',
           '**/bitkey-backup*.zip',
           '**/bitkey_backup*.zip',
-          '**/nodewarden_backup*.zip',
-          '**/nodewarden_remote_backup*.zip',
+          '**/bitkey_backup*.zip',
+          '**/bitkey_remote_backup*.zip',
           '**/backup_*.zip',
           '**/my_backup.zip',
           '**/vault_data.json',

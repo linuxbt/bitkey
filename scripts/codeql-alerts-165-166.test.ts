@@ -40,7 +40,7 @@ test('#165 saveSession persists rebuilt email + literal authMode only', () => {
   const { map, storage } = memoryStorage();
   withStorage(storage, () => {
     saveSession({ email: 'User.Name+tag@Example.COM', authMode: 'token' });
-    const stored = JSON.parse(map.get('nodewarden.web.session.v4') || '{}');
+    const stored = JSON.parse(map.get('bitkey.web.session.v4') || '{}');
     assert.deepEqual(stored, { email: 'User.Name+tag@Example.COM', authMode: 'token' });
     assert.equal(loadSession()?.email, 'User.Name+tag@Example.COM');
   });
@@ -50,9 +50,9 @@ test('#165 non-ASCII email is not persisted and clears any stale record', () => 
   const { map, storage } = memoryStorage();
   withStorage(storage, () => {
     saveSession({ email: 'first@example.com', authMode: 'web-cookie' });
-    assert.ok(map.has('nodewarden.web.session.v4'));
+    assert.ok(map.has('bitkey.web.session.v4'));
     saveSession({ email: '用户@example.com', authMode: 'web-cookie' });
-    assert.equal(map.has('nodewarden.web.session.v4'), false);
+    assert.equal(map.has('bitkey.web.session.v4'), false);
   });
 });
 

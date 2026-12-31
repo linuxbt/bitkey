@@ -316,7 +316,7 @@ test('deep15840 3: push-token change leaves sampled audit, unchanged does not', 
   ).run(OWNER);
   const update = (pushToken: string) => handleUpdateDeviceToken(
     f.req({ pushToken }, '/api/devices/identifier/device-1/token', 'PUT',
-      { 'X-NodeWarden-Acting-Device-Id': 'device-1' }),
+      { 'X-Bitkey-Acting-Device-Id': 'device-1' }),
     f.env, OWNER, 'device-1');
 
   resetAuditSamplingForTests();

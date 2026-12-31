@@ -282,7 +282,7 @@ test('M2: folder single/bulk deletion requires proof; no-ops never burn a code',
   // Full proof deletes and unfiles; the recovery code rotates.
   res = await handleDeleteFolder(f.req(proofWith(RECOVERY), 'DELETE'), f.env, OWNER, 'f1');
   assert.equal(res.status, 204);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f1'), undefined);
   assert.equal(f.one('SELECT folder_id AS fid FROM ciphers WHERE id=?', 'c1').fid, null);
@@ -296,7 +296,7 @@ test('M2: folder single/bulk deletion requires proof; no-ops never burn a code',
   assert.equal(res.status, 400);
   res = await handleBulkDeleteFolders(f.req({ ids: ['f2', 'missing'], ...proofWith(rotated!) }), f.env, OWNER);
   assert.equal(res.status, 204);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f2'), undefined);
 });
 
@@ -359,7 +359,7 @@ test('M3: cipher reprompt removal and key rewrite require proof', async (ctx) =>
     f.req({ ...base, reprompt: 0, key: enc(9), ...proofWith(RECOVERY) }, 'PUT'),
     f.env, OWNER, 'c1');
   assert.equal(res.status, 200);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').reprompt, 0);
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').key, enc(9));
 
@@ -416,7 +416,7 @@ test('M3: Send hideEmail reveal and key rewrite require proof', async (ctx) => {
   res = await handleUpdateSend(
     f.req({ hideEmail: false, key: enc(9), ...proofWith(RECOVERY) }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.one('SELECT hide_email AS h, key FROM sends WHERE id=?', 's1').h, 0);
   assert.equal(f.one('SELECT hide_email AS h, key FROM sends WHERE id=?', 's1').key, enc(9));
 

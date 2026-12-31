@@ -58,7 +58,7 @@ export interface BitwardenCipherInput {
 
 // Attachment metadata in a plain/encrypted JSON export carries no file
 // bytes. Unless the same import also bundles the bytes (Bitwarden ZIP /
-// NodeWarden attachments, subtracted by the caller), these attachments
+// Bitkey attachments, subtracted by the caller), these attachments
 // are not imported and must be counted so the summary can warn instead
 // of silently dropping them.
 function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
@@ -290,15 +290,15 @@ function collectionFolderIndexes(
 // deep55440 E1: a non-empty top-level section this importer does
 // not read (sends, policies, a future export section, ...) used to
 // vanish while the summary reported a clean import. Count and
-// name each such section. NodeWarden attachment records are known
+// name each such section. Bitkey attachment records are known
 // here because the import page extracts and mounts them even when
 // the file was fed to the plain Bitwarden source.
 const BITWARDEN_KNOWN_TOP_KEYS = new Set([
   'encrypted', 'passwordProtected', 'encKeyValidation_DO_NOT_EDIT',
   'collections', 'folders', 'items', 'salt', 'kdfType',
   'kdfIterations', 'kdfMemory', 'kdfParallelism', 'data',
-  'nodewardenFormat', 'nodewardenVersion',
-  'nodewardenAttachments', 'nodewardenAttachmentsEnc',
+  'bitkeyFormat', 'bitkeyVersion',
+  'bitkeyAttachments', 'bitkeyAttachmentsEnc',
 ]);
 
 function unknownTopSections(raw: unknown): Array<{ name: string; count: number }> {

@@ -51,7 +51,7 @@ All notable changes to Bitkey are recorded here. Version history before
   forms fail closed. Passkey two-step login now requires user
   verification (PIN/biometric) at registration and assertion, with the
   server checking `userVerified`; touch-only legacy FIDO keys can no
-  longer serve as passkey 2FA. The unused NodeWarden logo files were
+  longer serve as passkey 2FA. The unused Bitkey logo files were
   removed.
 - First sign-in is faster and no longer triggers a clipboard
   permission prompt: the Web Vault derives the fixed account KDF
@@ -238,7 +238,7 @@ All notable changes to Bitkey are recorded here. Version history before
   limit fail with an error. Long-running writes landing inside a
   restore window return `503` for retry. Session/audit/trusted tables
   have hard caps and orphaned attachment blobs are swept by cron.
-- Imports chunk by bytes; NodeWarden JSON import is capped at 256 MiB
+- Imports chunk by bytes; Bitkey JSON import is capped at 256 MiB
   (use ZIP beyond that); attachments of skipped exact duplicates attach
   to the kept copy; overlong folder names warn at preflight; ~8 KB
   notes no longer false-positive the size limit.

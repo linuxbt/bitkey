@@ -38,7 +38,7 @@ const TWO_FACTOR_PROVIDER_YUBIKEY = 3;
 const TWO_FACTOR_PROVIDER_REMEMBER = 5;
 const TWO_FACTOR_PROVIDER_WEBAUTHN = 7;
 const TWO_FACTOR_PROVIDER_RECOVERY_CODE = 8;
-const WEB_REFRESH_COOKIE = 'nodewarden_web_refresh';
+const WEB_REFRESH_COOKIE = 'bitkey_web_refresh';
 const DUMMY_API_KEY_HASH = 'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const WEB_TRUST_COOKIE = '__Secure-bitkey_2fa';
 // Some UI surfaces use -1 for the recovery-code settings dialog. Login itself follows
@@ -259,7 +259,7 @@ async function persistIdentityDevicePushToken(
 }
 
 function shouldUseWebSession(request: Request): boolean {
-  return String(request.headers.get('X-NodeWarden-Web-Session') || '').trim() === '1';
+  return String(request.headers.get('X-Bitkey-Web-Session') || '').trim() === '1';
 }
 
 function parseCookieValue(request: Request, name: string): string | null {
@@ -392,7 +392,7 @@ function buildPreloginResponse(email: string): Record<string, unknown> {
       parallelism: kdfParallelism,
     },
     salt: null,
-    // Preserve the historic NodeWarden aliases for older integrations.
+    // Preserve the historic Bitkey aliases for older integrations.
     KdfSettings: {
       KdfType: kdfType,
       Iterations: kdfIterations,

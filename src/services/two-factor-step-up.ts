@@ -15,7 +15,7 @@ import { LIMITS } from '../config/limits';
 // (log, proxy, shoulder-surf) cannot be replayed for the next sensitive
 // operation. Rotation only happens when the caller passes a result sink:
 // the caller MUST surface sink.newRecoveryCode to the user (response field
-// or the X-NodeWarden-New-Recovery-Code header via
+// or the X-Bitkey-New-Recovery-Code header via
 // attachRotatedRecoveryCode). Rotating without surfacing the replacement
 // would silently destroy the user's only recovery path, so rotation is
 // opt-in per caller via the sink. Every handler that runs step-up
@@ -27,7 +27,7 @@ export interface TwoFactorStepUpResult {
   newRecoveryCode?: string;
 }
 
-export const ROTATED_RECOVERY_CODE_HEADER = 'X-NodeWarden-New-Recovery-Code';
+export const ROTATED_RECOVERY_CODE_HEADER = 'X-Bitkey-New-Recovery-Code';
 
 // Request-scoped tracking of a rotated recovery code, so a handler that
 // throws AFTER step-up consumed the old code cannot lose the replacement

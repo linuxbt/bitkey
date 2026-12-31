@@ -88,6 +88,6 @@ export function readAuthRequestDeviceInfo(
 }
 
 export function readActingDeviceIdentifier(request: Request): string | null {
-  return normalizeDeviceIdentifier(request.headers.get('X-NodeWarden-Acting-Device-Id'));
+  return normalizeDeviceIdentifier(request.headers.get('X-Bitkey-Acting-Device-Id'));
 }
 

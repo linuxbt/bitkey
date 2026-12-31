@@ -9,7 +9,7 @@
   "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
   "background_color": "#eef4ff",
-  "theme_color": "#0f172a",
+  "theme_color": "#175DDC",
   "categories": ["security", "productivity", "utilities"],
   "icons": [
     {

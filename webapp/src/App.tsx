@@ -112,8 +112,8 @@ function clearBackupAndGeneratorCaches(): void {
       const storage = getStorage();
       for (let i = storage.length - 1; i >= 0; i -= 1) {
         const key = storage.key(i) || '';
-        if (key.startsWith('nodewarden.backup.remote-browser')
-          || key.startsWith('nodewarden.passwordGenerator.settings')) {
+        if (key.startsWith('bitkey.backup.remote-browser')
+          || key.startsWith('bitkey.passwordGenerator.settings')) {
           storage.removeItem(key);
         }
       }
@@ -179,7 +179,7 @@ function normalizeRoutePath(path: string): string {
   const normalized = pathOnly.startsWith('/') ? pathOnly : `/${pathOnly}`;
   return normalized.length > 1 ? stripTrailingSlashes(normalized) : '/';
 }
-const THEME_STORAGE_KEY = 'nodewarden.theme.preference.v1';
+const THEME_STORAGE_KEY = 'bitkey.theme.preference.v1';
 const SIGNALR_RECORD_SEPARATOR = String.fromCharCode(0x1e);
 const SIGNALR_UPDATE_TYPE_SYNC_CIPHER_UPDATE = 0;
 const SIGNALR_UPDATE_TYPE_SYNC_CIPHER_CREATE = 1;
@@ -202,12 +202,12 @@ type ThemePreference = 'system' | 'light' | 'dark';
 type LockTimeoutMinutes = 0 | 1 | 5 | 15 | 30;
 type SessionTimeoutAction = 'lock' | 'logout';
 
-const LOCK_TIMEOUT_STORAGE_KEY = 'nodewarden.lock.timeout-minutes.v1';
-const SESSION_TIMEOUT_ACTION_STORAGE_KEY = 'nodewarden.session.timeout-action.v1';
+const LOCK_TIMEOUT_STORAGE_KEY = 'bitkey.lock.timeout-minutes.v1';
+const SESSION_TIMEOUT_ACTION_STORAGE_KEY = 'bitkey.session.timeout-action.v1';
 // Last user activity in ANY tab, shared so an idle background tab does
 // not auto-lock (and broadcast the lock to) a tab the user is actively
 // using. Carries only a timestamp, throttled writes.
-const LAST_ACTIVITY_STORAGE_KEY = 'nodewarden.lock.last-activity.v1';
+const LAST_ACTIVITY_STORAGE_KEY = 'bitkey.lock.last-activity.v1';
 const LOCK_TIMEOUT_VALUES = new Set<LockTimeoutMinutes>([0, 1, 5, 15, 30]);
 // deep25440: localStorage access itself can throw (blocked cookies/
 // storage, private-mode quotas). These readers run in state
@@ -571,7 +571,7 @@ export default function App() {
   const importAuthedFetch = useMemo(
     () => async (input: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers || {});
-      headers.set('X-NodeWarden-Import', '1');
+      headers.set('X-Bitkey-Import', '1');
       return authedFetch(input, { ...init, headers });
     },
     [authedFetch]
@@ -2748,7 +2748,7 @@ export default function App() {
                 }),
               });
             rotatedRecoveryCode =
-              response.headers.get('X-NodeWarden-New-Recovery-Code');
+              response.headers.get('X-Bitkey-New-Recovery-Code');
             if (!response.ok) {
               const detail = await response.json().catch(() => null) as
                 { message?: string } | null;

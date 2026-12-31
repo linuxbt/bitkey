@@ -5,7 +5,7 @@ export async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// Attachment mounting for bundled imports (Bitwarden ZIP / NodeWarden
+// Attachment mounting for bundled imports (Bitwarden ZIP / Bitkey
 // JSON). Two failure modes are guarded here:
 //  - mounting a file on the wrong cipher: a missing source index must
 //    never become index 0 (Number(null) === 0), a duplicate source id
@@ -203,12 +203,12 @@ export async function consumeExistingAttachmentByContent(args: {
   return null;
 }
 
-// Parse the nodewardenAttachments array of a NodeWarden JSON export.
+// Parse the bitkeyAttachments array of a Bitkey JSON export.
 // Records whose bytes do not match their recorded SHA-256 (when
 // present) are skipped and counted, never mounted. A missing
 // cipherIndex stays null: Number(null) === 0 previously mounted such
 // attachments on the first imported cipher.
-export async function parseNodeWardenAttachmentArray(
+export async function parseBitkeyAttachmentArray(
   raw: unknown
 ): Promise<{ attachments: ImportAttachmentFileLike[]; skippedCount: number }> {
   // deep43440 E8: a present-but-non-array attachment collection is

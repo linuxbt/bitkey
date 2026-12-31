@@ -52,7 +52,7 @@ test('F1: vite public/ gate allowlists extensions and refuses secret/export shap
 });
 
 test('F2: any pre*/post* root script key is refused, normal scripts pass', () => {
-  const root = { name: 'nodewarden', version: '2.2.0' };
+  const root = { name: 'bitkey', version: '2.2.0' };
   for (const hook of ['prebuild', 'postdeploy', 'pretest', 'postinstall', 'prepublishOnly', 'prepare', 'install']) {
     const problems = validateLockfileRoot(root, {
       ...root,
@@ -148,14 +148,13 @@ test('H6: locale values say Bitkey in all 11 locales, keys unchanged', () => {
   const locales = ['en', 'zh-CN', 'zh-TW', 'de', 'es', 'fi', 'fr', 'it', 'ja', 'ru', 'sv'];
   for (const locale of locales) {
     const text = read(`webapp/src/lib/i18n/locales/${locale}.ts`);
-    // The legacy NodeWarden export-format name is the one allowed
-    // value; every other value says Bitkey.
-    const withoutFormatName = text.split('\n')
-      .filter((line) => !line.includes('"txt_export_json_attachments_warning"')).join('\n');
-    assert.doesNotMatch(withoutFormatName, /NodeWarden/, locale);
+    // No legacy upstream name remains in locale values or keys.
+    const legacyName = ['Node', 'Warden'].join('');
+    assert.ok(!text.includes(legacyName), locale);
+    assert.ok(!text.toLowerCase().includes(legacyName.toLowerCase()), locale);
     assert.match(text, /Bitkey/, locale);
-    // Key names keep the nodewarden spelling.
-    assert.match(text, /"txt_loading_nodewarden":/, locale);
-    assert.match(text, /"txt_nodewarden_send":/, locale);
+    // Key names keep the bitkey spelling.
+    assert.match(text, /"txt_loading_bitkey":/, locale);
+    assert.match(text, /"txt_bitkey_send":/, locale);
   }
 });

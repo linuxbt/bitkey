@@ -1062,7 +1062,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
 }
 
 // PUT/POST /api/accounts/verify-devices
-// New-device verification requires an email delivery channel which NodeWarden
+// New-device verification requires an email delivery channel which Bitkey
 // does not provide. This endpoint always rejects the request so clients receive
 // clear feedback that the feature is unavailable rather than silently ignoring
 // the user's preference.
@@ -1659,7 +1659,7 @@ function yubiKeyResponse(user: User): Record<string, unknown> {
 }
 
 // New-device verification requires an email delivery channel to send OTP
-// challenges to unknown devices. NodeWarden does not integrate with an email
+// challenges to unknown devices. Bitkey does not integrate with an email
 // provider, so this feature is intentionally unavailable. The settings
 // response always reports disabled regardless of any legacy DB value.
 function deviceVerificationSettingsResponse(_user: User): Record<string, unknown> {

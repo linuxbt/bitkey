@@ -202,7 +202,7 @@ test('permanent device trust requires master password plus step-up', async (ctx)
   assert.equal(update.mock.callCount(), 1);
   // The consumed recovery code was rotated, persisted and surfaced.
   assert.equal(save.mock.callCount(), 1);
-  const rotated = withStepUp.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = withStepUp.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== recoveryCode);
   assert.equal(user.totpRecoveryCode, rotated);
 
@@ -293,7 +293,7 @@ test('disabling the WebAuthn provider saves the rotated stamp before deleting cr
   // WebAuthn was the last factor, so the recovery code dies with it and
   // no rotated replacement is surfaced.
   assert.equal(user.totpRecoveryCode, null);
-  assert.equal(response.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+  assert.equal(response.headers.get('X-Bitkey-New-Recovery-Code'), null);
 });
 
 test('recover-2fa pays dummy KDF work for missing and inactive accounts', async (ctx) => {

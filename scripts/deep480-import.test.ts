@@ -12,7 +12,7 @@ import {
 // deep480 group B: import regressions.
 // 1) Chunked import: a folder spanning chunks only rode in the first
 //    chunk, so later ciphers silently lost their folder.
-// 2) NodeWarden attachments with an out-of-range cipherIndex matched
+// 2) Bitkey attachments with an out-of-range cipherIndex matched
 //    no chunk and vanished without counting as failed, while still
 //    offsetting the dropped-attachment warning.
 // 3) Keeper JSON extra folders / Passman extra tags were silently

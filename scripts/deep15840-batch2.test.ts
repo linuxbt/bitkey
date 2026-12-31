@@ -48,7 +48,7 @@ test('deep15840: SW cross-cache fallback only serves hashed /assets/ chunks', ()
   assert.ok(re.test('/assets/VaultPage-BSeEo4sO.js'));
   assert.ok(re.test('/assets/index-JH_sLSJC.css'));
   assert.ok(re.test('/assets/i18n-zh-CN-BCUELly_.js'));
-  assert.ok(!re.test('/nodewarden-logo.svg'), 'unhashed logo goes to network');
+  assert.ok(!re.test('/bitkey-logo.svg'), 'unhashed logo goes to network');
   assert.ok(!re.test('/manifest.webmanifest'));
   assert.ok(!re.test('/webauthn-connector.js'));
   assert.ok(!re.test('/assets/unhashed.js'), 'unhashed /assets/ path goes to network');

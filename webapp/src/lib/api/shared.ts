@@ -17,7 +17,7 @@ export function clearRotatedRecoveryCode(): void {
 }
 
 export function captureRotatedRecoveryCode(resp: Response): void {
-  const code = resp.headers.get('X-NodeWarden-New-Recovery-Code');
+  const code = resp.headers.get('X-Bitkey-New-Recovery-Code');
   if (!code || code === lastNotifiedRotatedRecoveryCode) return;
   lastNotifiedRotatedRecoveryCode = code;
   // deep3240: the replacement code is shown once — never auto-dismiss.

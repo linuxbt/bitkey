@@ -136,7 +136,7 @@ test('M: metadata endpoint fileName/key change requires master password + step-u
   res = await f.metadata({ fileName: enc(9), key: enc(10), ...proofWith(RECOVERY) });
   assert.equal(res.status, 200);
   assert.deepEqual({ ...f.attachment() }, { file_name: enc(9), key: enc(10) });
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   // The old code is dead; the rotated one works for the next change.
   assert.equal((await f.metadata({ key: null, ...proofWith(RECOVERY) })).status, 400);
@@ -194,7 +194,7 @@ test('M: cipher update embedded attachment change requires proof and refuses the
   assert.equal(res.status, 200);
   assert.equal(f.cipherRow().name, enc(5));
   assert.deepEqual({ ...f.attachment() }, { file_name: enc(9), key: enc(10) });
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   const responseBody = await res.json() as any;
   assert.equal(responseBody.masterPasswordHash, undefined);

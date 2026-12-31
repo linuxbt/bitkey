@@ -56,7 +56,7 @@ test('deep3360: icon deadline, send rename cap, frontend cleanups', () => {
   const app = read('webapp/src/App.tsx');
   assert.match(app, /clearRotatedRecoveryCode\(\)/);
   const auth = read('webapp/src/lib/api/auth.ts');
-  assert.match(auth, /nodewarden\.totp\.secret\./);
+  assert.match(auth, /bitkey\.totp\.secret\./);
   const vite = read('webapp/vite.config.ts');
   assert.match(vite, /no-store/);
   assert.match(vite, /secrets\.json/);

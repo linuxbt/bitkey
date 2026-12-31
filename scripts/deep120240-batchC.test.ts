@@ -380,7 +380,7 @@ test('L7 CSV extension JSON carries exact name/notes, old files fall back', () =
 
   // Older export shape: extension JSON without name/notes keys.
   const legacy = [
-    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,nodewarden_type,nodewarden_data_json',
+    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archived_date,deleted_date,bitkey_type,bitkey_data_json',
     ',0,login,Legacy,old notes,,0,,alice,pw,,,,1,"{""v"":1,""fields"":[]}"',
   ].join('\n');
   const old = parseBitwardenCsv(legacy);

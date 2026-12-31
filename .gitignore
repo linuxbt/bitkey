@@ -42,13 +42,13 @@ npm-debug.log*
 /.tmp/
 .tmp-bitwarden-clients/
 
-/nodewarden-wiki/
-/nodewarden.wiki/
+/bitkey-wiki/
+/bitkey.wiki/
 /wiki/
 /AGENTS.md
 /settings.json
 .claude/
-NodeWarden-compat/
+Bitkey-compat/
 .codex-upstream/
 .codex-upstream/bitwarden-server/
 .codex-upstream/bitwarden-clients/
@@ -67,7 +67,7 @@ opencode.jsonc
 .cursor/
 
 # Local audit reference (not part of the published project)
-/opus5.5-fix-nodewarden/
+/opus5.5-fix-bitkey/
 
 # Local restore drill output from the recovery CLI (contains real vault data)
 /restored/
@@ -89,8 +89,8 @@ backup-private*.bitkey
 *recovery-private*.json
 recovery-codes*.txt
 bitkey_backup*.zip
-nodewarden_backup*.zip
-nodewarden_remote_backup*.zip
+bitkey_backup*.zip
+bitkey_remote_backup*.zip
 *_backup_*.zip
 bitwarden_export*.json
 
@@ -191,8 +191,8 @@ scripts/**/*.env
 # negations above so credential data under source trees stays ignored.
 id_rsa
 id_rsa.pub
-id_nodewarden
-id_nodewarden.pub
+id_bitkey
+id_bitkey.pub
 id_ed25519
 id_ed25519.pub
 id_ecdsa

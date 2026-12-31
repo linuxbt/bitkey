@@ -232,7 +232,7 @@ test('saveSession persists only email and authMode, never tokens or keys', async
     totpSecret: 'TESTSECRET',
   };
   saveSession(fullSession);
-  const stored = JSON.parse(f.local.get('nodewarden.web.session.v4') || '{}');
+  const stored = JSON.parse(f.local.get('bitkey.web.session.v4') || '{}');
   assert.deepEqual(Object.keys(stored).sort(), ['authMode', 'email']);
   assert.equal(stored.email, 'persist@example.com');
   assert.equal(stored.authMode, 'web-cookie');
@@ -243,7 +243,7 @@ test('saveSession persists only email and authMode, never tokens or keys', async
 
 test('loadSession migrates old records with token fields to the safe whitelist', async ctx => {
   const f = await fixture(ctx);
-  f.local.set('nodewarden.web.session.v4', JSON.stringify({
+  f.local.set('bitkey.web.session.v4', JSON.stringify({
     email: 'legacy@example.com',
     authMode: 'token',
     accessToken: '[REDACTED:secret]',
@@ -253,7 +253,7 @@ test('loadSession migrates old records with token fields to the safe whitelist',
   const loaded = loadSession();
   assert.equal(loaded?.email, 'legacy@example.com');
   assert.equal(loaded?.authMode, 'token');
-  const after = JSON.parse(f.local.get('nodewarden.web.session.v4') || '{}');
+  const after = JSON.parse(f.local.get('bitkey.web.session.v4') || '{}');
   assert.deepEqual(Object.keys(after).sort(), ['authMode', 'email']);
   assert.ok(!('accessToken' in after));
   assert.ok(!('refreshToken' in after));
@@ -262,7 +262,7 @@ test('loadSession migrates old records with token fields to the safe whitelist',
 
 test('web trust uses a separate HttpOnly cookie and logout revokes it without leaking it to JS', async ctx => {
   const f = await twoFactorFixture(ctx);
-  const legacy = 'nodewarden.web.totp.remember-token.v1';
+  const legacy = 'bitkey.web.totp.remember-token.v1';
   f.local.set(legacy, 'legacy-device-token');
   loadSession();
   assert.equal(f.local.has(legacy), false);
@@ -318,7 +318,7 @@ test('web trust uses a separate HttpOnly cookie and logout revokes it without le
 test('native clients keep the remember-provider protocol and web clients reject body-based trust', async ctx => {
   const f = await twoFactorFixture(ctx);
   const issue = async (values: Record<string, string>, web = false) => f.route('/identity/connect/token', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(web ? { 'X-NodeWarden-Web-Session': '1' } : {}) },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(web ? { 'X-Bitkey-Web-Session': '1' } : {}) },
     body: JSON.stringify({ grant_type: 'password', username: email, ['password']: f.derived.hash, deviceIdentifier: 'test-device', ...values }),
   });
   const response = await issue({ twoFactorProvider: '0', twoFactorToken: f.code, twoFactorRemember: '1' });

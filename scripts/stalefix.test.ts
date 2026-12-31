@@ -135,5 +135,5 @@ test('sync anchors to primary and never uses the edge cache', () => {
   const sync = readFileSync(new URL('../src/handlers/sync.ts', import.meta.url), 'utf8');
   assert.match(sync, /primaryConsistentDb\(env\.DB\)/);
   assert.doesNotMatch(sync, /caches\.default/);
-  assert.doesNotMatch(sync, /__nodewarden\/cache\/sync/);
+  assert.doesNotMatch(sync, /__bitkey\/cache\/sync/);
 });

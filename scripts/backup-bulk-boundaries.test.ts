@@ -96,7 +96,7 @@ const backupSettings = () => ({ destinations: [{
 }] });
 
 async function legacySettings(env: Env) {
-  const bytes = hkdfSync('sha256', env.JWT_SECRET, 'nodewarden.backup-settings.runtime.v2', 'runtime', 32);
+  const bytes = hkdfSync('sha256', env.JWT_SECRET, 'bitkey.backup-settings.runtime.v2', 'runtime', 32);
   const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt']);
   const iv = randomBytes(12);
   const plain = JSON.stringify(backupSettings());

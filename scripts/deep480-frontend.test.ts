@@ -272,8 +272,8 @@ function makeSw(fetchImpl: (url: string) => Promise<Response>, precacheUrls: str
       return fetchImpl(url);
     },
   });
-  const shellStore = () => stores.get('nodewarden-pwa-deep480-shell');
-  const runtimeStore = () => stores.get('nodewarden-pwa-deep480-runtime');
+  const shellStore = () => stores.get('bitkey-pwa-deep480-shell');
+  const runtimeStore = () => stores.get('bitkey-pwa-deep480-runtime');
   async function dispatch(request: any) {
     let responded = false;
     let responsePromise: Promise<Response> | undefined;
@@ -395,7 +395,7 @@ test('2: a type-confused entry already in cache is evicted, not served', async (
   const sw = makeSw(async () => typed('fresh chunk', 'text/javascript'));
   // Seed the runtime cache directly with poisoned HTML under a chunk URL.
   const { stores } = sw;
-  stores.set('nodewarden-pwa-deep480-runtime', new Map([
+  stores.set('bitkey-pwa-deep480-runtime', new Map([
     ['/assets/app-xyz.js', { body: shellHtml('poison'), type: 'text/html', status: 200 }],
   ]));
   const result = await sw.subresource('/assets/app-xyz.js', 'script');

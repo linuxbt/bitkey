@@ -49,7 +49,7 @@ export interface CipherResponseOptions {
 }
 
 export function shouldPreserveRepairableCipherUris(request: Request): boolean {
-  return request.headers.get('X-NodeWarden-Web') === '1';
+  return request.headers.get('X-Bitkey-Web') === '1';
 }
 
 function cipherResponseOptionsForRequest(request: Request): CipherResponseOptions {
@@ -4676,7 +4676,7 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
-// PUT /api/ciphers/restore (POST retained for older NodeWarden clients)
+// PUT /api/ciphers/restore (POST retained for older Bitkey clients)
 export async function handleBulkRestoreCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   // deep43440 B1: primary-anchored entry (see above).
   env = { ...env, DB: primaryConsistentDb(env.DB) };

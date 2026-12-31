@@ -171,7 +171,7 @@ test('cipher/send/backup source pins', () => {
 
 test('frontend source pins', () => {
   assert.match(read('webapp/src/lib/app-support.ts'), /cachedInviteCode/);
-  assert.match(read('webapp/src/App.tsx'), /nodewarden\.passwordGenerator\.settings/);
+  assert.match(read('webapp/src/App.tsx'), /bitkey\.passwordGenerator\.settings/);
   const importPage = read('webapp/src/components/ImportPage.tsx');
   // Export passwords are not browser-saved; the master-password
   // confirmation is current-password, never new-password.

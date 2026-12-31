@@ -132,7 +132,7 @@ test('24: single-device delete/deactivate require step-up like delete-all', asyn
     f.req({ masterPasswordHash: 'proof-hash', recoveryCode: RECOVERY }, 'DELETE'), f.env, OWNER, 'dev-a');
   assert.equal(res.status, 200);
   assert.equal(f.one('SELECT device_identifier FROM devices WHERE device_identifier=?', 'dev-a'), undefined);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   res = await handleDeactivateDevice(
     f.req({ masterPasswordHash: 'proof-hash', recoveryCode: rotated }), f.env, OWNER, 'dev-b');

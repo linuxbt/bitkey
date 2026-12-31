@@ -162,7 +162,7 @@ test('logout: remote-browser cache cannot be re-persisted after the sweep', () =
     page.includes('props.currentUserId !== persistedRemoteStateUserIdRef.current')
   );
   const app = read('webapp/src/App.tsx');
-  assert.ok(app.includes("key.startsWith('nodewarden.backup.remote-browser')"));
+  assert.ok(app.includes("key.startsWith('bitkey.backup.remote-browser')"));
 });
 
 test('reprompt: list subtitle and icon leak nothing gated', () => {

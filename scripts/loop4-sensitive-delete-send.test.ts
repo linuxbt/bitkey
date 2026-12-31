@@ -167,7 +167,7 @@ test('M: permanent delete single+bulk require proof, guidance on refusal, recove
   // Full proof: single delete works, recovery code rotates via header.
   res = await handlePermanentDeleteCipher(f.req(PROOF), f.env, OWNER, 'c1');
   assert.equal(res.status, 204);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== RECOVERY);
   assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers'), 1);
   // Old recovery code is dead; rotated code covers the bulk batch.
@@ -205,7 +205,7 @@ test('M: attachment delete requires proof, row before blob, pending rollback exe
   // One proof deletes both rows and blobs.
   res = await handleBulkDeleteAttachments(f.req({ ids: ['a1', 'a2'], ...PROOF }), f.env, OWNER, 'c1');
   assert.equal(res.status, 200);
-  assert.ok(res.headers.get('X-NodeWarden-New-Recovery-Code'));
+  assert.ok(res.headers.get('X-Bitkey-New-Recovery-Code'));
   assert.equal(f.count('SELECT COUNT(*) AS n FROM attachments'), 0);
   assert.equal(f.blobs.has(getAttachmentObjectKey('c1', 'a1')), false);
   assert.equal(f.blobs.has(getAttachmentObjectKey('c1', 'a2')), false);
@@ -261,7 +261,7 @@ test('M: Send remove-password/remove-auth/change-password require proof; ordinar
   // Change with proof works and rotates the recovery code.
   res = await handleUpdateSend(f.req({ password: newHash, ...PROOF }, 'PUT'), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
-  const rotated = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated);
   assert.notEqual(f.sendRow('s1').password_hash, '$seeded-verifier');
   // Remove-auth with the rotated code; then remove-password is a no-op
@@ -269,7 +269,7 @@ test('M: Send remove-password/remove-auth/change-password require proof; ordinar
   res = await handleRemoveSendAuth(
     f.req({ masterPasswordHash: 'proof-hash', recoveryCode: rotated }), f.env, OWNER, 's1');
   assert.equal(res.status, 200);
-  const rotated2 = res.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated2 = res.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated2);
   assert.equal(Number(f.sendRow('s1').auth_type), 2);
   res = await handleRemoveSendPassword(

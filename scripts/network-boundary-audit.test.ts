@@ -227,7 +227,7 @@ test('YubiKey setup requires possession of a new key while allowing existing pub
   assert.equal(rejected.status, 400);
   assert.equal(save.mock.callCount(), 0);
   assert.equal(user.yubikeyKey1, 'cccccccccccc');
-  assert.equal(rejected.headers.get('X-NodeWarden-New-Recovery-Code'), null);
+  assert.equal(rejected.headers.get('X-Bitkey-New-Recovery-Code'), null);
   assert.equal(user.totpRecoveryCode, 'recovery');
   // Resubmitting the identical key slots + NFC flag is a no-op: no
   // step-up, no save, no rotation.
@@ -240,7 +240,7 @@ test('YubiKey setup requires possession of a new key while allowing existing pub
   const accepted = await submit(user.yubikeyKey1!, 'recovery', { nfc: true });
   assert.equal(accepted.status, 200);
   assert.equal(save.mock.callCount(), 2);
-  const rotated = accepted.headers.get('X-NodeWarden-New-Recovery-Code');
+  const rotated = accepted.headers.get('X-Bitkey-New-Recovery-Code');
   assert.ok(rotated && rotated !== 'recovery');
   assert.equal(user.totpRecoveryCode, rotated);
   assert.equal(user.yubikeyNfc, true);
