@@ -432,16 +432,18 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
 // are therefore also bounded by estimated wire bytes: plaintext string
 // fields are encrypted before sending (base64 expands them by 4/3
 // plus per-field overhead), already-encrypted values are measured
-// as-is. The 20 MiB estimated budget leaves margin under the 25 MiB
-// cap for fields the client adds on the way out (URI checksums,
-// cipher keys) and for estimator slack.
+// as-is. The estimated budget below is far under the 25 MiB cap: the
+// binding constraint is the Workers free-plan per-request CPU budget
+// (validation/canonical checks over every field), not the body cap,
+// so chunks stay at 4 MiB estimated and large files simply take more
+// sequential chunks.
 // ---------------------------------------------------------------------------
 
 // closeout P2: 1000 items per request keeps one import chunk
 // inside the Workers free-plan per-request CPU budget; larger
 // files simply take more sequential chunks.
 export const IMPORT_CHUNK_ITEM_LIMIT = 1000;
-export const IMPORT_CHUNK_BYTE_LIMIT = 20 * 1024 * 1024;
+export const IMPORT_CHUNK_BYTE_LIMIT = 4 * 1024 * 1024;
 
 // Estimated size of one payload value in the import request body.
 // Strings are costed at their EncString length (or their own length
@@ -626,7 +628,10 @@ export function chunkImportPayload(
 // the explicit stack here is heap-bound. Output matches
 // JSON.stringify(stableCopy) for JSON-shaped values: sorted keys,
 // undefined object entries omitted, undefined array entries null.
-function stableImportStringify(value: unknown): string {
+// Exported for the import idempotency HMAC: the plaintext chunk is
+// bound by its stable (sorted-key) serialization, so a retry that
+// re-encrypts with fresh IVs still presents the same binding.
+export function stableImportStringify(value: unknown): string {
   const parts: string[] = [];
   type Frame =
     | { kind: 'value'; value: unknown }

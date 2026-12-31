@@ -1602,6 +1602,7 @@ Object.assign(zhCN, {
   "txt_backup_signer_key_export_no_slh": "这份导出还没有 SLH-DSA 腿。先跑一次双签备份再重新导出，让离线文件带齐两条签名腿。",
   "txt_backup_signer_key_unpin_confirm": "删除已固定的签名钥匙 {keyId}？",
   "txt_backup_signer_key_unpin_last": "这是最后一条已固定的腿：恢复将回退为信任本实例自己的签名钥匙。",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "删除 {leg} 腿后只剩单腿固定：双签备份将无法恢复，直到两条腿重新固定齐全。",
   "txt_backup_signer_key_leg_unknown": "未知腿别",
   "txt_export_sends_trash_warning": "导出不包含 Sends（发送）和回收站中的条目，它们不会随此文件迁移。如需保留，请先从回收站恢复条目，并在新实例上重新创建 Sends。",
   "txt_backup_sends_not_included_warning": "备份不包含 Sends，恢复备份还会删除现有的 Sends。Sends 不会迁移，恢复后需重新创建。",

@@ -7,6 +7,13 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- Supply chain/CI hardening: `ws` is pinned via override to 8.23.4;
+  SARIF gates (CodeQL/Semgrep/Scorecard) now skip a result only when
+  it carries at least one suppression and every suppression stands
+  (absent/accepted), and CodeQL/Semgrep results whose rule metadata
+  is missing fail the gate at any level instead of being classified
+  by a guessed default level.
+
 - Passkey 2FA registration no longer always fails (challenge scope
   mix-up), login-passkey registration now consumes its challenge,
   recovery-code sign-in lands in the vault instead of a 404 page,

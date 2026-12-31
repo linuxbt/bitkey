@@ -1649,6 +1649,7 @@ const ja: Record<string, string> = {
   "txt_backup_signer_key_export_no_slh": "このエクスポートにはまだ SLH-DSA レッグがありません。先に二重署名バックアップを実行してから再エクスポートし、オフラインファイルに両方の署名レッグを含めてください。",
   "txt_backup_signer_key_unpin_confirm": "ピン留めした署名キー {keyId} を削除しますか？",
   "txt_backup_signer_key_unpin_last": "最後のピン留めレッグです。復元はこのインスタンス自身の署名キーを信頼するようになります。",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "{leg} キーを削除すると固定キーは1つだけになります。両方のキーを再度固定するまで、デュアル署名バックアップは復元できません。",
   "txt_backup_signer_key_leg_unknown": "不明なレッグ",
   "txt_export_sends_trash_warning": "エクスポートにはSendsとゴミ箱の項目が含まれないため、このファイルでは移行されません。必要な場合は先にゴミ箱から復元し、Sendsは新しいインスタンスで再作成してください。",
   "txt_backup_sends_not_included_warning": "バックアップにはSendsが含まれず、バックアップを復元すると既存のSendsは削除されます。Sendsは移行されないため、復元後に再作成してください。",

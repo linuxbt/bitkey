@@ -2673,7 +2673,7 @@ export default function App() {
     uploadingSendFileName: vaultSendActions.uploadingSendFileName,
     sendUploadPercent: vaultSendActions.sendUploadPercent,
     onChangePassword: accountSecurityActions.changePassword,
-    onRotateUserKey: async (currentPassword: string, stepUpCode?: string) => {
+    onRotateUserKey: async (currentPassword: string, stepUpCode?: string, onSuccess?: () => void) => {
       const email = String(profile?.email || session?.email || '').trim().toLowerCase();
       if (!email || !session?.symEncKey || !session?.symMacKey) {
         throw new Error(t('txt_profile_unavailable'));
@@ -2761,7 +2761,35 @@ export default function App() {
         window.alert(t('txt_backup_recovery_code_rotated', { code: rotatedRecoveryCode }));
       }
       // Sessions were revoked server-side; force a fresh login so
-      // this client unlocks with the new user key.
+      // this client unlocks with the new user key. Clear every
+      // old-key local artifact BEFORE the reload: the offline
+      // unlock record and the encrypted vault snapshot are wrapped
+      // under the old key, and leaving them (or the password fields
+      // / unsaved-edit guard, via onSuccess) risks a blocked reload
+      // stranding a zombie session on revoked credentials.
+      try { onSuccess?.(); } catch { /* keep cleaning up */ }
+      for (const cleanup of [
+        () => clearOfflineUnlockRecord(),
+        () => clearProfileSnapshot(),
+        () => clearRememberTwoFactorToken(),
+        () => clearPasswordSecurityCache(),
+        () => clearBackupAndGeneratorCaches(),
+        () => queryClient.clear(),
+        () => setCachedVaultCore(null),
+        () => setDecryptedCiphers([]),
+        () => setDecryptedFolders([]),
+        () => setDecryptedSends([]),
+      ]) {
+        try { cleanup(); } catch { /* keep cleaning up */ }
+      }
+      for (const cacheKey of new Set([
+        vaultCacheKey,
+        String(profile?.id || '').trim(),
+        String(session?.email || '').trim(),
+        String(profile?.email || '').trim(),
+      ])) {
+        if (cacheKey) await invalidateVaultCoreSyncSnapshot(cacheKey).catch(() => null);
+      }
       window.location.reload();
     },
     onSavePasswordHint: accountSecurityActions.savePasswordHint,

@@ -209,5 +209,5 @@ test('deep6240: file Send with no blob backend fails before persisting', async (
   // The gate sits before saveSend in the handler.
   const sends = read('src/handlers/sends-private.ts');
   const gateAt = sends.indexOf('if (!getBlobStorageKind(env))');
-  assert.ok(gateAt >= 0 && gateAt < sends.indexOf('await storage.saveSend(send)', gateAt));
+  assert.ok(gateAt >= 0 && gateAt < sends.indexOf('storage.saveSend(send', gateAt));
 });

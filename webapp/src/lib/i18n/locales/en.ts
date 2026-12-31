@@ -1652,6 +1652,7 @@ Object.assign(en, {
   "txt_backup_signer_key_export_no_slh": "This export has no SLH-DSA leg yet. Run a dual-signed backup first, then export again so the offline file carries both signer legs.",
   "txt_backup_signer_key_unpin_confirm": "Remove the pinned signer key {keyId}?",
   "txt_backup_signer_key_unpin_last": "This is the last pinned leg: restores will fall back to trusting this instance's own signer key.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Removing the {leg} leg leaves a single-leg pin set: dual-signed backups will no longer restore until both legs are pinned again.",
   "txt_backup_signer_key_leg_unknown": "Unknown leg",
   "txt_export_sends_trash_warning": "Exports do not include Sends or items in the trash, so they will not migrate with this file. Restore trashed items first if you need them, and recreate Sends on the new instance.",
   "txt_backup_sends_not_included_warning": "Backups do not include Sends, and restoring a backup removes existing Sends. Sends do not migrate; recreate them after a restore.",

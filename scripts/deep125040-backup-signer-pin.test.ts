@@ -144,15 +144,17 @@ test('signer reset pinning only the previous signer: precheck and build refuse',
   assert.equal(recovered.signerKeyId, reset.keyId);
 });
 
-test('pins exist but no signer yet: precheck refuses without creating one', async (ctx) => {
+test('pins exist but no signer yet: precheck passes, signing gate refuses', async (ctx) => {
   const { sqlite, env } = await fixture(ctx);
   await buildBackupArchive(env, new Date(), { includeAttachments: false });
   await pinCurrentSigner(env);
   sqlite.prepare('DELETE FROM backup_signer_key').run();
 
+  // No deadlock: the precheck must not refuse the very backup
+  // that would create the signer; the in-signing gate below is
+  // the refusal, naming the key to pin / the reset escape.
   const precheck = await backupSignerPinPrecheckError(env);
-  assert.match(precheck || '', /pin both signer legs/);
-  assert.match(precheck || '', /run a backup once to create the signer keys/);
+  assert.equal(precheck, null);
   // Read-only: still no signer row after the precheck.
   const rows = sqlite.prepare('SELECT COUNT(*) AS n FROM backup_signer_key').get() as { n: number };
   assert.equal(Number(rows.n), 0);

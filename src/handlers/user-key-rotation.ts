@@ -128,6 +128,18 @@ export async function handleRotateUserKey(
     return errorResponse(
       'Account signatures must be rewrapped under the new user key and resubmitted', 400);
   }
+  // Master password FIRST, before the full payload parse and the
+  // id-set queries: a wrong-password request must not make the
+  // server JSON-parse up to 20k rows (4 MiB fields) or scan four
+  // id sets — that CPU is the free-plan budget. The single-use
+  // step-up proof still runs only after the id-set/revision
+  // precheck below, so a stale snapshot never burns a TOTP code.
+  const masterPasswordHash = boundedString(body.masterPasswordHash, 4096);
+  const auth = new AuthService(env);
+  const passwordValid = !!masterPasswordHash
+    && await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
+  if (!passwordValid) return errorResponse('Invalid password', 400);
+
   const ciphers = parseRows<RotatedCipher>(body.ciphers, (row) => {
     const id = boundedString(row.id, 128);
     const data = boundedString(row.data);
@@ -168,7 +180,7 @@ export async function handleRotateUserKey(
   }
 
   // closeout P0-1: the id-set / revision precheck runs BEFORE the
-  // password and step-up proof are consumed — a stale snapshot is a
+  // step-up proof is consumed — a stale snapshot is a
   // plain 409 the client retries after sync, and must not burn the
   // single-use TOTP/recovery code. This is the authenticated
   // owner's own vault, so the mismatch reveals nothing they cannot
@@ -198,11 +210,6 @@ export async function handleRotateUserKey(
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  const masterPasswordHash = boundedString(body.masterPasswordHash, 4096);
-  const auth = new AuthService(env);
-  const passwordValid = !!masterPasswordHash
-    && await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
-  if (!passwordValid) return errorResponse('Invalid password', 400);
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
     return attachRotatedRecoveryCode(
       errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
@@ -357,29 +364,50 @@ export async function handleRotationSnapshot(
   request: Request, env: Env, userId: string,
 ): Promise<Response> {
   void request;
-  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
-  const user = await storage.getUserById(userId);
-  if (!user) return errorResponse('User not found', 404);
   const db = primaryConsistentDb(env.DB);
-  const [ciphers, folders, sends, attachments, revision] = await Promise.all([
-    db.prepare('SELECT id, name, notes, data, key FROM ciphers WHERE user_id = ?')
-      .bind(userId).all(),
-    db.prepare('SELECT id, name FROM folders WHERE user_id = ?').bind(userId).all(),
-    db.prepare('SELECT id, name, notes, data, key FROM sends WHERE user_id = ?')
-      .bind(userId).all(),
+  // ONE D1 batch for the whole snapshot (rows + revision + the
+  // user row's private key/signatures): five parallel queries
+  // could tear across a concurrent edit, handing the client a
+  // revision that matches the commit guard while a row body came
+  // from the other side of the edit — the transform would then
+  // overwrite the newer edit with a rewrap of the stale body.
+  // The revision-row ensure insert rides first, as in sync, so a
+  // missing row cannot pair an invented stamp with the body.
+  const results = await db.batch([
+    db.prepare(
+      'INSERT INTO user_revisions(user_id, revision_date) ' +
+      'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM users WHERE id = ?) ' +
+      'ON CONFLICT(user_id) DO NOTHING'
+    ).bind(userId, new Date().toISOString(), userId),
+    db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
+    db.prepare('SELECT private_key, account_signatures FROM users WHERE id = ?').bind(userId),
+    db.prepare('SELECT id, name, notes, data, key FROM ciphers WHERE user_id = ?').bind(userId),
+    db.prepare('SELECT id, name FROM folders WHERE user_id = ?').bind(userId),
+    db.prepare('SELECT id, name, notes, data, key FROM sends WHERE user_id = ?').bind(userId),
     db.prepare(`SELECT a.id AS id, a.cipher_id AS cipherId,
                   a.file_name AS fileName, a.key AS key
                 FROM attachments a JOIN ciphers c ON c.id = a.cipher_id
-                WHERE c.user_id = ?`).bind(userId).all(),
-    storage.getRevisionDate(userId),
+                WHERE c.user_id = ?`).bind(userId),
   ]);
+  const userRow = results[2]?.results?.[0] as
+    { private_key?: string | null; account_signatures?: string | null } | undefined;
+  if (!userRow) return errorResponse('User not found', 404);
+  const storedRevision = (results[1]?.results?.[0] as
+    { revision_date?: string } | undefined)?.revision_date;
+  let accountSignatures: unknown = null;
+  if (typeof userRow.account_signatures === 'string' && userRow.account_signatures) {
+    try {
+      accountSignatures = readAccountSignatures(JSON.parse(userRow.account_signatures));
+    } catch { accountSignatures = null; }
+  }
   return jsonResponse({
-    revision,
-    ciphers: ciphers.results || [],
-    folders: folders.results || [],
-    sends: sends.results || [],
-    attachments: attachments.results || [],
-    encryptedPrivateKey: user.privateKey,
-    accountSignatures: user.accountSignatures,
+    revision: typeof storedRevision === 'string' && storedRevision
+      ? storedRevision : '1970-01-01T00:00:00.000Z',
+    ciphers: results[3]?.results || [],
+    folders: results[4]?.results || [],
+    sends: results[5]?.results || [],
+    attachments: results[6]?.results || [],
+    encryptedPrivateKey: userRow.private_key ?? null,
+    accountSignatures,
   });
 }

@@ -46,7 +46,7 @@ function makeDb(sqlite: DatabaseSync): any {
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
     run: async () => {
-      if (/RETURNING/i.test(sql)) {
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
         const results = sqlite.prepare(sql).all(...values);
         return { success: true, meta: { changes: results.length }, results };
       }

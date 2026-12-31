@@ -2077,27 +2077,93 @@ export async function addTrustedBackupSignerKey(
   keyId: string,
   publicKey: string
 ): Promise<void> {
-  const { fingerprint, normalizedPublicKey } =
-    await validateTrustedBackupSignerPin(keyId, publicKey);
+  await addTrustedBackupSignerKeys(env, [{ keyId, publicKey }]);
+}
+
+/**
+ * Pin one or both signer legs atomically: every leg is validated
+ * and MACed first, then the trust-anchor state rows and pin rows
+ * land in ONE D1 batch. The sequential form could commit the
+ * ML-DSA leg and fail on the SLH leg, leaving a single-leg pin set
+ * that reads as dual coverage while dual archives fail restore.
+ * Pin inserts are guarded on their state row (epoch+subject), so a
+ * lost state CAS race writes no pin for that leg; the changes
+ * check then rolls back any leg this call did write.
+ */
+export async function addTrustedBackupSignerKeys(
+  env: Env,
+  legs: Array<{ keyId: string; publicKey: string }>
+): Promise<void> {
+  if (!legs.length) return;
+  const prepared: Array<{
+    fingerprint: string; normalizedPublicKey: string;
+    createdAt: string; epoch: number; mac: string;
+    stateKey: string; stateMac: string;
+  }> = [];
   await ensureTrustedSignerKeysTable(env);
-  const existingPin = await env.DB.prepare(
-    `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
-  ).bind(fingerprint).first<{ epoch: number }>();
-  const epoch = await nextTrustAnchorEpoch(
-    env, trustAnchorStatePinKey(fingerprint), Number(existingPin?.epoch) || 0);
-  const createdAt = new Date().toISOString();
-  const mac = await trustedSignerPinMac(env, fingerprint, normalizedPublicKey, createdAt, epoch);
-  if (!mac) {
-    throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate signer pins');
+  await ensureTrustAnchorStateTable(env);
+  for (const leg of legs) {
+    const { fingerprint, normalizedPublicKey } =
+      await validateTrustedBackupSignerPin(leg.keyId, leg.publicKey);
+    const existingPin = await env.DB.prepare(
+      `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
+    ).bind(fingerprint).first<{ epoch: number }>();
+    const stateKey = trustAnchorStatePinKey(fingerprint);
+    const epoch = await nextTrustAnchorEpoch(
+      env, stateKey, Number(existingPin?.epoch) || 0);
+    const createdAt = new Date().toISOString();
+    const mac = await trustedSignerPinMac(env, fingerprint, normalizedPublicKey, createdAt, epoch);
+    if (!mac) {
+      throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate signer pins');
+    }
+    const stateMac = await trustAnchorMac(
+      env, 'bitkey.trust-anchor-state.v1', [stateKey, String(epoch), fingerprint]);
+    if (!stateMac) {
+      throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate backup trust anchors');
+    }
+    prepared.push({
+      fingerprint, normalizedPublicKey, createdAt, epoch, mac, stateKey, stateMac,
+    });
   }
-  await writeTrustAnchorState(env, trustAnchorStatePinKey(fingerprint), epoch, fingerprint);
-  // Upsert: re-pinning the same key rewrites a legacy/unauthenticated
-  // row with a MAC instead of failing on the primary key.
-  await env.DB.prepare(
-    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at, mac, epoch) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(key_id) DO UPDATE SET public_key = excluded.public_key,
-       created_at = excluded.created_at, mac = excluded.mac, epoch = excluded.epoch`
-  ).bind(fingerprint, normalizedPublicKey, createdAt, mac, epoch).run();
+  const statements: D1PreparedStatement[] = [];
+  for (const leg of prepared) {
+    statements.push(env.DB.prepare(
+      `INSERT INTO ${BACKUP_TRUST_ANCHOR_STATE_TABLE} (state_key, epoch, subject, mac) VALUES (?, ?, ?, ?)
+       ON CONFLICT(state_key) DO UPDATE SET epoch = excluded.epoch,
+         subject = excluded.subject, mac = excluded.mac
+       WHERE ${BACKUP_TRUST_ANCHOR_STATE_TABLE}.epoch < excluded.epoch
+          OR (${BACKUP_TRUST_ANCHOR_STATE_TABLE}.epoch = excluded.epoch
+              AND ${BACKUP_TRUST_ANCHOR_STATE_TABLE}.subject = excluded.subject)`
+    ).bind(leg.stateKey, leg.epoch, leg.fingerprint, leg.stateMac));
+  }
+  for (const leg of prepared) {
+    // Upsert: re-pinning the same key rewrites a legacy/
+    // unauthenticated row with a MAC instead of failing on the
+    // primary key. Guarded on the state row this batch wrote.
+    statements.push(env.DB.prepare(
+      `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at, mac, epoch)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM ${BACKUP_TRUST_ANCHOR_STATE_TABLE}
+                     WHERE state_key = ? AND epoch = ? AND subject = ?)
+       ON CONFLICT(key_id) DO UPDATE SET public_key = excluded.public_key,
+         created_at = excluded.created_at, mac = excluded.mac, epoch = excluded.epoch`
+    ).bind(leg.fingerprint, leg.normalizedPublicKey, leg.createdAt, leg.mac, leg.epoch,
+      leg.stateKey, leg.epoch, leg.fingerprint));
+  }
+  const results = await env.DB.batch(statements);
+  const pinResults = results.slice(prepared.length);
+  if (pinResults.some((result) => Number(result.meta?.changes ?? 0) === 0)) {
+    // A leg lost its state CAS race: remove the pin rows this call
+    // wrote (matched on epoch+MAC, so a concurrent winner's row is
+    // untouched) rather than leaving a partial leg set pinned.
+    for (const leg of prepared) {
+      await env.DB.prepare(
+        `DELETE FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE}
+         WHERE key_id = ? AND epoch = ? AND mac = ?`
+      ).bind(leg.fingerprint, leg.epoch, leg.mac).run().catch(() => null);
+    }
+    throw new Error('Backup trust anchor changed concurrently; retry the operation');
+  }
 }
 
 export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
@@ -2300,7 +2366,7 @@ async function trustedKeyBytes(
 export async function assertPlaintextRestoreSignature(
   env: Env,
   files: Record<string, Uint8Array>
-): Promise<void> {
+): Promise<string | null> {
   const signatureBytes = files['signature.json'];
   if (!signatureBytes) {
     throw new Error('Backup archive is not signed; signed archives are required');
@@ -2332,7 +2398,7 @@ export async function assertPlaintextRestoreSignature(
     if (!name.startsWith('attachments/')) continue;
     attachmentEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
   }
-  await verifyPlaintextSignatureFromHashes(env, {
+  return verifyPlaintextSignatureFromHashes(env, {
     signature,
     manifestBytes,
     dbJsonHash: await sha256Hex(dbBytes),
@@ -2359,7 +2425,7 @@ export async function verifyPlaintextSignatureFromHashes(
     attachmentEntries: Array<{ name: string; sha256Hex: string }>;
     attachmentSizes: Record<string, number>;
   }
-): Promise<void> {
+): Promise<string | null> {
   const { signature, manifestBytes, attachmentEntries } = input;
   const schemeKind = backupSignatureSchemeKind(signature);
   if (!schemeKind) {
@@ -2494,6 +2560,25 @@ export async function verifyPlaintextSignatureFromHashes(
     keyId: row.keyId,
     publicKey: row.publicKey,
   }));
+  // Legacy single-signature archive while a dual (SLH) pin exists:
+  // it still verifies under the pinned ML leg (old backups must
+  // stay restorable), but say so explicitly — the archive carries
+  // no second-leg protection the admin pinned for.
+  const singleSignatureWarning = async (): Promise<string | null> => {
+    if (schemeKind !== 'v4') return null;
+    for (const pin of pinnedKeys) {
+      try {
+        if (base64UrlToBytes(pin.publicKey).byteLength
+            === BACKUP_SLH_PARAMS.publicKeyBytes) {
+          return 'This is a legacy single-signature (v4) archive, but a '
+            + 'dual-signature SLH-DSA signer leg is pinned: it verifies '
+            + 'under the pinned ML-DSA leg only and carries no '
+            + 'second-leg signature protection.';
+        }
+      } catch { /* unparseable pin cannot be an SLH leg */ }
+    }
+    return null;
+  };
   if (pinnedKeys.length) {
     // Pinned keys are the admin-held offline trust anchor. Legacy v4:
     // any one pinned ML-DSA key. Dual v5: BOTH legs must verify
@@ -2502,7 +2587,7 @@ export async function verifyPlaintextSignatureFromHashes(
     if (!await verifyLegs(pinnedKeys, pinnedKeys)) {
       throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
     }
-    return;
+    return singleSignatureWarning();
   }
   const ownSigner = await readExistingSignerPublicKey(env);
   const ownSlhSigner = schemeKind === 'v5' ? await readExistingSlhSignerPublicKey(env) : null;
@@ -2512,6 +2597,7 @@ export async function verifyPlaintextSignatureFromHashes(
   if (!await verifyLegs([ownSigner], ownSlhSigner ? [ownSlhSigner] : [])) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
+  return null;
 }
 
 /**
@@ -2530,8 +2616,35 @@ export async function verifyPlaintextSignatureFromHashes(
 export async function verifyBackupArchiveManifestSignature(
   env: Env,
   manifestBytes: Uint8Array,
-  signatureBytes: Uint8Array
+  signatureBytes: Uint8Array,
+  options: {
+    inlineAttachmentEntries?: Array<{ name: string; sha256Hex: string }>;
+  } = {}
 ): Promise<{ exportedAt: string; signerKeyId: string } | null> {
+  const detailed = await verifyBackupArchiveManifestSignatureDetailed(
+    env, manifestBytes, signatureBytes, options);
+  return detailed.verified;
+}
+
+/**
+ * Detailed form: `authFailure` distinguishes "well-formed archive
+ * whose signature no currently-trusted key verifies" (pin/signer
+ * not yet configured or rotated — registering it becomes possible
+ * the moment the admin pins the key) from structural forgery/
+ * corruption. The registry rebuild negative-caches auth failures
+ * only briefly; structural failures keep the long backoff.
+ */
+export async function verifyBackupArchiveManifestSignatureDetailed(
+  env: Env,
+  manifestBytes: Uint8Array,
+  signatureBytes: Uint8Array,
+  options: {
+    inlineAttachmentEntries?: Array<{ name: string; sha256Hex: string }>;
+  } = {}
+): Promise<{
+  verified: { exportedAt: string; signerKeyId: string } | null;
+  authFailure: boolean;
+}> {
   let signature: BackupSignature;
   let manifest: {
     attachmentStorage?: unknown;
@@ -2541,29 +2654,29 @@ export async function verifyBackupArchiveManifestSignature(
     signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
     manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as typeof manifest;
   } catch {
-    return null;
+    return { verified: null, authFailure: false };
   }
   try {
     assertManifestAttachmentBlobsShape(manifest);
   } catch {
-    return null;
+    return { verified: null, authFailure: false };
   }
   const schemeKind = backupSignatureSchemeKind(signature);
-  if (!schemeKind) return null;
+  if (!schemeKind) return { verified: null, authFailure: false };
   const signerKeyId = String(signature.signerKeyId || '').trim();
   const signatureValue = String(signature.signature || '').trim();
   const signedFields = signature.signedFields;
-  if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signatureValue || !signedFields) return null;
-  if (String(signedFields.signerKeyId ?? '') !== signerKeyId) return null;
+  if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signatureValue || !signedFields) return { verified: null, authFailure: false };
+  if (String(signedFields.signerKeyId ?? '') !== signerKeyId) return { verified: null, authFailure: false };
   // deep11040: mirror the recovery CLI's assertSignedFieldsShape
   // tolerant shape check — a non-empty signed keyId must be hex64
   // and a non-empty signed exportedAt must be ISO-Z; empty values
   // pass (older archives may omit them).
   const signedKeyId = String(signedFields.keyId ?? '');
-  if (signedKeyId && !/^[0-9a-f]{64}$/i.test(signedKeyId)) return null;
+  if (signedKeyId && !/^[0-9a-f]{64}$/i.test(signedKeyId)) return { verified: null, authFailure: false };
   const signedExportedAt = String(signedFields.exportedAt ?? '');
-  if (signedExportedAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(signedExportedAt)) return null;
-  if (String(signedFields.archiveManifestHash ?? '') !== await sha256Hex(manifestBytes)) return null;
+  if (signedExportedAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(signedExportedAt)) return { verified: null, authFailure: false };
+  if (String(signedFields.archiveManifestHash ?? '') !== await sha256Hex(manifestBytes)) return { verified: null, authFailure: false };
   const manifestEntries: Array<{ name: string; sha256Hex: string }> = [];
   for (const blob of manifest.attachmentBlobs || []) {
     const blobName = String(blob?.blobName || '').trim();
@@ -2576,9 +2689,18 @@ export async function verifyBackupArchiveManifestSignature(
     await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(manifestEntries))),
     await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
   ];
-  if (!attachmentsHashCandidates.includes(String(signedFields.attachmentsHash ?? ''))) return null;
+  // Legacy inline archives signed attachmentsHash over the inline
+  // attachments/* entries themselves (no external manifest list).
+  // Without this third candidate they could never re-register and
+  // were negative-cached forever; the caller supplies the entries
+  // from a capped unzip of the archive it already downloaded.
+  if (options.inlineAttachmentEntries?.length) {
+    attachmentsHashCandidates.push(await sha256Hex(new TextEncoder().encode(
+      buildAttachmentsDigestInput(options.inlineAttachmentEntries))));
+  }
+  if (!attachmentsHashCandidates.includes(String(signedFields.attachmentsHash ?? ''))) return { verified: null, authFailure: false };
   const exportedAt = String(signedFields.exportedAt ?? '');
-  if (!Number.isFinite(Date.parse(exportedAt))) return null;
+  if (!Number.isFinite(Date.parse(exportedAt))) return { verified: null, authFailure: false };
 
   const pinnedKeys = (await listTrustedBackupSignerKeys(env).catch(() => []))
     .map((row) => ({ keyId: row.keyId, publicKey: row.publicKey }));
@@ -2598,7 +2720,7 @@ export async function verifyBackupArchiveManifestSignature(
       break;
     }
   }
-  if (!mlOk) return null;
+  if (!mlOk) return { verified: null, authFailure: true };
   if (schemeKind === 'v5') {
     const second = signature.secondSignature!;
     let slhOk = false;
@@ -2610,9 +2732,9 @@ export async function verifyBackupArchiveManifestSignature(
         break;
       }
     }
-    if (!slhOk) return null;
+    if (!slhOk) return { verified: null, authFailure: true };
   }
-  return { exportedAt, signerKeyId };
+  return { verified: { exportedAt, signerKeyId }, authFailure: false };
 }
 
 /**

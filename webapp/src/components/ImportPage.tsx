@@ -51,12 +51,12 @@ export interface ImportAttachmentFile {
 interface ImportPageProps {
   onImport: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onImportEncryptedRaw: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   accountKeys?: { encB64: string; macB64: string } | null;
@@ -1041,6 +1041,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           folderMode: options.folderMode,
           targetFolderId: options.folderMode === 'target' ? options.targetFolderId || null : null,
           idempotencyKey: chunks.length > 1 ? `${baseKey}:${chunkIndex}` : baseKey,
+          importBaseKey: baseKey,
+          folderSourceIndexes: chunk.folderIndexes,
         },
         chunkAttachments
       );

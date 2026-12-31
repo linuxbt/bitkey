@@ -278,13 +278,13 @@ test('E8: guides list the three optional variables and the count accounting', ()
     assert.match(en, new RegExp(`\\| \`${name}\` \\| Optional:`), name);
   }
   assert.match(en, /required set is five variables/);
-  assert.match(en, /Remote backups add three more/);
+  assert.match(en, /Remote backups add two more/);
   const zh = read('Bitkey-新手部署教程.md');
   for (const name of ['HIDE_WEB_VAULT', 'DISABLE_ICON_DOWNLOAD', 'ENABLE_PUSH_RELAY']) {
     assert.match(zh, new RegExp(name), name);
   }
   const example = read('.dev.vars.example');
   assert.match(example, /without remote\s*\n# backups, production needs five variables/);
-  assert.match(example, /Remote backups add three more/);
+  assert.match(example, /Remote backups add two more/);
   assert.match(example, /leftover placeholder value\s*\n# fails the whole site closed/);
 });

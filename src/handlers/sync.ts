@@ -4,7 +4,6 @@ import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, sanitizeResponseDate, shouldPreserveRepairableCipherUris } from './ciphers';
 import { normalizeRevisionDate } from '../services/storage-revision-repo';
-import { mapUserRow, USER_SELECT_COLUMNS } from '../services/storage-user-repo';
 import { isSendDeletionDue, isSendSyncCompatible, sendToResponse } from './sends';
 import {
   buildUserDecryptionCompat,
@@ -56,44 +55,18 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
 
   // deep2160: revision/passkeys and the vault payload come from
   // ONE D1 batch snapshot, so the revision stamp can never
-  // describe a different write generation than the body.
-  // deep31440: the profile row is re-read in a batch with the
-  // revision row right after the snapshot and status re-checked:
-  // the router's user copy can predate a disable/key rotation that
-  // landed before the snapshot. If the revision or the profile
-  // identity fields moved during the snapshot, retry once so
-  // profile and body describe the same generation.
-  const db = primaryConsistentDb(env.DB);
-  let vaultData = await storage.getSyncSnapshot(userId, { excludeSends, excludeDomains });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const snapshotUser = (vaultData as { user?: User }).user;
-    if (snapshotUser && snapshotUser.id === userId) {
-      user = snapshotUser;
-      break;
-    }
-    if (typeof db.batch !== 'function' || typeof db.prepare !== 'function') break;
-    const [userResult, revisionResult] = await db.batch([
-      db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`).bind(userId),
-      db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
-    ]);
-    const userRow = userResult?.results?.[0];
-    if (!userRow) return errorResponse('User not found', 404);
-    const freshUser = await mapUserRow(userRow, env.ACCOUNT_ENCRYPTION_KEY);
-    if (freshUser.status !== 'active') {
-      return errorResponse('Account is disabled', 403);
-    }
-    const profileMoved = freshUser.securityStamp !== user.securityStamp
-      || freshUser.key !== user.key
-      || freshUser.privateKey !== user.privateKey
-      || freshUser.email !== user.email
-      || freshUser.name !== user.name
-      || (freshUser.totpSecret ?? null) !== (user.totpSecret ?? null);
-    const storedRevision = (revisionResult?.results?.[0] as { revision_date?: string } | undefined)?.revision_date;
-    const revisionMoved = typeof storedRevision === 'string'
-      && storedRevision !== vaultData.revisionDate;
-    user = freshUser;
-    if ((!profileMoved && !revisionMoved) || attempt === 1) break;
-    vaultData = await storage.getSyncSnapshot(userId, { excludeSends, excludeDomains });
+  // describe a different write generation than the body. The
+  // profile row rides the same batch (getSyncSnapshot), so a
+  // disable/key rotation landing before the snapshot is reflected
+  // in BOTH profile and body — no second profile/revision batch
+  // and no retry loop pairing generations.
+  const vaultData = await storage.getSyncSnapshot(userId, { excludeSends, excludeDomains });
+  if (!vaultData.user || vaultData.user.id !== userId) {
+    return errorResponse('User not found', 404);
+  }
+  user = vaultData.user;
+  if (user.status !== 'active') {
+    return errorResponse('Account is disabled', 403);
   }
   const revisionDate = normalizeRevisionDate(vaultData.revisionDate);
   const { allPasskeys } = vaultData;

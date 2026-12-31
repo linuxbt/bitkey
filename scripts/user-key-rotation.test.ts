@@ -18,7 +18,7 @@ async function fixture(ctx: test.TestContext) {
     bind: (...args: any[]) => prepare(sql, args),
     run: async () => {
       const before = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
-      if (/RETURNING/i.test(sql)) {
+      if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
         const results = sqlite.prepare(sql).all(...values);
         const after = Number((sqlite.prepare('SELECT total_changes() AS n').get() as any).n);
         return { success: true, meta: { changes: after - before }, results };

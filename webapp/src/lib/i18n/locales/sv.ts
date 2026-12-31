@@ -1572,6 +1572,7 @@ Object.assign(sv, { "txt_password_security_show_all": "Visa alla", "txt_password
   "txt_backup_signer_key_export_no_slh": "Denna export har ännu inget SLH-DSA-ben. Kör först en dubbelsignerad säkerhetskopia och exportera sedan igen så att offlinefilen bär båda signaturbenen.",
   "txt_backup_signer_key_unpin_confirm": "Ta bort den fästa signaturnyckeln {keyId}?",
   "txt_backup_signer_key_unpin_last": "Detta är det sista fästa benet: återställningar kommer åter att lita på den här instansens egen signaturnyckel.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Att ta bort {leg}-nyckeln lämnar bara en fäst nyckel: dubbelsignerade säkerhetskopior kan inte återställas förrän båda nycklarna fästs igen.",
   "txt_backup_signer_key_leg_unknown": "Okänt ben",
   "txt_export_sends_trash_warning": "Exporter innehåller varken Sends eller objekt i papperskorgen, så de migrerar inte med den här filen. Återställ papperskorgsobjekt först om du behöver dem och skapa Sends på nytt i den nya instansen.",
   "txt_backup_sends_not_included_warning": "Säkerhetskopior innehåller inte Sends, och att återställa en säkerhetskopia tar bort befintliga Sends. Sends migrerar inte; skapa dem på nytt efter en återställning.",

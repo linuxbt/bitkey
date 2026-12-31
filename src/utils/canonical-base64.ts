@@ -6,10 +6,20 @@
 // producers always emit the canonical form. Reads are never
 // re-judged with these helpers: stored values stay readable.
 
-const STANDARD_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const URL_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+// Lookup tables (char code -> sextet, -1 = not in alphabet) so the
+// per-character scan is O(1) table reads instead of alphabet.includes
+// (O(64) per char) plus slice/includes rescans — canonical checks run
+// over every encrypted field of an import chunk on the free-plan CPU
+// budget.
+function sextetTable(alphabet: string): Int8Array {
+  const table = new Int8Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i += 1) table[alphabet.charCodeAt(i)] = i;
+  return table;
+}
+const STANDARD_SEXTETS = sextetTable(
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
+const URL_SEXTETS = sextetTable(
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_');
 
 /**
  * One base64 segment in canonical form. Accepts the padded standard
@@ -24,16 +34,27 @@ export function isCanonicalBase64Segment(value: unknown): value is string {
   let pad = 0;
   while (pad < value.length && value[value.length - 1 - pad] === '=') pad += 1;
   if (pad > 2) return false;
-  const data = pad ? value.slice(0, -pad) : value;
-  if (!data || data.includes('=')) return false;
-  const hasStandard = /[+/]/.test(data);
-  const hasUrl = /[-_]/.test(data);
-  if (hasStandard && hasUrl) return false;
-  const alphabet = hasUrl ? URL_ALPHABET : STANDARD_ALPHABET;
-  for (const char of data) {
-    if (!alphabet.includes(char)) return false;
+  const dataLength = value.length - pad;
+  if (dataLength <= 0) return false;
+  // One pass: '=' inside the data region, mixed alphabets and
+  // non-alphabet characters all reject. '+'/'/' exist only in the
+  // standard table, '-'/'_' only in the url table, so a character
+  // valid in exactly one table also records which alphabet is in use.
+  let hasStandard = false;
+  let hasUrl = false;
+  let lastSextet = -1;
+  for (let i = 0; i < dataLength; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 128) return false;
+    const standard = STANDARD_SEXTETS[code];
+    const url = URL_SEXTETS[code];
+    if (standard < 0 && url < 0) return false;
+    if (url < 0) hasStandard = true;
+    if (standard < 0) hasUrl = true;
+    if (hasStandard && hasUrl) return false;
+    lastSextet = hasUrl ? url : standard;
   }
-  const remainder = data.length % 4;
+  const remainder = dataLength % 4;
   if (remainder === 1) return false;
   if (pad > 0) {
     // Padded form: total length is a multiple of 4 and the pad count
@@ -44,9 +65,8 @@ export function isCanonicalBase64Segment(value: unknown): value is string {
     if (remainder === 0) return false;
   }
   // Trailing bits of the last data character must be zero.
-  const last = alphabet.indexOf(data[data.length - 1]);
-  if (remainder === 2 && last % 16 !== 0) return false;
-  if (remainder === 3 && last % 4 !== 0) return false;
+  if (remainder === 2 && lastSextet % 16 !== 0) return false;
+  if (remainder === 3 && lastSextet % 4 !== 0) return false;
   return true;
 }
 
@@ -55,9 +75,12 @@ export function isCanonicalBase64Segment(value: unknown): value is string {
  * Bitkey/Bitwarden producer writes for keys and hashes).
  */
 export function isCanonicalBase64(value: unknown): value is string {
+  // '-'/'_' are rejected by the segment scan's alphabet choice only
+  // when mixed with standard chars; a pure url-alphabet value would
+  // pass it, so exclude the url-only characters explicitly.
   return typeof value === 'string'
     && value.length % 4 === 0
-    && !/[-_]/.test(value)
+    && !value.includes('-') && !value.includes('_')
     && isCanonicalBase64Segment(value);
 }
 
@@ -94,9 +117,10 @@ export function isCanonicalEncString(value: unknown): value is string {
  * variants makes one signed token present under several spellings.
  */
 export function isCanonicalBase64UrlSegment(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length > 0
-    && !value.includes('=')
-    && /^[A-Za-z0-9_-]+$/.test(value)
-    && isCanonicalBase64Segment(value);
+  if (typeof value !== 'string' || value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 128 || URL_SEXTETS[code] < 0) return false;
+  }
+  return isCanonicalBase64Segment(value);
 }

@@ -76,12 +76,12 @@ export interface AppMainRoutesProps {
   onThemePreferenceChange: (preference: 'system' | 'light' | 'dark') => void;
   onImport: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onImportEncryptedRaw: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onExport: (request: ExportRequest) => Promise<{ byteLength?: number } | void>;
@@ -115,7 +115,7 @@ export interface AppMainRoutesProps {
   uploadingSendFileName: string;
   sendUploadPercent: number | null;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) => Promise<void>;
-  onRotateUserKey: (currentPassword: string, stepUpCode?: string) => Promise<void>;
+  onRotateUserKey: (currentPassword: string, stepUpCode?: string, onSuccess?: () => void) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;

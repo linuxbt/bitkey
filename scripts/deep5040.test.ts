@@ -131,7 +131,7 @@ test('deep5040: static wiring for the remaining fixes', () => {
   assert.ok(pub.includes('publicTokenPrecheck'));
   assert.ok(pub.includes('verifyWebSocketConnectionToken'));
   const sync = read('src/handlers/sync.ts');
-  assert.ok(sync.includes('profileMoved'));
+  assert.ok(sync.includes('vaultData.user')); // profile rides the snapshot batch
   const sensitive = read('src/services/sensitive-operation.ts');
   assert.ok(sensitive.includes('freshActorAfterProof'));
   for (const file of ['src/handlers/backup.ts', 'src/handlers/domains.ts', 'src/handlers/accounts.ts']) {

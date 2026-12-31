@@ -198,6 +198,7 @@ function mockSyncStorage(ctx: test.TestContext, folderNameBytes: number) {
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'getSyncSnapshot', async () => ({
     revisionDate: '2026-01-01T00:00:00.000Z',
+    user,
     allPasskeys: [],
     ciphers: [],
     folders: folderNameBytes

@@ -1572,6 +1572,7 @@ Object.assign(fi, { "txt_password_security_show_all": "Näytä kaikki", "txt_pas
   "txt_backup_signer_key_export_no_slh": "Tässä viennissä ei ole vielä SLH-DSA-haaraa. Aja ensin kaksoisallekirjoitettu varmuuskopio ja vie sitten uudelleen, jotta offline-tiedosto sisältää molemmat allekirjoitushaarat.",
   "txt_backup_signer_key_unpin_confirm": "Poistetaanko kiinnitetty allekirjoitusavain {keyId}?",
   "txt_backup_signer_key_unpin_last": "Tämä on viimeinen kiinnitetty haara: palautukset luottavat taas tämän instanssin omaan allekirjoitusavaimeen.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "{leg}-avaimen poistaminen jättää vain yhden kiinnitetyn avaimen: kaksoisallekirjoitettuja varmuuskopioita ei voi palauttaa, ennen kuin molemmat avaimet on kiinnitetty uudelleen.",
   "txt_backup_signer_key_leg_unknown": "Tuntematon haara",
   "txt_export_sends_trash_warning": "Vienti ei sisällä Sendsejä eikä roskakorin kohteita, joten ne eivät siirry tämän tiedoston mukana. Palauta roskakorin kohteet ensin, jos tarvitset niitä, ja luo Sendsit uudelleen uudessa instanssissa.",
   "txt_backup_sends_not_included_warning": "Varmuuskopiot eivät sisällä Sendsejä, ja varmuuskopion palauttaminen poistaa olemassa olevat Sendsit. Sendsit eivät siirry; luo ne uudelleen palautuksen jälkeen.",

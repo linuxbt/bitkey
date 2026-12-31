@@ -31,6 +31,13 @@ export interface RotationPayload {
 }
 
 const ENC_STRING = /^(?:7\.[A-Za-z0-9+/=]+|2\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+)$/;
+// Any Bitwarden EncString shape (types 0-7, either alphabet): used
+// only to REFUSE a required field that did not transform. The
+// transform itself still requires the canonical type-7/type-2
+// shapes above (AEAD decides), but a required direct-user-key field
+// stored as type 0/1/3/4/5/6 (legacy RSA/Cose wrappings) must abort
+// the rotation, never sail through byte-identical under the old key.
+const ANY_ENC_STRING = /^[0-7]\.[A-Za-z0-9+/=_-]+(?:\|[A-Za-z0-9+/=_-]+)*$/;
 
 async function transformText(
   value: string | null | undefined,
@@ -38,7 +45,15 @@ async function transformText(
   required = false,
 ): Promise<string | null> {
   if (value == null) return null;
-  if (!ENC_STRING.test(value)) return value;
+  if (!ENC_STRING.test(value)) {
+    if (required && ANY_ENC_STRING.test(value)) {
+      throw new Error(
+        'A vault item without an item key has a field in a legacy '
+        + 'encryption format that cannot be rotated; rotation '
+        + 'aborted, repair or delete that item first');
+    }
+    return value;
+  }
   try {
     const plain = await decryptStr(value, oldKey.enc, oldKey.kid);
     return await encryptStr(plain, newKey.enc, newKey.kid);
@@ -80,11 +95,30 @@ async function transformJsonText(
   return value;
 }
 
+// Scalar columns (name/notes/key) and the attachments table are the
+// authority; buildCipherData strips these copies on every live
+// write, but legacy rows can still embed them in data — including
+// an old-user-key wrapping of the item key and attachments[].key
+// copies. Rotating the columns while leaving the embedded copies
+// would keep old-key wrappings alive inside data forever, so the
+// cipher transform drops the copies outright (the columns and
+// attachment rows carry the rewrapped values).
+const CIPHER_DATA_SCALAR_COPIES = [
+  'key', 'Key', 'name', 'Name', 'notes', 'Notes',
+  'attachments', 'Attachments', 'attachments2', 'Attachments2',
+];
+
 async function transformData(
   data: string, oldKey: XaesKeyParts, newKey: XaesKeyParts,
-  required = false,
+  required = false, stripCipherScalarCopies = false,
 ): Promise<string> {
   const parsed = JSON.parse(data) as unknown;
+  if (stripCipherScalarCopies && parsed && typeof parsed === 'object'
+      && !Array.isArray(parsed)) {
+    for (const field of CIPHER_DATA_SCALAR_COPIES) {
+      delete (parsed as Record<string, unknown>)[field];
+    }
+  }
   return JSON.stringify(await transformJsonText(parsed, oldKey, newKey, required));
 }
 
@@ -112,7 +146,7 @@ export async function buildRotationPayload(input: {
       id: cipher.id,
       name: await transformText(cipher.name, oldKey, newKey, directUserKeyFields),
       notes: await transformText(cipher.notes, oldKey, newKey, directUserKeyFields),
-      data: await transformData(cipher.data, oldKey, newKey, directUserKeyFields),
+      data: await transformData(cipher.data, oldKey, newKey, directUserKeyFields, true),
       key,
     });
   }

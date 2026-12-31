@@ -58,13 +58,17 @@ test('deep120240 batchE: binding descriptions mark backup-only and WebAuthn eith
   const bindings = pkg.cloudflare.bindings;
   for (const key of [
     'BACKUP_SETTINGS_ENCRYPTION_KEY',
-    'BACKUP_ENCRYPTION_KEY',
     'BACKUP_ALLOWED_HOSTS',
   ]) {
     assert.ok(
       bindings[key].description.startsWith('Remote backup only — do not set otherwise.'),
       `${key} must be marked remote-backup-only`);
   }
+  // The inner layer applies to local backups too — never remote-only.
+  assert.ok(
+    bindings.BACKUP_ENCRYPTION_KEY.description.startsWith(
+      'Recommended for any backup (local or remote).'),
+    'BACKUP_ENCRYPTION_KEY must not be marked remote-backup-only');
   assert.ok(
     bindings.WEBAUTHN_RP_ID.description.startsWith('Recommended'),
     'WEBAUTHN_RP_ID is the recommended one');

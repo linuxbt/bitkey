@@ -496,6 +496,56 @@ export function unzipBackupArchiveEntries(
   });
 }
 
+/**
+ * Inline attachments/* entries (name + SHA-256) of an archive, for
+ * the registry rebuild's legacy-inline attachmentsHash candidate.
+ * Same caps as unzipBackupArchiveEntries: duplicate names refused,
+ * entry count and total declared/inflated bytes bounded, only
+ * attachments/* entries inflated.
+ */
+export async function inlineBackupAttachmentEntries(
+  bytes: Uint8Array
+): Promise<Array<{ name: string; sha256Hex: string }>> {
+  const seen = new Set<string>();
+  let entryCount = 0;
+  let totalDeclaredBytes = 0;
+  let totalCompressedBytes = 0;
+  let totalInflatedBytes = 0;
+  const files = unzipSyncCapped(bytes, {
+    filter: (file) => {
+      entryCount += 1;
+      if (entryCount > MAX_BACKUP_ARCHIVE_ENTRY_COUNT) {
+        throw new Error('Backup archive contains too many files');
+      }
+      if (!file.name || file.name.length > 512) {
+        throw new Error('Backup archive contains an invalid file name');
+      }
+      if (seen.has(file.name)) {
+        throw new Error(`Backup archive contains a duplicate file: ${file.name}`);
+      }
+      seen.add(file.name);
+      const { originalSize, compressedSize } = validateZipEntrySizes(file, 'Backup archive');
+      totalDeclaredBytes += originalSize;
+      totalCompressedBytes += compressedSize;
+      if (totalDeclaredBytes > MAX_BACKUP_EXTRACTED_BYTES
+        || totalCompressedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+        throw new Error('Backup archive expands beyond the current restore limit');
+      }
+      if (!file.name.startsWith('attachments/')) return false;
+      totalInflatedBytes += originalSize;
+      if (totalInflatedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+        throw new Error('Backup archive expands beyond the current restore limit');
+      }
+      return true;
+    },
+  });
+  const entries: Array<{ name: string; sha256Hex: string }> = [];
+  for (const [name, entryBytes] of Object.entries(files)) {
+    entries.push({ name, sha256Hex: await sha256Hex(entryBytes) });
+  }
+  return entries;
+}
+
 
 // deep1440: duplicate top-level keys in manifest.json are refused
 // (JSON.parse would silently keep the last), and exportedAt is
@@ -1332,7 +1382,10 @@ export async function backupSignerPinGateError(
     + `(${missing.filter(Boolean).join(', ') || 'not created yet'}) `
     + 'is not pinned: a restore would reject every archive it signs. '
     + 'Export the current signer public keys and pin both signer legs before running a backup'
-    + (wanted.every(Boolean) ? '' : ' (run a backup once to create the signer keys, then export and pin them)');
+    + (wanted.every(Boolean) ? '' : ' (run a backup once to create the signer keys, then export and pin them)')
+    + '. If the signer key cannot be exported (for example after an '
+    + 'ACCOUNT_ENCRYPTION_KEY change), reset the backup signer in the '
+    + 'admin backup settings, then export and pin the new signer legs';
 }
 
 /**
@@ -1343,6 +1396,15 @@ export async function backupSignerPinGateError(
  */
 export async function backupSignerPinPrecheckError(env: Env): Promise<string | null> {
   const existing = await readExistingSignerPublicKey(env);
+  // Same deadlock on the ML leg: no authenticated ML signer yet
+  // (fresh instance with pins pre-configured, or an unauthenticated
+  // signer row after a root-secret change) must not block here —
+  // the precheck error told the admin to run a backup to create
+  // the signer, but the precheck itself refused every backup, so
+  // the signer could never be created. Signing creates/loads it
+  // and the in-signing pin gate reports the exact key to pin (or
+  // the reset escape) with the same refusal, just after step-up.
+  if (!existing) return null;
   const existingSlh = await readExistingSlhSignerPublicKey(env);
   // A not-yet-created SLH leg (first dual backup after upgrade) must
   // not deadlock here: signing creates it and the in-signing pin
@@ -1352,9 +1414,9 @@ export async function backupSignerPinPrecheckError(env: Env): Promise<string | n
   if (!existingSlh) {
     const pins = await listTrustedBackupSignerKeys(env);
     if (!pins.length) return null;
-    return backupSignerPinGateError(env, existing?.keyId || null, existing?.keyId || null);
+    return backupSignerPinGateError(env, existing.keyId, existing.keyId);
   }
-  return backupSignerPinGateError(env, existing?.keyId || null, existingSlh.keyId);
+  return backupSignerPinGateError(env, existing.keyId, existingSlh.keyId);
 }
 
 export async function buildBackupArchive(

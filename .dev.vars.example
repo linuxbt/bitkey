@@ -24,9 +24,10 @@
 # and the SKIP_DEPENDENCY_INSTALL=1 *build* variable (not a runtime
 # variable; listed commented-out at the bottom for completeness) —
 # four remain after
-# registration. Remote backups add three more, all remote-backup
-# only: BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ALLOWED_HOSTS and
-# BACKUP_ENCRYPTION_KEY. The commented optional variables at the
+# registration. Remote backups add two more, both remote-backup
+# only: BACKUP_SETTINGS_ENCRYPTION_KEY and BACKUP_ALLOWED_HOSTS.
+# BACKUP_ENCRYPTION_KEY is the optional inner-layer key for any
+# backup, local or remote. The commented optional variables at the
 # bottom (WEBAUTHN_RP_NAME, HIDE_WEB_VAULT, DISABLE_ICON_DOWNLOAD,
 # ENABLE_PUSH_RELAY, YUBICO_VALIDATION_URLS) are not counted and
 # unset means the default.
@@ -45,7 +46,8 @@ ACCOUNT_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 # fails the whole site closed (500), it is not ignored.
 BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
-# Optional inner backup layer: another independent 32-byte standard-Base64
+# Optional inner backup layer (local or remote backups): another
+# independent 32-byte standard-Base64
 # value. When set, backups are XAES-256-GCM-encrypted under this key inside
 # the outer recovery-key layer, so restore uploads only ciphertext. Leave
 # commented out for single-layer backups.

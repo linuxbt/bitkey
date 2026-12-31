@@ -643,14 +643,14 @@ export class BackupTransferRunner {
         return badRequest('Signature verification payload is invalid');
       }
       try {
-        await verifyPlaintextSignatureFromHashes(this.env, {
+        const warning = await verifyPlaintextSignatureFromHashes(this.env, {
           signature: body.signature as Parameters<typeof verifyPlaintextSignatureFromHashes>[1]['signature'],
           manifestBytes: base64UrlToBytes(body.manifestBase64Url),
           dbJsonHash: body.dbJsonHash,
           attachmentEntries: body.attachmentEntries as Array<{ name: string; sha256Hex: string }>,
           attachmentSizes: body.attachmentSizes as Record<string, number>,
         });
-        return Response.json({ verified: true });
+        return Response.json({ verified: true, warning });
       } catch (error) {
         return Response.json({
           verified: false,

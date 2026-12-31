@@ -22,7 +22,7 @@ interface SettingsPageProps {
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) => Promise<void>;
-  onRotateUserKey: (currentPassword: string, stepUpCode?: string) => Promise<void>;
+  onRotateUserKey: (currentPassword: string, stepUpCode?: string, onSuccess?: () => void) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;
@@ -993,7 +993,16 @@ export default function SettingsPage(props: SettingsPageProps) {
                     setStepUpCode('');
                     void (async () => {
                       try {
-                        await props.onRotateUserKey(currentPassword, snapshotStepUpCode);
+                        await props.onRotateUserKey(currentPassword, snapshotStepUpCode, () => {
+                          // Rotation committed: drop the password/
+                          // step-up fields and approve discarding
+                          // unsaved settings edits, so the forced
+                          // reload is not blocked by beforeunload
+                          // leaving a zombie old-key session.
+                          discardApprovedRef.current = true;
+                          setCurrentPassword('');
+                          setStepUpCode('');
+                        });
                       } catch (error) {
                         props.onNotify?.('error',
                           `${t('txt_rotate_user_key_failed')}${error instanceof Error && error.message ? ` ${error.message}` : ''}`);

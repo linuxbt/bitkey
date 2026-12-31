@@ -8,6 +8,10 @@ const AUTH_REQUEST_EXPIRATION_MS = 15 * 60 * 1000;
 
 export async function pruneExpiredAuthRequests(db: D1Database, nowMs: number = Date.now()): Promise<number> {
   const cutoff = new Date(nowMs - AUTH_REQUEST_EXPIRATION_MS).toISOString();
-  const result = await db.prepare('DELETE FROM auth_requests WHERE creation_date < ?').bind(cutoff).run();
+  const result = await db.prepare(
+    'DELETE FROM auth_requests WHERE creation_date < ? ' +
+    // Non-ISO creation_date never ages out by string compare.
+    "OR creation_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]*'"
+  ).bind(cutoff).run();
   return Number(result.meta.changes ?? 0);
 }

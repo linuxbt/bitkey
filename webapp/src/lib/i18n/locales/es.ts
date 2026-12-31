@@ -1572,6 +1572,7 @@ Object.assign(es, { "txt_password_security_show_all": "Mostrar todo", "txt_passw
   "txt_backup_signer_key_export_no_slh": "Esta exportación aún no tiene pata SLH-DSA. Ejecute primero una copia con doble firma y vuelva a exportar para que el archivo sin conexión lleve ambas patas de firma.",
   "txt_backup_signer_key_unpin_confirm": "¿Quitar la clave de firma fijada {keyId}?",
   "txt_backup_signer_key_unpin_last": "Es la última pata fijada: las restauraciones volverán a confiar en la clave de firma propia de esta instancia.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Quitar la clave {leg} deja una sola clave fijada: las copias con doble firma ya no se podrán restaurar hasta volver a fijar ambas claves.",
   "txt_backup_signer_key_leg_unknown": "Pata desconocida",
   "txt_export_sends_trash_warning": "Las exportaciones no incluyen Sends ni elementos de la papelera, por lo que no migrarán con este archivo. Restaura antes los elementos de la papelera si los necesitas y vuelve a crear los Sends en la nueva instancia.",
   "txt_backup_sends_not_included_warning": "Las copias no incluyen Sends, y restaurar una copia elimina los Sends existentes. Los Sends no migran; vuelve a crearlos después de restaurar.",

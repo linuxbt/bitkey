@@ -419,8 +419,25 @@ export async function runMaintenanceSweep(
     [nowMs - 24 * 60 * 60 * 1000, maxDeletes], deleted, 'totpReplaysExpired');
   await runBoundedDeleteBatches(db,
     'DELETE FROM auth_requests WHERE id IN (' +
-    'SELECT id FROM auth_requests WHERE creation_date < ? LIMIT ?)',
+    'SELECT id FROM auth_requests WHERE creation_date < ? ' +
+    // Non-ISO creation_date can never age out by string compare
+    // (e.g. '9999-...' or garbage sorts after every cutoff): treat
+    // a malformed shape as already expired.
+    "OR creation_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*' " +
+    'LIMIT ?)',
     [new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString(), maxDeletes], deleted, 'authRequestsExpired');
+  // Rotation guard orphans: the guard row's value is the expected
+  // revision ISO at rotation start; the batch deletes its own guard
+  // on success and the handler deletes it on failure, so a guard
+  // older than a day (or a 'consumed' marker, which only ever
+  // exists inside the atomic batch) is crash residue. Prefix +
+  // age bounded, like every other sweep delete.
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM config WHERE key IN (' +
+    "SELECT key FROM config WHERE key LIKE 'user-key-rotation-guard:%' " +
+    "AND (value < ? OR value NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*') LIMIT ?)",
+    [new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(), maxDeletes],
+    deleted, 'rotationGuardsOrphaned');
 
   await cleanupRateLimitTables(db, nowMs, { reconcile: dailyCapsRun });
 

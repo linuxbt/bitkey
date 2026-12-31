@@ -486,6 +486,50 @@ export function readExternalBlobFile(
   return null;
 }
 
+/**
+ * Inflate-time filter caps for both CLI unzip call sites. The
+ * central-directory precheck bounds declared sizes, but the filter
+ * is the last gate before bytes actually inflate: duplicate names
+ * (second manifest/db.enc smuggling), entry count, total and
+ * per-entry declared sizes are all refused here too, so neither
+ * call site can inflate past the caps even if a precheck is
+ * skipped or the directory disagrees with the local headers.
+ * `only` restricts inflation to one entry name (manifest pre-read);
+ * non-matching entries still count toward duplicate/count checks.
+ */
+export function cliBackupUnzipFilter(
+  only?: string,
+): (file: { name: string; originalSize: number }) => boolean {
+  const seen = new Set<string>();
+  let count = 0;
+  let total = 0;
+  return (file) => {
+    if (seen.has(file.name)) {
+      throw new Error(`Backup archive contains a duplicate file name: ${file.name}`);
+    }
+    seen.add(file.name);
+    count += 1;
+    if (count > CLI_MAX_BACKUP_ENTRY_COUNT) {
+      throw new Error('Backup archive contains too many files');
+    }
+    if (file.name === 'db.enc' && file.originalSize > MAX_BACKUP_DB_ENC_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    if (file.name === 'manifest.json' && file.originalSize > CLI_MAX_MANIFEST_BYTES) {
+      throw new Error('Backup archive manifest is too large');
+    }
+    if (file.name === 'signature.json' && file.originalSize > CLI_MAX_SIGNATURE_BYTES) {
+      throw new Error('Backup archive signature is too large');
+    }
+    if (only !== undefined && file.name !== only) return false;
+    total += file.originalSize;
+    if (total > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
+      throw new Error('Backup archive expands beyond the current restore limit');
+    }
+    return true;
+  };
+}
+
 function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   const names = Object.keys(files);
   if (names.length > CLI_MAX_BACKUP_ENTRY_COUNT) {
@@ -926,7 +970,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   // Capped inflate (same helper as the server restore path): an
   // entry whose actual expansion exceeds its declared size aborts
   // instead of running the full inflate on a forged declaration.
-  const files = unzipSyncCapped(options.backupFile);
+  const files = unzipSyncCapped(options.backupFile, { filter: cliBackupUnzipFilter() });
   assertBackupArchiveBounds(files);
   const encryptedDb = files['db.enc'];
   const manifestBytes = files['manifest.json'];
@@ -1097,7 +1141,15 @@ export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
   const minEocdOffset = Math.max(0, zip.byteLength - 22 - 0xffff);
   let eocd = -1;
   for (let offset = zip.byteLength - 22; offset >= minEocdOffset; offset -= 1) {
-    if (view.getUint32(offset, true) === 0x06054b50) { eocd = offset; break; }
+    if (view.getUint32(offset, true) !== 0x06054b50) continue;
+    // Exact-EOF rule, same as shared/zip-capped.ts: the declared
+    // comment length must land exactly on EOF. Without it a forged
+    // EOCD signature inside the real comment (declaring small
+    // bounds) shadows the real central directory in this precheck
+    // while the capped parser reads the real one.
+    if (offset + 22 + view.getUint16(offset + 20, true) !== zip.byteLength) continue;
+    eocd = offset;
+    break;
   }
   if (eocd < 0) throw new Error('Invalid backup archive: ZIP end record not found');
   // deep2400: fflate prefers a ZIP64 end record over the plain one
@@ -1413,7 +1465,7 @@ async function main(): Promise<void> {
       assertZipMagic(backupBytes);
       assertZipCentralDirectoryBounds(backupBytes);
       const sourceFiles = unzipSyncCapped(backupBytes, {
-        filter: (file) => file.name === 'manifest.json',
+        filter: cliBackupUnzipFilter('manifest.json'),
       });
       const declared = sourceFiles['manifest.json']
         ? parseArchiveManifest(sourceFiles['manifest.json']).attachmentBlobs || []

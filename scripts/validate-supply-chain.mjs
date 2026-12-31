@@ -1060,6 +1060,9 @@ const SCANNER_SUPPRESSION_CONFIG_NAMES = new Set([
   '.gitleaks.toml', '.gitleaksignore', '.semgrepignore',
   'osv-scanner.toml', 'zizmor.yml', 'zizmor.yaml',
   'actionlint.yaml', 'actionlint.yml',
+  // A CodeQL config file can exclude paths/queries just as
+  // silently; the reviewed registry is codeql-exclusions.yml.
+  'codeql-config.yml', 'codeql-config.yaml',
 ]);
 const NESTED_GITIGNORE_ALLOWLIST = new Set(['.codegraph/.gitignore']);
 export function forbiddenSurfaceProblems(relativePaths) {
@@ -1156,6 +1159,9 @@ function rejectUnregisteredSuppressions() {
   // or scanned as sinks.
   const CODE_EXTENSIONS = new Set([
     '.ts', '.tsx', '.js', '.mjs', '.cjs', '.yml', '.yaml',
+    // Directive comments are just as effective in markup/styles/
+    // SQL/migrations and the remaining JS/TS spellings.
+    '.html', '.css', '.svg', '.sql', '.mts', '.cts', '.jsx',
   ]);
   const SKIP_ROOT_DIRS = new Set(['node_modules', 'dist', '.git', '.wrangler']);
   const entries = [];

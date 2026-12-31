@@ -13,8 +13,10 @@ function stripTrailingEquals(value: string): string {
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let text = '';
-  for (let index = 0; index < bytes.length; index += 1) {
-    text += String.fromCharCode(bytes[index]);
+  // Chunked fromCharCode: per-byte concatenation is quadratic
+  // on multi-megabyte payloads crossing to base64.
+  for (let index = 0; index < bytes.length; index += 32768) {
+    text += String.fromCharCode(...bytes.subarray(index, index + 32768));
   }
   return stripTrailingEquals(btoa(text).replace(/\+/g, '-').replace(/\//g, '_'));
 }

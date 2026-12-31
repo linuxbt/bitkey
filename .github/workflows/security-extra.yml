@@ -350,8 +350,13 @@ jobs:
                   # deep122640 F6 + closeout P1-10: only a standing
                   # suppression skips the gate — status absent
                   # (defaults to accepted) or "accepted" only.
-                  if any(isinstance(s, dict) and s.get("status") in (None, "accepted")
-                         for s in result.get("suppressions") or []):
+                  # ALL suppressions must stand (at least one):
+                  # one accepted + one rejected/underReview means
+                  # the finding is disputed, not dismissed.
+                  suppressions = result.get("suppressions") or []
+                  if suppressions and all(
+                          isinstance(s, dict) and s.get("status") in (None, "accepted")
+                          for s in suppressions):
                       continue
                   # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
                   rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
@@ -359,6 +364,13 @@ jobs:
                           and 0 <= result["ruleIndex"] < len(rules):
                       rule_id = rules[result["ruleIndex"]].get("id")
                   rule = by_id.get(rule_id, {})
+                  if not rule:
+                      # No rule metadata: the default level is
+                      # unknown, so an error-level rule could hide
+                      # as a warning. Fail closed at any level.
+                      failures.append(
+                          "%s (missing rule metadata)" % (rule_id,))
+                      continue
                   level = result.get("level") or rule.get(
                       "defaultConfiguration", {}).get("level", "warning")
                   if level == "error":
@@ -506,8 +518,13 @@ jobs:
                   # deep122640 F6 + closeout P1-10: only a standing
                   # suppression skips the gate — status absent
                   # (defaults to accepted) or "accepted" only.
-                  if any(isinstance(s, dict) and s.get("status") in (None, "accepted")
-                         for s in result.get("suppressions") or []):
+                  # ALL suppressions must stand (at least one):
+                  # one accepted + one rejected/underReview means
+                  # the finding is disputed, not dismissed.
+                  suppressions = result.get("suppressions") or []
+                  if suppressions and all(
+                          isinstance(s, dict) and s.get("status") in (None, "accepted")
+                          for s in suppressions):
                       continue
                   # deep3240: rule.id/ruleIndex fallback (see CodeQL gate).
                   rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")

@@ -1572,6 +1572,7 @@ Object.assign(it, { "txt_password_security_show_all": "Mostra tutto", "txt_passw
   "txt_backup_signer_key_export_no_slh": "Questa esportazione non ha ancora il ramo SLH-DSA. Esegui prima un backup a doppia firma, poi esporta di nuovo così il file offline contiene entrambi i rami di firma.",
   "txt_backup_signer_key_unpin_confirm": "Rimuovere la chiave di firma fissata {keyId}?",
   "txt_backup_signer_key_unpin_last": "È l'ultimo ramo fissato: i ripristini torneranno a fidarsi della chiave di firma propria di questa istanza.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Rimuovere la chiave {leg} lascia una sola chiave fissata: i backup con doppia firma non potranno più essere ripristinati finché entrambe le chiavi non saranno di nuovo fissate.",
   "txt_backup_signer_key_leg_unknown": "Ramo sconosciuto",
   "txt_export_sends_trash_warning": "Le esportazioni non includono i Sends né gli elementi nel cestino, quindi non migreranno con questo file. Ripristina prima gli elementi del cestino se ti servono e ricrea i Sends sulla nuova istanza.",
   "txt_backup_sends_not_included_warning": "I backup non includono i Sends e il ripristino di un backup rimuove i Sends esistenti. I Sends non migrano; ricreali dopo un ripristino.",

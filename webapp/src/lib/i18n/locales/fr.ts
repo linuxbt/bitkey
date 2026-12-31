@@ -1572,6 +1572,7 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_signer_key_export_no_slh": "Cet export n'a pas encore de jambe SLH-DSA. Lancez d'abord une sauvegarde à double signature, puis exportez à nouveau pour que le fichier hors ligne porte les deux jambes de signature.",
   "txt_backup_signer_key_unpin_confirm": "Retirer la clé de signature épinglée {keyId} ?",
   "txt_backup_signer_key_unpin_last": "C'est la dernière jambe épinglée : les restaurations feront à nouveau confiance à la clé de signature propre de cette instance.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Retirer la clé {leg} ne laisse qu'une seule clé épinglée : les sauvegardes à double signature ne pourront plus être restaurées tant que les deux clés ne sont pas ré-épinglées.",
   "txt_backup_signer_key_leg_unknown": "Jambe inconnue",
   "txt_export_sends_trash_warning": "Les exportations n'incluent ni les Sends ni les éléments de la corbeille ; ils ne migreront pas avec ce fichier. Restaurez d'abord les éléments de la corbeille si vous en avez besoin et recréez les Sends sur la nouvelle instance.",
   "txt_backup_sends_not_included_warning": "Les sauvegardes n'incluent pas les Sends, et restaurer une sauvegarde supprime les Sends existants. Les Sends ne migrent pas ; recréez-les après une restauration.",

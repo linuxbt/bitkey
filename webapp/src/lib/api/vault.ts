@@ -154,7 +154,7 @@ export async function getCipherById(authedFetch: AuthedFetch, cipherId: string):
 
 export interface CiphersImportPayload {
   ciphers: Array<Record<string, unknown>>;
-  folders: Array<{ name: string }>;
+  folders: Array<{ name: string; sourceKey?: string }>;
   folderRelationships: Array<{ key: number; value: number }>;
   // Client-side only: source entries the import parser skipped (empty,
   // unsupported, trashed/archived or malformed). Reported in the import
@@ -192,6 +192,11 @@ export interface CiphersImportPayload {
   // when the same import is retried after a failure, so the server can
   // deduplicate the retry instead of doubling folders and ciphers.
   idempotencyKey?: string;
+  // Sent as the X-Import-Payload-Hmac header, never in the body:
+  // stable HMAC over the plaintext chunk (before re-encryption with
+  // fresh IVs), so the server binds its idempotency seed to the
+  // plaintext instead of the ever-changing wire body.
+  payloadHmac?: string;
 }
 
 export interface ImportedCipherMapEntry {
@@ -251,6 +256,7 @@ export async function importCiphers(
     additionalGroupingCount: _additionalGroupingCount,
     skippedRelationshipCount: _skippedRelationshipCount,
     idempotencyKey,
+    payloadHmac,
     ...wirePayload
   } = payload;
   const resp = await authedFetch(url, {
@@ -258,6 +264,7 @@ export async function importCiphers(
     headers: {
       'Content-Type': 'application/json',
       ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      ...(payloadHmac ? { 'X-Import-Payload-Hmac': payloadHmac } : {}),
     },
     body: JSON.stringify(wirePayload),
   });

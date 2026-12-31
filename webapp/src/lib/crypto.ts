@@ -33,8 +33,12 @@ export function requireWebCrypto(
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
+  // Chunked fromCharCode: per-byte string concatenation is quadratic
+  // on multi-megabyte payloads crossing to base64.
   let s = '';
-  for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += 32768) {
+    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
   return btoa(s);
 }
 
@@ -236,6 +240,12 @@ async function decryptAesCbc(data: Uint8Array, key: Uint8Array, iv: Uint8Array):
 async function hmacSha256(keyBytes: Uint8Array, dataBytes: Uint8Array): Promise<Uint8Array> {
   const key = await getHmacSha256Key(keyBytes);
   return new Uint8Array(await requireWebCrypto().subtle.sign('HMAC', key, toBufferSource(dataBytes)));
+}
+
+/** Hex HMAC-SHA256 of a UTF-8 string (import idempotency binding). */
+export async function hmacSha256Hex(keyBytes: Uint8Array, text: string): Promise<string> {
+  const mac = await hmacSha256(keyBytes, new TextEncoder().encode(text));
+  return Array.from(mac).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {

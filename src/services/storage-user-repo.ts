@@ -243,13 +243,21 @@ export async function upgradePasswordVerifier(
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function setUserKeyId(db: D1Database, userId: string, userKeyId: string): Promise<boolean> {
+export async function setUserKeyId(
+  db: D1Database, userId: string, userKeyId: string, expectedSecurityStamp?: string,
+): Promise<boolean> {
   // First write is session-only (Bitwarden-compatible). saveUser()
   // never touches this column; replacement/clearing go through the
-  // dedicated functions below.
-  const result = await db.prepare(
-    'UPDATE users SET user_key_id = ? WHERE id = ? AND user_key_id IS NULL'
-  ).bind(userKeyId, userId).run();
+  // dedicated functions below. The stamp predicate stops a session
+  // minted before a key rotation (which clears user_key_id) from
+  // resurrecting the OLD key's id into the cleared column.
+  const result = expectedSecurityStamp
+    ? await db.prepare(
+        'UPDATE users SET user_key_id = ? WHERE id = ? AND user_key_id IS NULL AND security_stamp = ?'
+      ).bind(userKeyId, userId, expectedSecurityStamp).run()
+    : await db.prepare(
+        'UPDATE users SET user_key_id = ? WHERE id = ? AND user_key_id IS NULL'
+      ).bind(userKeyId, userId).run();
   return (result.meta.changes ?? 0) > 0;
 }
 

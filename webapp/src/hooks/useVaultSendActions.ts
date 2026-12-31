@@ -17,7 +17,7 @@ import {
   buildPlainBitwardenJsonString,
   encryptZipBytesWithPassword,
 } from '@/lib/export-formats';
-import { base64ToBytes, decryptBwFileData, decryptStr, unwrapXaesKey } from '@/lib/crypto';
+import { base64ToBytes, decryptBwFileData, decryptStr, hmacSha256Hex, unwrapXaesKey } from '@/lib/crypto';
 import { decryptSingleCipher } from '@/lib/decrypt-cipher';
 import { t } from '@/lib/i18n';
 import {
@@ -56,6 +56,7 @@ import {
   unarchiveCipher,
   uploadCipherAttachment,
 } from '@/lib/api/vault';
+import { stableImportStringify } from '@/lib/import-formats';
 import { deriveLoginHash, deriveLoginHashLocally, getPreloginKdfConfig, stepUpProofFromInput, unlockVaultKey, verifyMasterPassword } from '@/lib/api/auth';
 import { getOfflineUnlockKdfConfig, unlockOfflineVaultWithMasterKey } from '@/lib/offline-auth';
 import { browserReportsOffline } from '@/lib/network-status';
@@ -1347,7 +1348,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async importVault(
         payload: CiphersImportPayload,
-        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
         attachments: ImportAttachmentFile[] = []
       ): Promise<ImportResultSummary> {
         if (!session?.symEncKey || !session?.symMacKey) throw new Error(t('txt_vault_key_unavailable'));
@@ -1376,7 +1377,19 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             let folderIndex = folderIndexByName.get(name);
             if (folderIndex == null) {
               folderIndex = nextPayload.folders.length;
-              nextPayload.folders.push({ name: await encryptFolderImportName(session, name) });
+              // Stable cross-chunk folder identity: HMAC over the
+              // import base key + plaintext folder name (this route
+              // merges same-name folders, so name identity matches
+              // the merge semantics; the base key keeps another
+              // file's same-name folder a separate folder).
+              const sourceKey = options.importBaseKey
+                ? await hmacSha256Hex(base64ToBytes(session.symMacKey),
+                    `bitkey-import-folder:v1\n${options.importBaseKey}\nname\n${name}`)
+                : undefined;
+              nextPayload.folders.push({
+                name: await encryptFolderImportName(session, name),
+                ...(sourceKey ? { sourceKey } : {}),
+              });
               folderIndexByName.set(name, folderIndex);
             } else {
               mergedFolderCount += 1;
@@ -1427,6 +1440,21 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           nextPayload.ciphers.push(cipherPayload);
         }
 
+        // Bind idempotency to the plaintext chunk: re-encryption
+        // below/above uses fresh IVs per attempt, so the wire body
+        // differs on every retry and a body-hash seed would
+        // duplicate the chunk. The HMAC (user MAC key, stable
+        // serialization of the plaintext payload + folder options)
+        // is identical across retries of the same chunk and
+        // different for a different chunk under the same key.
+        nextPayload.payloadHmac = await hmacSha256Hex(
+          base64ToBytes(session.symMacKey),
+          `bitkey-import-payload:v1\n${mode}\n${targetFolderId || ''}\n`
+            + stableImportStringify({
+              folders: payload.folders,
+              ciphers: payload.ciphers,
+              folderRelationships: payload.folderRelationships,
+            }));
         // Always request the cipher map: the server precheck skips
         // oversized/unimportable items and imports the rest, and the
         // summary must count only what actually landed plus warn
@@ -1445,14 +1473,34 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async importEncryptedRaw(
         payload: CiphersImportPayload,
-        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
+        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string; importBaseKey?: string; folderSourceIndexes?: number[] },
         attachments: ImportAttachmentFile[] = []
       ): Promise<ImportResultSummary> {
         const mode = options.folderMode || 'original';
         const targetFolderId = (options.targetFolderId || '').trim() || null;
+        // Stable cross-chunk folder identity by SOURCE folder
+        // index (this route keeps same-name source folders distinct,
+        // so identity is the source entry, not the name): the same
+        // source folder riding in several chunks derives one server
+        // folder instead of a duplicate per chunk. Needs the base
+        // key (different file = different folders) and the chunk's
+        // source indexes; without either, folders keep the legacy
+        // per-chunk derivation.
+        const rawFolders = mode === 'original' ? payload.folders : [];
+        const foldersWithSourceKey = await Promise.all(rawFolders.map(async (folder, index) => {
+          const sourceIndex = options.folderSourceIndexes?.[index];
+          if (!options.importBaseKey || sourceIndex === undefined
+              || !session?.symMacKey) {
+            return folder;
+          }
+          const sourceKey = await hmacSha256Hex(
+            base64ToBytes(session.symMacKey),
+            `bitkey-import-folder:v1\n${options.importBaseKey}\nindex\n${sourceIndex}`);
+          return { ...folder, sourceKey };
+        }));
         const nextPayload: CiphersImportPayload = {
           ciphers: payload.ciphers.map((raw) => ({ ...(raw as Record<string, unknown>) })),
-          folders: mode === 'original' ? payload.folders : [],
+          folders: foldersWithSourceKey,
           folderRelationships: mode === 'original' ? payload.folderRelationships : [],
           idempotencyKey: options.idempotencyKey,
         };

@@ -73,18 +73,48 @@ function buildAuditWhere(options: AuditLogListOptions): { where: string; params:
   };
 }
 
+/**
+ * Invite expiry in SQL, fail-closed. expires_at is ISO text for
+ * every row this code writes, but legacy/garbage rows must read as
+ * EXPIRED, not immortal: a plain `expires_at > nowIso` string
+ * compare keeps '9999-...' or 'zzz' active forever, and a numeric
+ * epoch string compares as text. Not-expired means exactly one
+ * of: ISO-shaped and after now, 9-10 digit epoch seconds after
+ * now, or 12-13 digit epoch milliseconds after now.
+ */
+const INVITE_ISO_GLOB =
+  "'[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]*'";
+function inviteNotExpiredSql(nowMs: number): { sql: string; binds: unknown[] } {
+  const nowIso = new Date(nowMs).toISOString();
+  const sql = `((expires_at GLOB ${INVITE_ISO_GLOB} AND expires_at > ?)
+    OR (length(expires_at) = 10
+      AND expires_at GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
+      AND expires_at > ?)
+    OR (expires_at NOT GLOB '*[^0-9]*' AND (
+      (length(expires_at) BETWEEN 9 AND 10 AND CAST(expires_at AS INTEGER) > ?)
+      OR (length(expires_at) BETWEEN 12 AND 13 AND CAST(expires_at AS INTEGER) > ?))))`;
+  return {
+    sql,
+    binds: [nowIso, nowIso.slice(0, 10), Math.floor(nowMs / 1000), nowMs],
+  };
+}
+function inviteExpiredSql(nowMs: number): { sql: string; binds: unknown[] } {
+  const notExpired = inviteNotExpiredSql(nowMs);
+  return { sql: `(expires_at IS NULL OR NOT ${notExpired.sql})`, binds: notExpired.binds };
+}
+
 export const MAX_ACTIVE_INVITES = 100;
 
 export async function createInvite(db: D1Database, invite: Invite): Promise<boolean> {
   // deep1320: atomic active-invite cap inside the INSERT.
-  const now = new Date().toISOString();
+  const notExpired = inviteNotExpiredSql(Date.now());
   const result = await db
     .prepare(
       'INSERT INTO invites(code, created_by, used_by, expires_at, status, created_at, updated_at) ' +
       'SELECT ?, ?, ?, ?, ?, ?, ? ' +
-      "WHERE (SELECT COUNT(*) FROM invites WHERE status = 'active' AND expires_at > ?) < ?"
+      `WHERE (SELECT COUNT(*) FROM invites WHERE status = 'active' AND ${notExpired.sql}) < ?`
     )
-    .bind(await inviteId(invite.code), invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt, now, MAX_ACTIVE_INVITES)
+    .bind(await inviteId(invite.code), invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt, ...notExpired.binds, MAX_ACTIVE_INVITES)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
@@ -155,15 +185,15 @@ export async function listInvites(
   limit?: number,
   offset: number = 0
 ): Promise<Invite[]> {
-  const now = new Date().toISOString();
+  const notExpired = inviteNotExpiredSql(Date.now());
   const predicate = includeInactive
     ? '1 = 1'
-    : "(status = 'active' AND expires_at > ?)";
+    : `(status = 'active' AND ${notExpired.sql})`;
   const page = limit === undefined ? '' : ' LIMIT ? OFFSET ?';
   const query =
     'SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites ' +
     `WHERE ${predicate} ORDER BY created_at DESC, code DESC${page}`;
-  const binds: unknown[] = includeInactive ? [] : [now];
+  const binds: unknown[] = includeInactive ? [] : [...notExpired.binds];
   if (limit !== undefined) binds.push(limit, offset);
   const res = await db.prepare(query).bind(...binds).all<any>();
 
@@ -188,13 +218,14 @@ export async function markInviteUsed(db: D1Database, code: string, userId: strin
   // act only on this attempt's row, never on another
   // registration's consumed invite.
   const now = new Date().toISOString();
+  const notExpired = inviteNotExpiredSql(Date.now());
   const hash = await inviteId(code);
   const result = await db
     .prepare(
       // SET code = hash migrates a legacy plaintext row on first use.
-      "UPDATE invites SET status = 'used', used_by = ?, updated_at = ?, code = ? WHERE code IN (?, ?) AND status = 'active' AND expires_at > ?"
+      `UPDATE invites SET status = 'used', used_by = ?, updated_at = ?, code = ? WHERE code IN (?, ?) AND status = 'active' AND ${notExpired.sql}`
     )
-    .bind(userId, now, hash, hash, legacyInvitePlaintextArm(code), now)
+    .bind(userId, now, hash, hash, legacyInvitePlaintextArm(code), ...notExpired.binds)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -283,10 +314,10 @@ export async function deleteInvite(db: D1Database, code: string): Promise<boolea
 // history on a schedule. The explicit admin scope=invalid endpoint
 // keeps the broader deleteInvalidInvites below.
 export async function deleteExpiredActiveInvites(db: D1Database): Promise<number> {
-  const now = new Date().toISOString();
+  const expired = inviteExpiredSql(Date.now());
   const result = await db
-    .prepare("DELETE FROM invites WHERE status = 'active' AND expires_at <= ?")
-    .bind(now)
+    .prepare(`DELETE FROM invites WHERE status = 'active' AND ${expired.sql}`)
+    .bind(...expired.binds)
     .run();
   return Number(result.meta.changes ?? 0);
 }
@@ -297,14 +328,14 @@ export async function deleteExpiredActiveInvites(db: D1Database): Promise<number
 const INVITE_DELETE_BATCH_SIZE = 5000;
 
 export async function deleteInvalidInvites(db: D1Database): Promise<number> {
-  const now = new Date().toISOString();
+  const expired = inviteExpiredSql(Date.now());
   let deleted = 0;
   for (;;) {
     const result = await db
       .prepare(
         'DELETE FROM invites WHERE code IN (' +
-        "SELECT code FROM invites WHERE status != 'active' OR expires_at <= ? LIMIT ?)")
-      .bind(now, INVITE_DELETE_BATCH_SIZE)
+        `SELECT code FROM invites WHERE status != 'active' OR ${expired.sql} LIMIT ?)`)
+      .bind(...expired.binds, INVITE_DELETE_BATCH_SIZE)
       .run();
     const changes = Number(result.meta.changes ?? 0);
     deleted += changes;
@@ -406,7 +437,11 @@ export async function pruneAuditLogsWithStatus(
   let total = 0;
   for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
     const result = await db
-      .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?)' + sql)
+      .prepare(
+        'DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? ' +
+        // Non-ISO created_at never ages out by string compare;
+        // malformed shape counts as past retention.
+        `OR created_at NOT GLOB ${INVITE_ISO_GLOB} LIMIT ?)` + sql)
       .bind(beforeIso, AUDIT_DELETE_BATCH_ROWS, ...binds)
       .run();
     const changes = Number(result.meta.changes ?? 0);

@@ -7,7 +7,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { canonicalizeSealedCipherBlob } from '../../shared/cipher-blob';
-import { cipherPayloadShapeError, isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { cipherPayloadShapeError, epochDateMs, isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
 import { isCanonicalEncString } from '../utils/canonical-base64';
@@ -87,6 +87,13 @@ interface CiphersImportRequest {
   }>;
 }
 
+
+class ImportStampChangedError extends Error {
+  constructor() {
+    super('Import refused: security stamp changed during import');
+    this.name = 'ImportStampChangedError';
+  }
+}
 
 function bindNull(v: any): any {
   return v === undefined ? null : v;
@@ -205,6 +212,14 @@ function normalizeImportedStateDate(value: unknown, now: string): string | null 
   const trimmed = value.trim();
   if (!trimmed || trimmed.toLowerCase() === 'false' || trimmed === '0') return null;
   if (trimmed.toLowerCase() === 'true') return now;
+  // Epoch digit strings use the same shape rule as the cipher paths
+  // (epochDateMs): exactly 10 digits = seconds, 13 = milliseconds.
+  // An 11/12-digit string is malformed, not a date to clamp into
+  // range (Date.parse reads it as garbage/a bare year anyway).
+  if (/^\d+$/.test(trimmed)) {
+    const epochMs = epochDateMs(trimmed);
+    return epochMs === null ? null : clamp(new Date(epochMs));
+  }
   return clamp(new Date(trimmed));
 }
 
@@ -221,6 +236,7 @@ function isMalformedImportedDate(value: unknown): boolean {
     const trimmed = value.trim();
     const lower = trimmed.toLowerCase();
     if (!trimmed || lower === 'false' || lower === '0' || lower === 'true') return false;
+    if (/^\d+$/.test(trimmed)) return epochDateMs(trimmed) === null;
     return Number.isNaN(Date.parse(trimmed));
   }
   return true;
@@ -259,7 +275,24 @@ function readImportedStateAlias(
 // unset marker, not malformed.
 function isMalformedNestedDate(value: unknown): boolean {
   if (value == null || value === '') return false;
-  return typeof value !== 'string' || Number.isNaN(Date.parse(value));
+  if (typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) return epochDateMs(trimmed) === null;
+  return Number.isNaN(Date.parse(value));
+}
+
+// Nested plaintext dates: an epoch digit string in the epochDateMs
+// shape (10/13 digits) converts to ISO; any other digit string is
+// malformed (reported via isMalformedNestedDate) and nulled, never
+// clamped into a plausible-looking date.
+function normalizeImportedNestedDate(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const epochMs = epochDateMs(trimmed);
+    return epochMs === null ? null : new Date(epochMs).toISOString();
+  }
+  return Number.isNaN(Date.parse(value)) ? null : value;
 }
 
 function normalizeOptionalId(value: unknown): string | null {
@@ -420,6 +453,22 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // trail the rows a just-finished import wrote).
   env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Security stamp at import start: every INSERT below carries it as
+  // a predicate, so an import that began before a user-key rotation
+  // (or password change) cannot land old-key rows after the rotation
+  // commits — the predicate fails, the landed-row check after the
+  // batches reports the whole chunk as a 409 instead of silently
+  // skipping the refused rows.
+  const importStampRow = typeof env.DB?.prepare === 'function'
+    ? await env.DB
+      .prepare('SELECT security_stamp FROM users WHERE id = ?')
+      .bind(userId).first<{ security_stamp: string }>()
+      .catch(() => null)
+    : null;
+  // Null stamp (legacy row / no user row in a fixture): the INSERT
+  // predicates below are skipped and behavior is the pre-stamp one;
+  // a real account always carries a stamp, and rotation sets one.
+  const importSecurityStamp = importStampRow?.security_stamp ?? null;
   const url = new URL(request.url);
   const returnCipherMap = url.searchParams.get('returnCipherMap') === '1';
 
@@ -501,11 +550,26 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // conflict-skipped against the old rows and never imported.
   // Same key + same payload still derives identical ids (retry
   // stays a no-op); different payload imports as its own rows.
-  const bodyHash = await sha256Hex(
-    JSON.stringify({ folders, ciphers, folderRelationships }));
+  // The Web Vault re-encrypts a plaintext chunk with fresh IVs on
+  // every attempt, so binding the seed to the wire body hash made
+  // each retry derive new ids and duplicate the whole chunk — the
+  // idempotency key was cancelled out by the body binding. The web
+  // client instead sends X-Import-Payload-Hmac: a stable HMAC (user
+  // MAC key) over the plaintext chunk before encryption. When the
+  // header is present the seed binds that HMAC (same key + different
+  // plaintext still separates; same plaintext + fresh IVs still
+  // deduplicates); without it (official clients, byte-stable
+  // encrypted payloads) the body hash binding is unchanged.
+  const payloadHmacHeader = (request.headers.get('X-Import-Payload-Hmac') || '').trim().toLowerCase();
+  if (payloadHmacHeader && !/^[0-9a-f]{64}$/.test(payloadHmacHeader)) {
+    return errorResponse('Invalid X-Import-Payload-Hmac header', 400);
+  }
+  const payloadBinding = payloadHmacHeader
+    ? `hmac:${payloadHmacHeader}`
+    : `body:${await sha256Hex(JSON.stringify({ folders, ciphers, folderRelationships }))}`;
   const idempotencySeed = idempotencyKeyHeader
-    ? `key:${idempotencyKeyHeader}:${bodyHash}`
-    : `body:${bodyHash}`;
+    ? `key:${idempotencyKeyHeader}:${payloadBinding}`
+    : payloadBinding;
 
   // Oversized folder names are skipped individually below (deep600):
   // rejecting the whole request let one poison folder abort its chunk
@@ -579,8 +643,24 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       });
       continue;
     }
-    const folderId = await deterministicImportId(userId, idempotencySeed, 'folder', i);
+    // Cross-chunk folder identity: the Web Vault sends a stable
+    // sourceKey per source folder (HMAC over the import base key +
+    // folder identity), so the same source folder riding in several
+    // chunks derives ONE folder id — later chunks find it existing
+    // and it counts against neither missing/budget nor quota again,
+    // instead of landing as a same-name duplicate per chunk. The
+    // base key inside the HMAC keeps different files' same-name
+    // folders apart. No/invalid sourceKey (official clients) keeps
+    // the per-chunk index derivation.
+    const rawSourceKey = readAliasedImportProp<unknown>(importedFolder, ['sourceKey']);
+    const sourceKey = typeof rawSourceKey === 'string'
+      && /^[0-9a-f]{64}$/i.test(rawSourceKey.trim())
+      ? rawSourceKey.trim().toLowerCase() : null;
+    const folderId = sourceKey
+      ? await deterministicImportId(userId, `folder-source:${sourceKey}`, 'folder', 0)
+      : await deterministicImportId(userId, idempotencySeed, 'folder', i);
     folderIdMap.set(i, folderId);
+    if (folderRows.some((row) => row.id === folderId)) continue;
 
     const folder: Folder = {
       id: folderId,
@@ -1012,8 +1092,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           ms = value >= 1_000_000_000_000 ? value : value * 1000;
         } else if (typeof value === 'string' && value.trim()
           && !['true', 'false', '0'].includes(value.trim().toLowerCase())) {
-          const parsed = Date.parse(value.trim());
-          ms = Number.isNaN(parsed) ? null : parsed;
+          const trimmed = value.trim();
+          if (/^\d+$/.test(trimmed)) {
+            ms = epochDateMs(trimmed);
+          } else {
+            const parsed = Date.parse(trimmed);
+            ms = Number.isNaN(parsed) ? null : parsed;
+          }
         }
         return ms !== null && (ms < Date.UTC(2000, 0, 1) || ms > Date.parse(now));
       };
@@ -1235,9 +1320,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
             .map((cred: any) => pickAliasedFields(cred, IMPORT_FIDO2_KEYS))
           : null,
         uri: login.uri ?? null,
-        passwordRevisionDate: typeof login.passwordRevisionDate === 'string'
-          && !Number.isNaN(Date.parse(login.passwordRevisionDate))
-          ? login.passwordRevisionDate : null,
+        passwordRevisionDate: normalizeImportedNestedDate(login.passwordRevisionDate),
       } : null,
       card: pickAliasedFields(card, IMPORT_CARD_KEYS),
       identity: pickAliasedFields(identity, IMPORT_IDENTITY_KEYS),
@@ -1264,9 +1347,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
             && (readAliasedImportProp(entry, ['password', 'Password']) as string) !== '')
           .map((entry: any) => ({
           password: readAliasedImportProp(entry, ['password', 'Password']) ?? null,
-          lastUsedDate: typeof readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) === 'string'
-            && !Number.isNaN(Date.parse(readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) as string))
-            ? readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) : null,
+          lastUsedDate: normalizeImportedNestedDate(
+            readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate'])),
         }))
         : null,
       reprompt: Number(importedReprompt) === 1 ? 1 : 0,
@@ -1403,6 +1485,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const replayedItems = folderRows.length + cipherRows.length - missingItems;
   // Reservations live outside the block below so the chunk-failure
   // catch can refund against the exact bucket that was charged.
+  const cipherDataById = new Map<string, string>();
   const importReservation: { bucketKey?: string } = {};
   const importItemsReservation: { bucketKey?: string } = {};
   if (missingItems > 0) {
@@ -1414,9 +1497,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // already stored. Concurrent writes can still trip the trigger
     // mid-import; the router maps that to the same 413 and a retry
     // resumes from the rows that committed.
+    // One buildCipherData per missing cipher, shared by the quota
+    // precheck and the INSERT below (structuredClone + stringify of
+    // every item twice was pure free-plan CPU waste).
+    for (const cipher of missingCiphers) {
+      cipherDataById.set(cipher.id, buildCipherData(cipher, cipher.folderId ?? null));
+    }
     const newRowBytes = [
       ...missingFolders.map((folder) => vaultDataRowBytes([folder.name])),
-      ...missingCiphers.map((cipher) => vaultDataRowBytes([buildCipherData(cipher, cipher.folderId ?? null), cipher.name, cipher.notes, cipher.key])),
+      ...missingCiphers.map((cipher) => vaultDataRowBytes([cipherDataById.get(cipher.id), cipher.name, cipher.notes, cipher.key])),
     ];
     if (exceedsVaultDataQuota(await getUserVaultDataBytes(env.DB, userId), newRowBytes)) {
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
@@ -1463,12 +1552,21 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   try {
   if (missingFolders.length > 0) {
     const folderStatements = missingFolders.map(folder =>
-      env.DB
-        .prepare(
-          'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO NOTHING'
-        )
-        .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
+      importSecurityStamp
+        ? env.DB
+          .prepare(
+            'INSERT INTO folders(id, user_id, name, created_at, updated_at) ' +
+            'SELECT ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) ' +
+            'ON CONFLICT(id) DO NOTHING'
+          )
+          .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt,
+            userId, importSecurityStamp)
+        : env.DB
+          .prepare(
+            'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
+            'ON CONFLICT(id) DO NOTHING'
+          )
+          .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
     );
     await runBatchInChunks(env.DB, folderStatements, batchChunkSize);
   }
@@ -1478,7 +1576,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       // deep4080: store the same scalar-stripped payload as the live
       // write paths; the full JSON double-counted name/notes/key
       // against the vault quota and could 413 a whole batch.
-      const data = buildCipherData(cipher, cipher.folderId ?? null);
+      const data = cipherDataById.get(cipher.id)
+        ?? buildCipherData(cipher, cipher.folderId ?? null);
       // Folder-delete race: the folder may be deleted after the
       // existing-folder check above and before this insert; its
       // delete batch already cleared references, so inserting the
@@ -1487,8 +1586,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return env.DB
         .prepare(
           'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
-          'VALUES(?, ?, ?, CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE NULL END, ?, ?, ?, ' +
-          "CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE json_set(?, '$.folderId', NULL) END, ?, ?, ?, ?, ?, ?) " +
+          'SELECT ?, ?, ?, CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE NULL END, ?, ?, ?, ' +
+          "CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE json_set(?, '$.folderId', NULL) END, ?, ?, ?, ?, ?, ? " +
+          (importSecurityStamp
+            ? 'WHERE EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+            : '') +
           'ON CONFLICT(id) DO NOTHING'
         )
         .bind(
@@ -1512,10 +1614,31 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           cipher.createdAt,
           cipher.updatedAt,
           bindNull(cipher.archivedAt),
-          bindNull(cipher.deletedAt)
+          bindNull(cipher.deletedAt),
+          ...(importSecurityStamp ? [userId, importSecurityStamp] : [])
         );
     });
     await runBatchInChunks(env.DB, cipherStatements, batchChunkSize);
+  }
+
+  // ON CONFLICT DO NOTHING also swallows a failed stamp predicate
+  // (changes = 0 either way), so verify every missing row actually
+  // landed under this user. A concurrent identical import landing
+  // the same deterministic ids counts as landed; anything else is
+  // the stamp predicate refusing (rotation/password change landed
+  // mid-import) and the whole chunk errors instead of reporting a
+  // silent partial success. The catch below refunds the unlanded
+  // budget share and returns the 409.
+  if (missingItems > 0) {
+    const [landedFolders, landedCiphers] = await Promise.all([
+      findExistingImportRows(env.DB, 'folders', missingFolders.map((folder) => folder.id)),
+      findExistingImportRows(env.DB, 'ciphers', missingCiphers.map((cipher) => cipher.id)),
+    ]);
+    const landedCount = [...landedFolders.values(), ...landedCiphers.values()]
+      .filter((owner) => owner.userId === userId).length;
+    if (landedCount < missingItems) {
+      throw new ImportStampChangedError();
+    }
   }
 
   } catch (error) {
@@ -1555,6 +1678,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       } catch { /* original error wins; unrefunded budget fails closed */ }
       const partialRevision = await storage.updateRevisionDate(userId).catch(() => null);
       if (partialRevision) notifyUserVaultSync(env, userId, partialRevision, readActingDeviceIdentifier(request));
+    }
+    if (error instanceof ImportStampChangedError) {
+      return errorResponse(
+        'Vault changed during import (key rotation or password change); sync and retry the import', 409);
     }
     throw error;
   }

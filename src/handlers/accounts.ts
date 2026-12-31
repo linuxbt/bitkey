@@ -1,6 +1,7 @@
 import { Env, User } from '../types';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { normalizeRevisionDate } from '../services/storage-revision-repo';
+import { UserWriteConflictError } from '../services/storage-user-repo';
 import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
@@ -717,7 +718,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     // deep840 A6: read-only invite pre-check before the expensive
     // password hashing; markInviteUsed below stays authoritative.
     const invite = isStoredInviteHash(inviteCode) ? null : await storage.getInvite(inviteCode);
-    if (!invite || invite.status !== 'active' || Date.parse(invite.expiresAt) <= Date.now()) {
+    // Fail closed: an unparseable expires_at (Date.parse = NaN) is
+    // expired, never immortal — NaN <= now is false.
+    if (!invite || invite.status !== 'active' || !(Date.parse(invite.expiresAt) > Date.now())) {
       // deep15840: reason only, never the submitted code.
       await safeWriteAuditEventSampled(env, {
         action: 'user.register.invite.failed',
@@ -2744,7 +2747,24 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   // passkey planted before factors were enabled would otherwise keep
   // bypassing password + 2FA), refresh and trusted-device tokens. CAS on
   // the previous stamp makes a concurrent change abort the whole batch.
-  await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+  try {
+    await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+  } catch (error) {
+    if (error instanceof UserWriteConflictError) {
+      // CAS conflict: the password+code were CORRECT, a concurrent
+      // change won the stamp race. Refund both budget slots —
+      // charging them would let concurrent account activity burn
+      // the owner's 5/hour recovery budget on valid attempts.
+      await rateLimit.refundLoginReservation(recoverAttemptCheck.reservationKey)
+        .catch(() => undefined);
+      await rateLimit.refundAccountLoginAttempt(
+        accountBudgetKey, { windowAnchor: accountCheck.windowAnchor })
+        .catch(() => undefined);
+      return errorResponse(
+        'Account changed concurrently; retry the recovery', 409);
+    }
+    throw error;
+  }
   notifyUserLogout(env, user.id);
   // Recovery has already landed: clearing/refunding the attempt budgets
   // is best-effort and must not turn a successful recovery into an error.
@@ -2855,11 +2875,19 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
       metadata: { changed: true, ...auditRequestMetadata(request) },
     });
   } else {
-    if (!(await storage.setUserKeyId(userId, userKeyId))) {
+    if (!(await storage.setUserKeyId(userId, userKeyId, user.securityStamp))) {
       // Another client may have recorded the same id after our initial read.
       const currentUser = await storage.getUserById(userId);
       if (!currentUser) return errorResponse('User not found', 404);
       if (currentUser.userKeyId === userKeyId) return new Response(null, { status: 200 });
+      if (!currentUser.userKeyId) {
+        // Still unset: the stamp predicate refused — a rotation or
+        // password change landed after our read, so this id belongs
+        // to the previous key generation. Say so (409) instead of
+        // the misleading "already set".
+        return errorResponse(
+          'Account changed concurrently (key rotation or password change); sync and retry.', 409);
+      }
       return errorResponse(
         'User key id is already set. Replacing it requires master-password and two-factor proof in the Web Vault.',
         400

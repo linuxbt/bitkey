@@ -206,13 +206,13 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **仅远程备份需要** `BACKUP_SETTINGS_ENCRYPTION_KEY`（不用远程备份不要设置）：使用远程备份时，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
 
-**备份内层加密（仅远程备份需要，届时推荐）**：只在用远程备份时才需要 `BACKUP_ENCRYPTION_KEY`；再单独生成一个 32 字节标准 Base64 密钥，保存为 Secret `BACKUP_ENCRYPTION_KEY`（与其它密钥互不相同）。设置后，备份创建时先用它以 XAES-256-GCM 加密数据库明文（内层），再用您的恢复钥匙 ML-KEM-1024+P-384 加密（外层）；恢复时本地 CLI 只解外层，上传的仍是内层密文（`db.inner`），服务端在内存里解内层，明文全程不过网络。不设置则保持旧单层备份，恢复时上传明文恢复包，备份清单里会有警告。带内层的备份在未设置或设置错 `BACKUP_ENCRYPTION_KEY` 时拒绝恢复；丢失该密钥则带内层的备份无法恢复，须与其它长期 Secret 一起离线备份。旧备份（无内层）不受影响，仍按原方式恢复。
+**备份内层加密（本地/远程备份都推荐）**：`BACKUP_ENCRYPTION_KEY` 对所有备份归档生效，本地下载的备份同样带内层，不是仅远程备份；再单独生成一个 32 字节标准 Base64 密钥，保存为 Secret `BACKUP_ENCRYPTION_KEY`（与其它密钥互不相同）。设置后，备份创建时先用它以 XAES-256-GCM 加密数据库明文（内层），再用您的恢复钥匙 ML-KEM-1024+P-384 加密（外层）；恢复时本地 CLI 只解外层，上传的仍是内层密文（`db.inner`），服务端在内存里解内层，明文全程不过网络。不设置则保持旧单层备份，恢复时上传明文恢复包，备份清单里会有警告。带内层的备份在未设置或设置错 `BACKUP_ENCRYPTION_KEY` 时拒绝恢复；丢失该密钥则带内层的备份无法恢复，须与其它长期 Secret 一起离线备份。旧备份（无内层）不受影响，仍按原方式恢复。
 
 **仅远程备份需要** `BACKUP_ALLOWED_HOSTS`：在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
 可选变量（同样一律用 **Secret** 类型，不设置即默认）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略；在设置里更换 Yubico 客户端凭据时会先向这些端点核验新凭据可用（核验不过拒绝更换、保留旧凭据），更换成功后与其它凭据变更一样会登出现有会话，之后重新登录即可；`HIDE_WEB_VAULT` 设为 `1`/`true`/`yes`/`on` 隐藏服务器托管的 Web Vault 界面/静态资源（客户端 API 与 Passkey connector 不受影响），不设置或设为 `0`/`false`/`no`/`off` 显示，其它非空值 fail-closed（保持隐藏）；`DISABLE_ICON_DOWNLOAD` 只有确切的 `0` 才开启网站图标查询（把保险库网站域名发给第三方图标服务），默认关闭；`ENABLE_PUSH_RELAY=1` 开启移动推送中继（向 Bitwarden 推送服务注册），默认关闭，它是运行时 Secret、不是构建变量。
 
-变量口径：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或 `WEBAUTHN_ALLOWED_ORIGINS`，二选一或都设、都设时允许来源取两者并集）和构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 3 个（`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`，均为仅远程备份需要）；上面的可选变量不计入、不设置不影响部署。
+变量口径：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或 `WEBAUTHN_ALLOWED_ORIGINS`，二选一或都设、都设时允许来源取两者并集）和构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 2 个仅远程备份需要的（`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`）；`BACKUP_ENCRYPTION_KEY` 是本地/远程通用的可选内层密钥；上面的可选变量不计入、不设置不影响部署。
 
 选 `Secret` 后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
@@ -255,7 +255,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 保存后如提示请重新部署，再在 Web Vault 注册一个 Passkey 验证生效。
 
-**变量口径**：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删除）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，或两者都设——都设时共 6 个、注册后剩 5 个；RP ID 取 `WEBAUTHN_RP_ID`，允许来源为两者并集），加第 3 节的构建变量 `SKIP_DEPENDENCY_INSTALL=1`，只设其中一个 WebAuthn 变量时注册后剩 4 个；用远程备份再加 3 个（均**仅远程备份需要**）：`BACKUP_SETTINGS_ENCRYPTION_KEY`（保存 WebDAV/S3 备份设置前必需）、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`（内层加密，产生内层备份后为长期 Secret）。长期 Secret 都要在实例存续期间保留并离线备份；`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
+**变量口径**：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删除）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，或两者都设——都设时共 6 个、注册后剩 5 个；RP ID 取 `WEBAUTHN_RP_ID`，允许来源为两者并集），加第 3 节的构建变量 `SKIP_DEPENDENCY_INSTALL=1`，只设其中一个 WebAuthn 变量时注册后剩 4 个；用远程备份再加 2 个**仅远程备份需要**的：`BACKUP_SETTINGS_ENCRYPTION_KEY`（保存 WebDAV/S3 备份设置前必需）、`BACKUP_ALLOWED_HOSTS`；`BACKUP_ENCRYPTION_KEY` 是本地/远程通用的可选内层密钥（产生内层备份后为长期 Secret）。长期 Secret 都要在实例存续期间保留并离线备份；`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
 
 **占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。已设置的钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`/`BACKUP_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
 
@@ -388,7 +388,7 @@ preview_urls = false
 
 固定公钥的语义（OR）：有 pin 时任一 pinned 公钥验签通过即充分、无需本实例 signer 参与；无 pin 时必须由本实例 signer 验签通过。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的 pinned 公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
 
-**固定签名公钥（推荐），在网页 UI 完成**：打开**管理设置 → 备份中心 → 备份签名密钥**。可以直接在该面板导出签名公钥后点**固定刚导出的公钥**，也可以把离线保存的 `backup-signer-public.json` 内容粘贴到固定框，点**固定签名公钥**。输入主密码（开启 2FA 时再加 step-up 验证码）确认。已固定的公钥列在同一面板，**移除固定**经同样验证后删除。请固定首次配置备份时离线保存的那一份，不要用还原当天从可能已失陷的服务器现下载的。等效管理 API 是 `POST /api/admin/backup/trusted-signer-keys`（`{ keyId, publicKey, masterPasswordHash }`）；UI 是受支持的路径，无需自己处理访问令牌或主密码哈希。
+**固定签名公钥（推荐），在网页 UI 完成**：打开**管理设置 → 备份中心 → 备份签名密钥**。可以直接在该面板导出签名公钥后点**固定刚导出的公钥**，也可以把离线保存的 `backup-signer-public.json` 内容粘贴到固定框，点**固定签名公钥**。输入主密码（开启 2FA 时再加 step-up 验证码）确认。已固定的公钥列在同一面板，**移除固定**经同样验证后删除。请固定首次配置备份时离线保存的那一份，不要用还原当天从可能已失陷的服务器现下载的。等效管理 API 是 `POST /api/admin/backup/trusted-signer-keys`（`{ keyId, publicKey, slhKeyId, slhPublicKey, masterPasswordHash }`）；UI 是受支持的路径，无需自己处理访问令牌或主密码哈希。
 
 `GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码（开启 2FA 时再加 step-up 验证码）或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-87 公钥（base64url，2592 字节），`slhPublicKey`（如提供）必须是合法的 SLH-DSA-SHA2-256f 公钥（base64url，64 字节）；其他参数集一律拒绝，无兼容模式。固定接口 `POST /api/admin/backup/trusted-signer-keys` 可在同一次请求带 `slhKeyId`/`slhPublicKey` 一并固定第二腿。
 

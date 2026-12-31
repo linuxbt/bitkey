@@ -172,8 +172,13 @@ jobs:
                       # must be absent (defaults to accepted) or
                       # "accepted"; "rejected"/"underReview"/anything
                       # else gates again.
-                      if any(isinstance(s, dict) and s.get("status") in (None, "accepted")
-                             for s in result.get("suppressions") or []):
+                      # ALL suppressions must stand (at least one):
+                      # one accepted + one rejected/underReview
+                      # means the finding is disputed, not dismissed.
+                      suppressions = result.get("suppressions") or []
+                      if suppressions and all(
+                              isinstance(s, dict) and s.get("status") in (None, "accepted")
+                              for s in suppressions):
                           continue
                       # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
                       rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
@@ -181,6 +186,14 @@ jobs:
                               and 0 <= result["ruleIndex"] < len(rules):
                           rule_id = rules[result["ruleIndex"]].get("id")
                       rule = by_id.get(rule_id, {})
+                      if not rule:
+                          # No rule metadata: severity/tags unknown,
+                          # so the result cannot be classified as
+                          # quality-advisory. Fail closed at any
+                          # level instead of gating only level=error.
+                          failures.append(
+                              "%s (missing rule metadata)" % (rule_id,))
+                          continue
                       props = rule.get("properties", {})
                       try:
                           severity = float(props.get("security-severity"))

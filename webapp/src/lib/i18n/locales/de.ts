@@ -1572,6 +1572,7 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_backup_signer_key_export_no_slh": "Dieser Export hat noch kein SLH-DSA-Bein. Führen Sie zuerst eine doppelt signierte Sicherung aus und exportieren Sie dann erneut, damit die Offline-Datei beide Signaturbeine enthält.",
   "txt_backup_signer_key_unpin_confirm": "Angehefteten Signaturschlüssel {keyId} entfernen?",
   "txt_backup_signer_key_unpin_last": "Dies ist das letzte angeheftete Bein: Wiederherstellungen vertrauen dann wieder dem eigenen Signaturschlüssel dieser Instanz.",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "Das Entfernen des {leg}-Schlüssels hinterlässt nur einen gepinnten Schlüssel: Dual signierte Backups lassen sich nicht mehr wiederherstellen, bis beide Schlüssel erneut gepinnt sind.",
   "txt_backup_signer_key_leg_unknown": "Unbekanntes Bein",
   "txt_export_sends_trash_warning": "Exporte enthalten keine Sends und keine Elemente im Papierkorb; sie werden mit dieser Datei nicht migriert. Stellen Sie Papierkorb-Elemente vorher wieder her, wenn Sie sie brauchen, und erstellen Sie Sends auf der neuen Instanz neu.",
   "txt_backup_sends_not_included_warning": "Backups enthalten keine Sends, und das Wiederherstellen eines Backups entfernt vorhandene Sends. Sends werden nicht migriert; erstellen Sie sie nach einer Wiederherstellung neu.",

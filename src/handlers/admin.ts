@@ -419,8 +419,7 @@ export async function handleAdminCreateInvite(
   // deep3840: creating an invite only sweeps expired active codes;
   // used invites are history and must not vanish as a side effect
   // (the explicit delete-invalid endpoint keeps its wider sweep).
-  await env.DB.prepare("DELETE FROM invites WHERE status = 'active' AND expires_at <= ?")
-    .bind(now.toISOString()).run().catch(() => undefined);
+  await storage.deleteExpiredActiveInvites().catch(() => undefined);
   if (!await storage.createInvite(invite)) {
     return attachRotatedRecoveryCode(
       errorResponse('Too many active invites; delete some before creating more', 409), stepUpResult);

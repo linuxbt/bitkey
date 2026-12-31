@@ -1649,6 +1649,7 @@ const zhTW: Record<string, string> = {
   "txt_backup_signer_key_export_no_slh": "這份匯出還沒有 SLH-DSA 腿。先跑一次雙簽備份再重新匯出，讓離線檔案帶齊兩條簽名腿。",
   "txt_backup_signer_key_unpin_confirm": "刪除已固定的簽名鑰匙 {keyId}？",
   "txt_backup_signer_key_unpin_last": "這是最後一條已固定的腿：還原將回退為信任本實例自己的簽名鑰匙。",
+  "txt_backup_signer_key_unpin_single_leg_downgrade": "刪除 {leg} 腿後只剩單腿固定：雙簽備份將無法還原，直到兩條腿重新固定齊全。",
   "txt_backup_signer_key_leg_unknown": "未知腿別",
   "txt_export_sends_trash_warning": "匯出不包含 Sends（傳送）和回收筒中的項目，它們不會隨此檔案遷移。如需保留，請先從回收筒還原項目，並在新執行個體上重新建立 Sends。",
   "txt_backup_sends_not_included_warning": "備份不包含 Sends，還原備份還會刪除現有的 Sends。Sends 不會遷移，還原後需重新建立。",

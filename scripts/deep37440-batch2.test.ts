@@ -228,7 +228,7 @@ test('B2: send create revision failure is housekeeping; file token pre-signed', 
   const createFile = src.slice(src.indexOf('export async function handleCreateFileSendV2'));
   assert.ok(
     createFile.indexOf('const uploadToken = await createSendFileUploadToken')
-      < createFile.indexOf('await storage.saveSend(send)'),
+      < createFile.indexOf('storage.saveSend(send'),
     'upload token is signed before the row is saved');
 });
 

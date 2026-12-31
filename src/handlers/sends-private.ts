@@ -161,6 +161,7 @@ const SEND_PROTECTION_WORDING = {
 // security stamp at mint time (see jwt.ts); minting needs the
 // current stamp, read with one narrow query.
 async function ownerSecurityStamp(env: Env, userId: string): Promise<string | null> {
+  if (typeof env.DB?.prepare !== 'function') return null;
   const row = await env.DB
     .prepare('SELECT security_stamp FROM users WHERE id = ? LIMIT 1')
     .bind(userId)
@@ -718,6 +719,8 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   // CAS/budget/owner checks disagree with the write).
   env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Entry stamp for the create predicate below (rotation guard).
+  const createStamp = await ownerSecurityStamp(env, userId);
 
   let body: unknown;
   try {
@@ -877,7 +880,13 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
     send.emails = null;
   }
 
-  await storage.saveSend(send);
+  // Stamp predicate: refuse to land an old-key Send if a rotation
+  // or password change committed while this create was in flight.
+  if (!(await storage.saveSend(send,
+      createStamp ? { expectedSecurityStamp: createStamp } : {}))) {
+    return errorResponse(
+      'Vault changed during Send creation; sync and retry', 409);
+  }
   await bumpRevisionAfterSendCreate(request, env, storage, send);
 
   return jsonResponse(sendToResponse(send));
@@ -1080,7 +1089,10 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   // row (attachment-creation rule), so a signing failure cannot
   // strand a pending file Send the client was told failed.
   const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret, securityStamp);
-  await storage.saveSend(send);
+  if (!(await storage.saveSend(send, { expectedSecurityStamp: securityStamp }))) {
+    return errorResponse(
+      'Vault changed during Send creation; sync and retry', 409);
+  }
   await bumpRevisionAfterSendCreate(request, env, storage, send);
 
   return jsonResponse({

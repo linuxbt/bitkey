@@ -720,7 +720,7 @@ export class StorageService {
     domainSettings: ReturnType<typeof mapUserDomainSettingsRow> | null;
   }> {
     const snapshot = await this.getSyncSnapshot(userId, options);
-    const { revisionDate: _revisionDate, allPasskeys: _allPasskeys, ...vaultData } = snapshot;
+    const { revisionDate: _revisionDate, allPasskeys: _allPasskeys, user: _user, ...vaultData } = snapshot;
     return vaultData;
   }
 
@@ -734,6 +734,7 @@ export class StorageService {
     options: { excludeSends: boolean; excludeDomains: boolean }
   ): Promise<{
     revisionDate: string;
+    user: User | null;
     allPasskeys: AccountPasskeyCredential[];
     ciphers: Cipher[];
     folders: Folder[];
@@ -763,6 +764,11 @@ export class StorageService {
       ).bind(userId, new Date().toISOString(), userId),
       this.db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
       this.db.prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC').bind(userId),
+      // The profile row rides the same batch: profile (key/stamp/
+      // status) and body must describe one generation — a rotation
+      // or disable landing between a separate profile read and the
+      // body snapshot paired new-key profile with old-key ciphers.
+      this.db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`).bind(userId),
       allCiphersStatement(this.db, userId),
       allFoldersStatement(this.db, userId),
     ];
@@ -774,6 +780,8 @@ export class StorageService {
     index++; // revision-row ensure insert; the SELECT below reads it back
     const revisionResult = results[index++];
     const passkeyResult = results[index++];
+    const userRow = results[index++]?.results?.[0];
+    const user = userRow ? await mapUserRow(userRow, this.accountEncryptionKey) : null;
     const storedRevisionDate = revisionResult?.results?.[0]?.revision_date;
     const revisionDate = typeof storedRevisionDate === 'string' && storedRevisionDate
       ? storedRevisionDate
@@ -789,6 +797,7 @@ export class StorageService {
       : mapUserDomainSettingsRow(userId, results[index++]?.results?.[0] ?? null);
     return {
       revisionDate,
+      user,
       allPasskeys: (passkeyResult?.results || []).map(mapCredentialRow),
       ciphers, folders, sends, attachmentsByCipher, domainSettings,
     };
@@ -819,8 +828,8 @@ export class StorageService {
     return upgradeStoredPasswordVerifier(this.db, userId, expectedVerifier, securityStamp, newVerifier);
   }
 
-  async setUserKeyId(userId: string, userKeyId: string): Promise<boolean> {
-    return setStoredUserKeyId(this.db, userId, userKeyId);
+  async setUserKeyId(userId: string, userKeyId: string, expectedSecurityStamp?: string): Promise<boolean> {
+    return setStoredUserKeyId(this.db, userId, userKeyId, expectedSecurityStamp);
   }
 
   async replaceUserKeyId(userId: string, expectedUserKeyId: string, userKeyId: string): Promise<boolean> {
@@ -1473,7 +1482,7 @@ export class StorageService {
     return findStoredSendForUser(this.db, id, userId);
   }
 
-  async saveSend(send: Send, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
+  async saveSend(send: Send, options: { mustExist?: boolean; expectedUpdatedAt?: string; expectedSecurityStamp?: string } = {}): Promise<boolean> {
     return saveStoredSend(this.db, this.safeBind.bind(this), send, options);
   }
 

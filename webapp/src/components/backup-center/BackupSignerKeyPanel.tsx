@@ -1,5 +1,5 @@
 import { Download, Pin, ShieldCheck, Trash2 } from 'lucide-preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BackupSignerPublicKeyResponse, BackupTrustedSignerKey } from '@/lib/api/backup';
 import { t } from '@/lib/i18n';
 
@@ -80,6 +80,15 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
   const [exported, setExported] = useState<BackupSignerPublicKeyResponse | null>(null);
   const [notCreated, setNotCreated] = useState(false);
   const [pinned, setPinned] = useState<BackupTrustedSignerKey[]>([]);
+  // List state is explicit: a failed load must never render as
+  // "no pinned keys" (the admin would believe the offline anchor
+  // is absent and re-pin/reset on false premises).
+  const [pinnedState, setPinnedState] = useState<'loading' | 'error' | 'ready'>('loading');
+  // Ref guards: state updates are async, so a fast double-click
+  // could fire export/pin/remove twice (two step-up consumptions).
+  const exportInFlightRef = useRef(false);
+  const pinInFlightRef = useRef(false);
+  const removeInFlightRef = useRef(false);
   const [pinJson, setPinJson] = useState('');
   const [masterPassword, setMasterPassword] = useState('');
   const [stepUpCode, setStepUpCode] = useState('');
@@ -89,8 +98,9 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
   async function refreshPinned() {
     try {
       setPinned(await props.onListPinnedSignerKeys());
+      setPinnedState('ready');
     } catch {
-      // Listing is best-effort on mount; pin/remove actions surface errors.
+      setPinnedState('error');
     }
   }
 
@@ -100,7 +110,8 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
   }, []);
 
   async function handleExport() {
-    if (exporting) return;
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
     setExporting(true);
     setNotCreated(false);
     try {
@@ -124,12 +135,13 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
         );
       }
     } finally {
+      exportInFlightRef.current = false;
       setExporting(false);
     }
   }
 
   async function handlePin(candidate: SignerLegs | 'partial-slh' | null) {
-    if (pinning || !masterPassword.trim()) return;
+    if (pinInFlightRef.current || !masterPassword.trim()) return;
     if (candidate === 'partial-slh') {
       props.onNotify('error', t('txt_backup_signer_key_pin_partial_slh'));
       return;
@@ -148,9 +160,11 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
     }
     if (!candidate.slhKeyId || !candidate.slhPublicKey) {
       // Old single-signed export: pinning is legitimate for old
-      // archives, but it is one leg only — never silent.
-      props.onNotify('warning', t('txt_backup_signer_key_pin_single_leg'));
+      // archives, but it is one leg only — an explicit confirm,
+      // not a toast that scrolls past while the pin lands.
+      if (!window.confirm(t('txt_backup_signer_key_pin_single_leg'))) return;
     }
+    pinInFlightRef.current = true;
     setPinning(true);
     try {
       await props.onPinSignerKey(candidate, masterPassword, stepUpCode);
@@ -165,19 +179,28 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
         error instanceof Error && error.message ? error.message : t('txt_backup_signer_key_pin_failed')
       );
     } finally {
+      pinInFlightRef.current = false;
       setPinning(false);
     }
   }
 
-  async function handleRemove(keyId: string) {
-    if (removingKeyId || !masterPassword.trim()) return;
+  async function handleRemove(key: BackupTrustedSignerKey) {
+    if (removeInFlightRef.current || !masterPassword.trim()) return;
+    const leg = signerLegLabel(key.publicKey);
+    // Confirm names the leg being removed; dropping one leg of a
+    // dual pair downgrades restore trust to single-leg (dual
+    // archives then fail), which the confirm must say out loud.
+    const legsPresent = new Set(pinned.map((entry) => signerLegLabel(entry.publicKey)));
+    const downgrade = pinned.length > 1 && legsPresent.size > 1
+      ? ` ${t('txt_backup_signer_key_unpin_single_leg_downgrade', { leg })}` : '';
     const confirmText = pinned.length <= 1
-      ? `${t('txt_backup_signer_key_unpin_confirm', { keyId })} ${t('txt_backup_signer_key_unpin_last')}`
-      : t('txt_backup_signer_key_unpin_confirm', { keyId });
+      ? `${t('txt_backup_signer_key_unpin_confirm', { keyId: key.keyId })} ${t('txt_backup_signer_key_unpin_last')}`
+      : `${leg} · ${t('txt_backup_signer_key_unpin_confirm', { keyId: key.keyId })}${downgrade}`;
     if (!window.confirm(confirmText)) return;
-    setRemovingKeyId(keyId);
+    removeInFlightRef.current = true;
+    setRemovingKeyId(key.keyId);
     try {
-      await props.onRemovePinnedSignerKey(keyId, masterPassword, stepUpCode);
+      await props.onRemovePinnedSignerKey(key.keyId, masterPassword, stepUpCode);
       setMasterPassword('');
       setStepUpCode('');
       await refreshPinned();
@@ -188,6 +211,7 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
         error instanceof Error && error.message ? error.message : t('txt_backup_signer_key_unpin_failed')
       );
     } finally {
+      removeInFlightRef.current = false;
       setRemovingKeyId('');
     }
   }
@@ -214,10 +238,17 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
       {notCreated ? (
         <p className="backup-recovery-note" role="alert">{t('txt_backup_signer_key_not_created')}</p>
       ) : exported ? (
-        <div className="backup-recovery-active">
-          <ShieldCheck size={14} aria-hidden="true" />
-          <span>{t('txt_backup_signer_key_exported', { keyId: exported.keyId })}</span>
-        </div>
+        <>
+          <div className="backup-recovery-active">
+            <ShieldCheck size={14} aria-hidden="true" />
+            <span>{t('txt_backup_signer_key_exported', { keyId: exported.keyId })}</span>
+          </div>
+          {!exported.slhKeyId || !exported.slhPublicKey ? (
+            <p className="backup-recovery-note" role="alert">
+              {t('txt_backup_signer_key_export_no_slh')}
+            </p>
+          ) : null}
+        </>
       ) : null}
 
       <div className="backup-recovery-block">
@@ -285,7 +316,11 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
         </div>
 
         <h4>{t('txt_backup_signer_key_pinned_list')}</h4>
-        {pinned.length === 0 ? (
+        {pinnedState === 'loading' ? (
+          <p className="backup-recovery-note">{t('txt_loading')}</p>
+        ) : pinnedState === 'error' ? (
+          <p className="backup-recovery-note" role="alert">{t('txt_load_failed')}</p>
+        ) : pinned.length === 0 ? (
           <p className="backup-recovery-note">{t('txt_backup_signer_key_pinned_none')}</p>
         ) : (
           <ul className="backup-pinned-signer-list">
@@ -296,8 +331,9 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
                 <button
                   type="button"
                   className="btn btn-danger small"
+                  aria-label={`${t('txt_backup_signer_key_unpin')} ${signerLegLabel(key.publicKey)} ${key.keyId}`}
                   disabled={busy || !masterPassword.trim()}
-                  onClick={() => void handleRemove(key.keyId)}
+                  onClick={() => void handleRemove(key)}
                 >
                   <Trash2 size={14} className="btn-icon" />
                   {t('txt_backup_signer_key_unpin')}

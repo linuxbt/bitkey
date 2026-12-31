@@ -20,6 +20,7 @@ import {
   readBackupArchiveManifest,
   verifyBackupArchiveFileNameChecksum,
   unzipBackupArchiveEntries,
+  inlineBackupAttachmentEntries,
   validateBackupEntryName,
   validateZipEntrySizes,
 } from '../services/backup-archive';
@@ -374,7 +375,7 @@ interface RemoteAttachmentIndexPayload {
   /** Rebuild negative cache (deep600 #3): archives that failed
    * verification, keyed by file name, so forged zips are not
    * re-downloaded every run. Signed with the rest of the index. */
-  rebuildFailures?: Record<string, { sizeBytes: number; failedAt: string; attempts: number }>;
+  rebuildFailures?: Record<string, { sizeBytes: number; failedAt: string; attempts: number; failureKind?: 'auth' }>;
   blobs: Record<string, { sizeBytes: number; sha256Hex?: string; updatedAt: string }>;
   /**
    * ML-DSA signature over the canonical index contents (see
@@ -397,7 +398,7 @@ interface RemoteAttachmentIndex {
   blobs: Map<string, { sizeBytes: number; sha256Hex?: string }>;
   archives: Map<string, string[]>;
   archiveRegisteredAt: Map<string, string>;
-  rebuildFailures: Map<string, { sizeBytes: number; failedAt: string; attempts: number }>;
+  rebuildFailures: Map<string, { sizeBytes: number; failedAt: string; attempts: number; failureKind?: 'auth' }>;
   destinationBinding: string;
   generation: number;
   /** True when an index file was actually present on the destination. */
@@ -475,7 +476,8 @@ function canonicalRemoteAttachmentIndex(
     .sort(([a], [b]) => a.localeCompare(b, 'en'));
   const rebuildFailures = Array.from((index.rebuildFailures || new Map()).entries())
     .sort(([a], [b]) => a.localeCompare(b, 'en'))
-    .map(([fileName, entry]) => [fileName, entry.sizeBytes, entry.failedAt, entry.attempts]);
+    .map(([fileName, entry]) => [fileName, entry.sizeBytes, entry.failedAt, entry.attempts,
+      ...(entry.failureKind ? [entry.failureKind] : [])]);
   return JSON.stringify({
     version: 1,
     destinationBinding: index.destinationBinding || '',
@@ -496,6 +498,39 @@ const REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE = 11;
 // same-size corrupt blob must be replaced), plus directory ensures.
 const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 11;
 const REMOTE_ATTACHMENT_RESTORE_BATCH_SIZE = 40;
+
+export const REMOTE_ATTACHMENT_SYNC_BATCH_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Chunk attachment-sync items by BOTH count (subrequest budget)
+ * and bytes: count-only batches let eleven 100 MiB blobs ride one
+ * DO chunk (stat/download/put/read-back each), blowing the DO's
+ * memory/CPU envelope. A single blob over the byte budget travels
+ * alone — it still has to sync.
+ */
+export function chunkRemoteAttachmentSyncItems<T extends { sizeBytes: number }>(
+  items: T[],
+  maxCount: number,
+  maxBytes: number = REMOTE_ATTACHMENT_SYNC_BATCH_MAX_BYTES
+): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+  for (const item of items) {
+    const size = Number.isFinite(item.sizeBytes) && item.sizeBytes > 0
+      ? item.sizeBytes : 0;
+    if (current.length
+        && (current.length >= maxCount || currentBytes + size > maxBytes)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += size;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
 
 function countRemotePathSegments(value: string): number {
   return String(value || '').replace(/\\/g, '/').split('/').filter(Boolean).length;
@@ -625,16 +660,18 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
   if (rawFailures !== undefined && !isPlainRecord(rawFailures)) {
     throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid rebuild failures)');
   }
-  const rebuildFailures = new Map<string, { sizeBytes: number; failedAt: string; attempts: number }>();
+  const rebuildFailures = new Map<string, { sizeBytes: number; failedAt: string; attempts: number; failureKind?: 'auth' }>();
   for (const [key, value] of Object.entries(rawFailures || {})) {
     if (!key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH || !isPlainRecord(value)
       || typeof value.sizeBytes !== 'number' || !Number.isSafeInteger(value.sizeBytes) || value.sizeBytes < 0
       || typeof value.failedAt !== 'string' || !Number.isFinite(Date.parse(value.failedAt))
-      || typeof value.attempts !== 'number' || !Number.isSafeInteger(value.attempts) || value.attempts < 1) {
+      || typeof value.attempts !== 'number' || !Number.isSafeInteger(value.attempts) || value.attempts < 1
+      || (value.failureKind !== undefined && value.failureKind !== 'auth')) {
       throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid rebuild failure entry)');
     }
     rebuildFailures.set(key, {
       sizeBytes: value.sizeBytes, failedAt: value.failedAt, attempts: value.attempts,
+      ...(value.failureKind === 'auth' ? { failureKind: 'auth' as const } : {}),
     });
   }
   if (rebuildFailures.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
@@ -972,7 +1009,8 @@ export async function saveRemoteAttachmentIndex(
     || Array.from(index.rebuildFailures.entries()).some(([key, entry]) => invalidKey(key)
       || !Number.isSafeInteger(entry?.sizeBytes) || entry.sizeBytes < 0
       || typeof entry?.failedAt !== 'string' || !Number.isFinite(Date.parse(entry.failedAt))
-      || !Number.isSafeInteger(entry?.attempts) || entry.attempts < 1)) {
+      || !Number.isSafeInteger(entry?.attempts) || entry.attempts < 1
+      || (entry?.failureKind !== undefined && entry.failureKind !== 'auth'))) {
     throw new Error('Remote attachment index exceeds size limits; refusing to save');
   }
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
@@ -1162,19 +1200,22 @@ export async function rebuildRemoteArchiveRegistry(
       && !index.archives.has(item.name))
     .sort((a, b) => a.name.localeCompare(b.name, 'en'));
   const maxPerRun = options.maxPerRun ?? REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_PER_RUN;
-  const { verifyBackupArchiveManifestSignature } = await import('../services/backup-v4');
+  const { verifyBackupArchiveManifestSignatureDetailed } = await import('../services/backup-v4');
   // Known archive generations, for copy detection (deep600 MH1).
   const seenGenerations = new Set<string>();
   for (const [fileName, refs] of index.archives.entries()) {
     const exportedAt = index.archiveRegisteredAt.get(fileName);
     if (exportedAt) seenGenerations.add(`${exportedAt}|${[...refs].sort().join(',')}`);
   }
-  const recordFailure = (fileName: string, sizeBytes: number): void => {
+  const recordFailure = (
+    fileName: string, sizeBytes: number, failureKind?: 'auth',
+  ): void => {
     const previous = index.rebuildFailures.get(fileName);
     index.rebuildFailures.set(fileName, {
       sizeBytes,
       failedAt: new Date().toISOString(),
       attempts: (previous?.attempts || 0) + 1,
+      ...(failureKind ? { failureKind } : {}),
     });
     if (index.rebuildFailures.size > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES) {
       const oldest = Array.from(index.rebuildFailures.entries())
@@ -1205,8 +1246,14 @@ export async function rebuildRemoteArchiveRegistry(
         negativeCached.push(fileName);
         continue;
       }
-      const backoffMs = Math.min(
-        7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000 * 2 ** Math.min(failure.attempts - 1, 10));
+      // Auth failures (well-formed archive, no trusted key yet)
+      // retry after a minute: pinning the signer key must make
+      // the archive registrable on the next run, not after the
+      // structural-forgery backoff (1h doubling to 7d).
+      const backoffMs = failure.failureKind === 'auth'
+        ? 60 * 1000
+        : Math.min(7 * 24 * 60 * 60 * 1000,
+            60 * 60 * 1000 * 2 ** Math.min(failure.attempts - 1, 10));
       if (Date.now() - Date.parse(failure.failedAt) < backoffMs) {
         negativeCached.push(fileName);
         continue;
@@ -1280,9 +1327,25 @@ export async function rebuildRemoteArchiveRegistry(
         skipped.push(fileName);
         continue;
       }
-      const verified = await verifyBackupArchiveManifestSignature(env, manifestBytes, signatureBytes);
+      let detailed = await verifyBackupArchiveManifestSignatureDetailed(
+        env, manifestBytes, signatureBytes);
+      if (!detailed.verified) {
+        // Legacy inline archives signed attachmentsHash over the
+        // inline attachments/* entries; retry once with those
+        // entries (capped unzip of the already-downloaded bytes)
+        // before negative-caching the archive.
+        const inlineEntries = await inlineBackupAttachmentEntries(file.bytes)
+          .catch(() => []);
+        if (inlineEntries.length) {
+          detailed = await verifyBackupArchiveManifestSignatureDetailed(
+            env, manifestBytes, signatureBytes,
+            { inlineAttachmentEntries: inlineEntries });
+        }
+      }
+      const verified = detailed.verified;
       if (!verified) {
-        recordFailure(fileName, listedSize || file.bytes.byteLength);
+        recordFailure(fileName, listedSize || file.bytes.byteLength,
+          detailed.authFailure ? 'auth' : undefined);
         skipped.push(fileName);
         continue;
       }
@@ -1790,11 +1853,11 @@ export async function executeConfiguredBackup(
         };
       });
       const attachmentSyncBatchSize = getRemoteAttachmentSyncBatchSize(destination);
-      for (let i = 0; i < syncAttachments.length; i += attachmentSyncBatchSize) {
+      for (const chunk of chunkRemoteAttachmentSyncItems(
+        syncAttachments, attachmentSyncBatchSize)) {
         await touchLease();
         await assertRunStillValid('attachment sync chunk');
-        await uploadRemoteAttachmentChunk(
-          env, destination, syncAttachments.slice(i, i + attachmentSyncBatchSize), fencing);
+        await uploadRemoteAttachmentChunk(env, destination, chunk, fencing);
       }
       for (const attachment of archive.manifest.attachmentBlobs || []) {
         index.blobs.set(attachment.blobName, {
@@ -2609,15 +2672,20 @@ export async function verifyRemoteBackupArchiveSignature(
           }),
         });
       const payload = await response.json().catch(() => null) as
-        { verified?: boolean; error?: string } | null;
+        { verified?: boolean; error?: string; warning?: string | null } | null;
       if (!response.ok || payload?.verified !== true) {
         throw new Error(payload?.error || 'Backup signature verification failed');
       }
-    } else {
-      const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
-      await assertPlaintextRestoreSignature(env, verifyFiles);
+      return {
+        signatureVerified: true,
+        warning: typeof payload.warning === 'string' && payload.warning
+          ? payload.warning : null,
+        hasInner,
+      };
     }
-    return { signatureVerified: true, warning: null, hasInner };
+    const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
+    const warning = await assertPlaintextRestoreSignature(env, verifyFiles);
+    return { signatureVerified: true, warning, hasInner };
   } catch (error) {
     return fail(error instanceof Error && error.message
       ? `Backup signature verification failed: ${error.message}`
@@ -3720,7 +3788,9 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         : 0)
       : null;
     const warnings: string[] = [];
-    if (!signaturePrecheck.signatureVerified && signaturePrecheck.warning) {
+    // Verified-with-warning (legacy single-signature archive under
+    // a dual pin) surfaces too, not only verification failures.
+    if (signaturePrecheck.warning) {
       warnings.push(signaturePrecheck.warning);
     }
     if (legacyExternalAttachmentsWithoutHash) {
@@ -4966,11 +5036,15 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   const verificationError = await requireBackupRepairVerification(actorUser, body, env, stepUpResult);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   try {
-    const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
-    await addTrustedBackupSignerKey(env, keyId, String(body?.publicKey || ''));
-    if (hasSlhLeg) {
-      await addTrustedBackupSignerKey(env, slhKeyId, String(body?.slhPublicKey || ''));
-    }
+    const { addTrustedBackupSignerKeys } = await import('../services/backup-v4');
+    // Both legs in one batch: a failure must not leave a
+    // single-leg pin set behind.
+    await addTrustedBackupSignerKeys(env, [
+      { keyId, publicKey: String(body?.publicKey || '') },
+      ...(hasSlhLeg
+        ? [{ keyId: slhKeyId, publicKey: String(body?.slhPublicKey || '') }]
+        : []),
+    ]);
     // deep19440: operation already committed; audit best-effort.
     await writeAuditBestEffort('Trusted signer key addition', () => writeAuditEvent(
       new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {

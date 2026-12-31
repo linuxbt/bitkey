@@ -2,6 +2,7 @@ import { Env, TokenResponse, User } from '../types';
 import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { isApiKeyEnabled, isSendEnabled } from '../../shared/features';
 import { StorageService, primaryConsistentDb } from '../services/storage';
+import { UserWriteConflictError } from '../services/storage-user-repo';
 import { AuthService } from '../services/auth';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { jsonResponse, errorResponse, identityErrorResponse } from '../utils/response';
@@ -938,7 +939,24 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // password + 2FA), refresh and trusted-device tokens. CAS on the
         // previous stamp makes a concurrent change abort the whole batch
         // instead of leaving a half-recovered account.
-        await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+        try {
+          await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+        } catch (error) {
+          if (error instanceof UserWriteConflictError) {
+            // Correct password+code, lost stamp race: refund the
+            // login/account budget slots instead of charging a
+            // valid attempt against the 5/hour budgets.
+            await storage.batchStatements(
+              rateLimit.loginRefundStatements(
+                loginIdentifier, loginCheck.reservationKey,
+                accountIdentifier, accountCheck.windowAnchor)
+            ).catch(() => undefined);
+            return identityErrorResponse(
+              'Account changed concurrently; retry the login',
+              'invalid_grant', 409);
+          }
+          throw error;
+        }
         notifyUserLogout(env, user.id);
         // Stripping every second factor via the recovery code is one
         // of the most security-relevant events on the account; it must

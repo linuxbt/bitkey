@@ -270,7 +270,7 @@ The offline record and opt-in preference use a randomly salted account hash to a
 
 ## Security upgrade and backup compatibility
 
-Variable count, in one place: without remote backups there are five variables — `ADMIN_SETUP_KEY`, `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `WEBAUTHN_RP_ID` (or `WEBAUTHN_ALLOWED_ORIGINS` instead, or both — with both set there are six variables and five remain after registration; the RP ID then comes from `WEBAUTHN_RP_ID` and the allowed origins are the union of both) as runtime Secrets, plus the `SKIP_DEPENDENCY_INSTALL=1` build variable; delete `ADMIN_SETUP_KEY` after registering the first administrator, leaving four. Remote backups add three more Secrets: `BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ALLOWED_HOSTS` and `BACKUP_ENCRYPTION_KEY`. `JWT_SECRET` is a strong random string of at least 32 characters and `ACCOUNT_ENCRYPTION_KEY` a 32-byte random value encoded as standard Base64 (44 characters ending in `=`), each generated independently. Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
+Variable count, in one place: without remote backups there are five variables — `ADMIN_SETUP_KEY`, `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `WEBAUTHN_RP_ID` (or `WEBAUTHN_ALLOWED_ORIGINS` instead, or both — with both set there are six variables and five remain after registration; the RP ID then comes from `WEBAUTHN_RP_ID` and the allowed origins are the union of both) as runtime Secrets, plus the `SKIP_DEPENDENCY_INSTALL=1` build variable; delete `ADMIN_SETUP_KEY` after registering the first administrator, leaving four. Remote backups add two more Secrets (`BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ALLOWED_HOSTS`); `BACKUP_ENCRYPTION_KEY` is the optional inner-layer key for any backup, local or remote. `JWT_SECRET` is a strong random string of at least 32 characters and `ACCOUNT_ENCRYPTION_KEY` a 32-byte random value encoded as standard Base64 (44 characters ending in `=`), each generated independently. Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
 
 **Remote backup upgrade**
 
@@ -415,7 +415,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
    - **Required:** `JWT_SECRET` — strong random string, at least 32 characters (64 hex chars recommended).
    - **Required:** `ACCOUNT_ENCRYPTION_KEY` — 32 random bytes as standard Base64 (44 characters ending in `=`).
    - **Remote backup only:** `BACKUP_SETTINGS_ENCRYPTION_KEY` — needed only for remote backups; another independent 32-byte standard-Base64 value, required before saving WebDAV/S3 backup settings. Do not set it if you do not use remote backups.
-   - **Remote backup only:** `BACKUP_ENCRYPTION_KEY` — needed only for remote backups (recommended then); another independent 32-byte standard-Base64 value; inner XAES-256-GCM backup layer so a restore uploads only ciphertext (unset keeps single-layer backups whose restore uploads the plaintext archive). Once inner-layer backups exist, losing it makes them unrestorable.
+   - **Backup inner layer (recommended for any backup, local or remote):** `BACKUP_ENCRYPTION_KEY` — another independent 32-byte standard-Base64 value; inner XAES-256-GCM layer applied to every backup archive (local downloads included, not remote-only) so a restore uploads only ciphertext (unset keeps single-layer backups whose restore uploads the plaintext archive). Once inner-layer backups exist, losing it makes them unrestorable.
    - **Required (temporary):** `ADMIN_SETUP_KEY` — one-time first-administrator key you choose (strong random string; type **Secret**, not Text); delete it after registration.
    - **Required:** `WEBAUTHN_RP_ID` — bare hostname of your domain (no protocol), required for web-vault passkeys; alternatively `WEBAUTHN_ALLOWED_ORIGINS` with `https://<your-domain>` (no trailing slash). Either one or both may be set; with both, the RP ID is `WEBAUTHN_RP_ID` and the allowed origins are the union of both variables.
    - **Remote backup only:** `BACKUP_ALLOWED_HOSTS` — comma-separated exact trusted hostnames (type **Secret**).
@@ -490,7 +490,7 @@ npx --no-install wrangler secret put JWT_SECRET -c wrangler.kv.toml
 npx --no-install wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
 # Remote backup only; required before saving WebDAV/S3 backup settings:
 npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
-# Optional, remote backup only (recommended then); inner backup layer,
+# Optional, recommended for any backup (local or remote); inner backup layer,
 # keep permanently once inner-layer backups exist:
 npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # One-time first-administrator key you choose; delete after registration:

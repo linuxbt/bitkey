@@ -211,7 +211,7 @@ export async function saveSend(
   db: D1Database,
   safeBind: SafeBind,
   send: Send,
-  options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}
+  options: { mustExist?: boolean; expectedUpdatedAt?: string; expectedSecurityStamp?: string } = {}
 ): Promise<boolean> {
   if (options.mustExist && !options.expectedUpdatedAt) {
     // Fail closed before any KDF work: without the version the handler
@@ -249,7 +249,14 @@ export async function saveSend(
     // deliberately never updates it, so a full-row save cannot reopen
     // a completed upload or steal a claim.
     'INSERT INTO sends(id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date, file_upload_pending, file_upload_pending_since) ' +
-    'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+    // Creation stamp predicate (when the caller read the stamp at
+    // entry): a Send created across a user-key rotation must not
+    // land wrapped under the old key after the rotation commits.
+    // Predicate failure inserts nothing and reports changes=0.
+    (options.expectedSecurityStamp
+      ? 'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
+        'WHERE EXISTS(SELECT 1 FROM users WHERE id = ? AND security_stamp = ?) '
+      : 'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ') +
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, name=excluded.name, notes=excluded.notes, data=excluded.data, key=excluded.key, ' +
     'password_hash=excluded.password_hash, password_salt=excluded.password_salt, password_iterations=excluded.password_iterations, auth_type=excluded.auth_type, emails=excluded.emails, ' +
@@ -281,7 +288,9 @@ export async function saveSend(
     send.expirationDate,
     send.deletionDate,
     send.fileUploadPending ?? SEND_FILE_UPLOAD_COMPLETED,
-    send.fileUploadPendingSince ?? null
+    send.fileUploadPendingSince ?? null,
+    ...(options.expectedSecurityStamp
+      ? [send.userId, options.expectedSecurityStamp] : [])
   ).run();
   return result.meta.changes >= 1;
 }
