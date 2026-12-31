@@ -213,7 +213,7 @@ test('deep31440 export: user-key fallback beside a damaged item key', async () =
     userMacB64: bytesToBase64(userMac),
   });
   assert.match(doc, /Recovered/);
-  assert.match(doc, /user@example\.test/);
+  assert.ok(doc.includes('user@example.test'));
 });
 
 test('deep31440 export/backup wiring: split warnings, no plaintext ZIP', () => {

@@ -350,8 +350,7 @@ test('rotation race: equivalent-domain write refuses a stamp moved after proof',
     f.env, OWNER);
   assert.equal(refused.status, 409, await refused.clone().text());
   const row = f.one('SELECT equivalent_domains AS domains FROM domain_settings');
-  assert.match(row.domains, /example\.com/);
-  assert.doesNotMatch(row.domains, /other\.test/);
+  assert.deepEqual(JSON.parse(row.domains), [['example.com', 'example.org']]);
 });
 
 function legacyCipher(over: Record<string, unknown>): any {
