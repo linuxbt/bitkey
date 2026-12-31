@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { unzipSync, zipSync } from 'fflate';
-import { buildBackupArchive, parseBackupArchive } from '../src/services/backup-archive';
+import { unzipSync } from 'fflate';
+import { buildBackupArchive } from '../src/services/backup-archive';
 import {
   addTrustedBackupSignerKey,
   assertPlaintextRestoreSignature,
