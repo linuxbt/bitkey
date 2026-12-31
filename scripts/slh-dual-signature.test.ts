@@ -281,7 +281,7 @@ test('SLH signer row tamper and replay fail closed', async (ctx) => {
     /not authenticated/);
 });
 
-test('remote attachment index is dual-signed; legacy index still verifies', async (ctx) => {
+test('remote attachment index is dual-signed; legacy single index refused once SLH exists', async (ctx) => {
   const { env } = await fixture(ctx);
   const payload = JSON.stringify({ blobs: {}, archives: {} });
   const signature = await signRemoteAttachmentIndex(env, payload);
@@ -291,7 +291,9 @@ test('remote attachment index is dual-signed; legacy index still verifies', asyn
   const stripped = { ...signature };
   delete stripped.slhSignature;
   assert.equal(await verifyRemoteAttachmentIndexSignature(env, payload, stripped), false);
-  // Legacy single-signed index (pre-upgrade shape) still verifies.
+  // Legacy single-signed index (pre-upgrade shape): refused now
+  // that this instance has an SLH signer row (closeout P0-2) —
+  // the caller rebuilds unauthenticated and skips prune.
   const signer = await ensureBackupSignerKey(env);
   try {
     const signedAt = new Date().toISOString();
@@ -309,7 +311,7 @@ test('remote attachment index is dual-signed; legacy index still verifies', asyn
         attachmentsHash: '',
       }, signer.alg),
     };
-    assert.equal(await verifyRemoteAttachmentIndexSignature(env, payload, legacy), true);
+    assert.equal(await verifyRemoteAttachmentIndexSignature(env, payload, legacy), false);
   } finally {
     signer.privateKey.fill(0);
   }

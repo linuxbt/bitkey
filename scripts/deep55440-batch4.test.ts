@@ -87,8 +87,13 @@ test('F1: offline-unlock toggle reports the persisted state when storage is bloc
   }
   // Settings renders the returned (persisted) state; logout cleanup
   // steps are isolated so one throw cannot abort the rest.
+  // closeout P2: enabling requires master-password proof first;
+  // the persisted-state render now happens in the proof branch
+  // (and immediately when disabling).
   assert.match(read('webapp/src/components/SettingsPage.tsx'),
-    /setOfflineUnlock\(setOfflineUnlockEnabled\(props\.profile\.email, event\.currentTarget\.checked\)\)/);
+    /setOfflineUnlock\(setOfflineUnlockEnabled\(props\.profile\.email, true\)\)/);
+  assert.match(read('webapp/src/components/SettingsPage.tsx'),
+    /openMasterPasswordPrompt\('enableOfflineUnlock'\)/);
   assert.match(read('webapp/src/App.tsx'),
     /for \(const cleanup of \[\s*\(\) => setSession\(null\),[\s\S]{0,500}clearWebsiteIconCache\(\),[\s\S]{0,200}\]\) \{\s*try \{ cleanup\(\); \} catch/);
 });

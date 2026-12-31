@@ -105,6 +105,7 @@ interface CentralEntry {
   flags: number;
   diskStart: number;
   localHeaderOffset: number;
+  nameBytes: Uint8Array;
 }
 
 function parseCentralDirectory(bytes: Uint8Array): CentralEntry[] {
@@ -116,6 +117,11 @@ function parseCentralDirectory(bytes: Uint8Array): CentralEntry[] {
   const scanFloor = Math.max(0, length - 22 - 65535);
   for (let i = length - 22; i >= scanFloor; i -= 1) {
     if (readU32(bytes, i) === EOCD_SIGNATURE) {
+      // closeout P1-9: the declared comment length must land
+      // exactly on EOF. A signature found inside a comment (or
+      // trailing garbage after the real EOCD) otherwise lets a
+      // forged record shadow the real central directory.
+      if (i + 22 + readU16(bytes, i + 20) !== length) continue;
       eocd = i;
       break;
     }
@@ -175,6 +181,7 @@ function parseCentralDirectory(bytes: Uint8Array): CentralEntry[] {
       flags,
       diskStart,
       localHeaderOffset,
+      nameBytes: bytes.slice(nameStart, nameStart + nameLength),
     });
     cursor = entryEnd;
   }
@@ -199,6 +206,18 @@ function extractEntry(bytes: Uint8Array, entry: CentralEntry): Uint8Array {
   const localFlags = readU16(bytes, localOffset + 6);
   if (localFlags & 0x2041) {
     throw invalidZip(`entry is encrypted: ${name}`);
+  }
+  // closeout P1-9: the local header name must equal the central
+  // directory name byte-for-byte. Tools that read local headers
+  // (streaming unzip) and tools that read the central directory
+  // otherwise extract different names for the same bytes — a
+  // parser differential a forged archive can hide behind.
+  const localNameLength = readU16(bytes, localOffset + 26);
+  if (localNameLength !== entry.nameBytes.length
+      || localOffset + 30 + localNameLength > bytes.length
+      || entry.nameBytes.some(
+        (byte, index) => bytes[localOffset + 30 + index] !== byte)) {
+    throw invalidZip(`entry local header name does not match central directory: ${name}`);
   }
   // The compressed length comes from the central directory, so a
   // data descriptor (flag bit 3) after the data needs no handling.

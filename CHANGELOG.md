@@ -62,14 +62,28 @@ All notable changes to Bitkey are recorded here. Version history before
 ### Security
 
 - Bitkey's own crypto surfaces are fixed at the highest NIST category:
-  ML-KEM-1024 hybrid with P-384, and ML-DSA-87. There is no downgrade
-  configuration, and legacy/RSA-wrapped unlock copies and cross-device
-  login approvals are deleted rather than disabled. RSA remains only in
-  the account key-pair fields the Bitwarden client protocol requires.
+  ML-KEM-1024 hybrid with P-384, ML-DSA-87 and SLH-DSA-SHA2-256f.
+  There is no downgrade configuration, and legacy/RSA-wrapped unlock
+  copies and cross-device login approvals are deleted rather than
+  disabled. RSA remains only in the account key-pair fields the
+  Bitwarden client protocol requires.
 - Instance backups use the Backup V4 hybrid format
-  (ML-KEM-1024 + P-384 + XAES-256-GCM) signed with ML-DSA-87; the Worker
-  holds only backup public keys, and recovery private keys stay offline
-  with the operator.
+  (ML-KEM-1024 + P-384 + XAES-256-GCM), container formatVersion 3
+  with HKDF-SHA512 key derivation, dual-signed with ML-DSA-87 +
+  SLH-DSA-SHA2-256f (both legs must verify; legacy single-signed
+  archives remain restorable, and a single-signed remote attachment
+  index is refused once an SLH signer/pin exists). Signer private-key
+  seals and the backup-settings envelope are AAD-bound. The Worker
+  holds only backup public keys, and recovery private keys stay
+  offline with the operator.
+- True user-key rotation (emergency containment): Settings →
+  Master password → "Rotate vault encryption key" generates a fresh
+  vault key in the browser, re-encrypts the whole vault, and commits
+  atomically with session revocation and old-key wrapping clearance
+  in the same batch. All devices sign out; old backups become
+  invalid and must be recreated. A legacy attachment encrypted
+  directly under the old key blocks rotation with instructions
+  instead of being stranded.
 - Remote backups gained an optional inner encryption layer:
   `BACKUP_ENCRYPTION_KEY` (another independent random 32-byte value in
   standard Base64, set as a Secret) XAES-256-GCM-encrypts the backup

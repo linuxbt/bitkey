@@ -31,7 +31,7 @@ test('numeric epoch and invalid ISO deletion dates purge safely', () => {
   assert.equal(isSendDeletionDue(send('2026-12-25T00:00:00.000Z'), now), true);
   const purge = read('src/handlers/ciphers.ts');
   assert.match(purge, /date\(\$\{trashedAt\}\) IS NOT NULL/);
-  assert.match(purge, /length\(\$\{trashedAt\}\) BETWEEN 10 AND 13/);
+  assert.match(purge, /length\(\$\{trashedAt\}\) IN \(10, 13\)/);
   const repo = read('src/services/storage-cipher-repo.ts');
   assert.match(repo, /date\(\$\{TRASHED_AT_EXPRESSION\}\) IS NOT NULL/);
 });

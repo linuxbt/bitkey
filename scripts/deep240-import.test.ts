@@ -97,7 +97,7 @@ test('6: chunking bounds estimated wire bytes, not only item count', () => {
     ciphers: Array.from({ length: 5001 }, (_, i) => ({ type: 1, name: `I${i}` })),
     folders: [], folderRelationships: [],
   };
-  assert.equal(chunkImportPayload(tiny).length, 2);
+  assert.equal(chunkImportPayload(tiny).length, 6); // 1000/chunk (closeout P2)
 });
 
 test('7: NodeWarden JSON export with ~24MiB attachments fits the import cap', async () => {

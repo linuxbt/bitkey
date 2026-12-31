@@ -903,7 +903,7 @@ export async function bulkDeleteCiphers(
         if (options.trashedBefore) {
           sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
             + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND unixepoch(${TRASHED_AT_EXPRESSION}, 'subsec') < unixepoch(?, 'subsec'))`
-            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
+            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) IN (10, 13) AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
             + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000))`;
           binds.push(options.trashedBefore, options.trashedBefore);
         }
@@ -923,7 +923,7 @@ export async function bulkDeleteCiphers(
           // deep2160: purge-due requires a text ISO-prefixed stamp.
           sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
             + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND unixepoch(${TRASHED_AT_EXPRESSION}, 'subsec') < unixepoch(?, 'subsec'))`
-            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
+            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) IN (10, 13) AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
             + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000))`;
           binds.push(options.trashedBefore, options.trashedBefore);
         }

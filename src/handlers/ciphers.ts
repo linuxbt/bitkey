@@ -2606,6 +2606,9 @@ export function cipherToResponse(
   if (Number(cipher.type) === 5 && isValidEncString(cipher.name)) {
     const placeholder = cipher.name.trim();
     normalizedSshKey = {
+      // closeout P1-6: unknown stored sshKey fields ride along;
+      // only the known placeholders are filled over them.
+      ...(normalizedSshKey || {}),
       privateKey: normalizedSshKey?.privateKey || placeholder,
       publicKey: normalizedSshKey?.publicKey || placeholder,
       keyFingerprint: normalizedSshKey?.keyFingerprint || placeholder,
@@ -4737,14 +4740,14 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
     `(${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL AND unixepoch(${trashedAt}, 'subsec') < unixepoch(?, 'subsec'))` +
     // Numeric epoch column (seconds or ms, stored as text by TEXT
     // affinity): purge once the epoch is past the cutoff.
-    ` OR (${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
+    ` OR (${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) IN (10, 13) AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
     `AND (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000)` +
     // deep23040: order the bounded batch by the same instant the due
     // predicate compares (offset ISO / epoch stamps sort wrong
     // lexically, so the oldest due rows could starve behind newer
     // ones batch after batch).
     `) ORDER BY (CASE WHEN ${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL THEN unixepoch(${trashedAt}, 'subsec') * 1000 ` +
-    `WHEN ${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
+    `WHEN ${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) IN (10, 13) AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
     `THEN (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) END) ASC LIMIT 200`
   ).bind(cutoff, cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];

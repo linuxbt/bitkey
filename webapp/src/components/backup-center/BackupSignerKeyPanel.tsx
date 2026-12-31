@@ -22,23 +22,50 @@ function isSignerNotCreatedError(error: unknown): boolean {
   return /signer key has not been created yet|run a backup first/i.test(message);
 }
 
-function parseSignerKeyJson(text: string): {
+type SignerLegs = {
   keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string;
-} | null {
+};
+
+// Decoded byte length of a base64url public key, or null when it
+// does not decode. Leg identity is by size: ML-DSA-87 = 2592 B,
+// SLH-DSA-SHA2-256f = 64 B.
+function publicKeyByteLength(publicKey: string): number | null {
+  try {
+    const normalized = publicKey.trim().replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    return atob(padded).length;
+  } catch {
+    return null;
+  }
+}
+
+function signerLegLabel(publicKey: string): string {
+  const length = publicKeyByteLength(publicKey);
+  if (length === 2592) return 'ML-DSA-87';
+  if (length === 64) return 'SLH-DSA-SHA2-256f';
+  return t('txt_backup_signer_key_leg_unknown');
+}
+
+// Returns the legs, 'partial-slh' when exactly one SLH field is
+// present (a truncated paste must refuse, not silently pin a
+// single leg), or null when the JSON itself is unusable.
+function parseSignerKeyJson(text: string): SignerLegs | 'partial-slh' | null {
   try {
     const parsed = JSON.parse(text) as {
       keyId?: unknown; publicKey?: unknown; slhKeyId?: unknown; slhPublicKey?: unknown;
     };
     if (typeof parsed.keyId === 'string' && parsed.keyId.trim()
       && typeof parsed.publicKey === 'string' && parsed.publicKey.trim()) {
-      const legs: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string } = {
+      const legs: SignerLegs = {
         keyId: parsed.keyId.trim(), publicKey: parsed.publicKey.trim(),
       };
+      const hasSlhKeyId = typeof parsed.slhKeyId === 'string' && !!parsed.slhKeyId.trim();
+      const hasSlhPublicKey = typeof parsed.slhPublicKey === 'string' && !!parsed.slhPublicKey.trim();
+      if (hasSlhKeyId !== hasSlhPublicKey) return 'partial-slh';
       // Dual-signature export carries the SLH-DSA leg too; pin both.
-      if (typeof parsed.slhKeyId === 'string' && parsed.slhKeyId.trim()
-        && typeof parsed.slhPublicKey === 'string' && parsed.slhPublicKey.trim()) {
-        legs.slhKeyId = parsed.slhKeyId.trim();
-        legs.slhPublicKey = parsed.slhPublicKey.trim();
+      if (hasSlhKeyId && hasSlhPublicKey) {
+        legs.slhKeyId = (parsed.slhKeyId as string).trim();
+        legs.slhPublicKey = (parsed.slhPublicKey as string).trim();
       }
       return legs;
     }
@@ -80,6 +107,12 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
       const signer = await props.onExportSignerPublicKey();
       setExported(signer);
       props.onNotify('success', t('txt_backup_signer_key_exported', { keyId: signer.keyId }));
+      if (!signer.slhKeyId || !signer.slhPublicKey) {
+        // No SLH leg yet: this export pins only one leg of the
+        // dual signature. Say so before it is filed away as the
+        // complete offline anchor.
+        props.onNotify('warning', t('txt_backup_signer_key_export_no_slh'));
+      }
     } catch (error) {
       if (isSignerNotCreatedError(error)) {
         setNotCreated(true);
@@ -95,11 +128,28 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
     }
   }
 
-  async function handlePin(candidate: { keyId: string; publicKey: string; slhKeyId?: string; slhPublicKey?: string } | null) {
+  async function handlePin(candidate: SignerLegs | 'partial-slh' | null) {
     if (pinning || !masterPassword.trim()) return;
+    if (candidate === 'partial-slh') {
+      props.onNotify('error', t('txt_backup_signer_key_pin_partial_slh'));
+      return;
+    }
     if (!candidate) {
       props.onNotify('error', t('txt_backup_signer_key_pin_invalid'));
       return;
+    }
+    if (publicKeyByteLength(candidate.publicKey) !== 2592
+      || (candidate.slhPublicKey
+        && publicKeyByteLength(candidate.slhPublicKey) !== 64)
+      || (candidate.slhKeyId
+        && candidate.slhKeyId.toLowerCase() === candidate.keyId.toLowerCase())) {
+      props.onNotify('error', t('txt_backup_signer_key_pin_invalid'));
+      return;
+    }
+    if (!candidate.slhKeyId || !candidate.slhPublicKey) {
+      // Old single-signed export: pinning is legitimate for old
+      // archives, but it is one leg only — never silent.
+      props.onNotify('warning', t('txt_backup_signer_key_pin_single_leg'));
     }
     setPinning(true);
     try {
@@ -121,6 +171,10 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
 
   async function handleRemove(keyId: string) {
     if (removingKeyId || !masterPassword.trim()) return;
+    const confirmText = pinned.length <= 1
+      ? `${t('txt_backup_signer_key_unpin_confirm', { keyId })} ${t('txt_backup_signer_key_unpin_last')}`
+      : t('txt_backup_signer_key_unpin_confirm', { keyId });
+    if (!window.confirm(confirmText)) return;
     setRemovingKeyId(keyId);
     try {
       await props.onRemovePinnedSignerKey(keyId, masterPassword, stepUpCode);
@@ -238,7 +292,7 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
             {pinned.map((key) => (
               <li key={key.keyId} className="backup-recovery-active">
                 <ShieldCheck size={14} aria-hidden="true" />
-                <span>{key.keyId}</span>
+                <span>{signerLegLabel(key.publicKey)} · {key.keyId}</span>
                 <button
                   type="button"
                   className="btn btn-danger small"

@@ -688,17 +688,17 @@ Keep `node_modules`, `.wrangler`, `.env`, secret files, real backups and databas
 The **user key** is the key that actually encrypts your vault items; your master password only wraps (encrypts) a copy of it. That distinction decides what helps after a leak:
 
 - **Changing the master password does not rotate the user key.** It re-wraps the *same* user key under the new password. Anyone who already holds the leaked user key plus any copy of your ciphertext (a synced client cache, an export, an old backup) can still decrypt it, no matter how often the password changes.
-- There is currently **no in-place user-key rotation**. Treat a leaked user key as permanent for everything encrypted under it, and contain it by moving to a fresh account (which gets a fresh user key) and rotating the credentials inside.
+- **Rotate the user key in place first.** Settings → Master password → "Rotate vault encryption key" (see "Rotating the vault encryption key (emergency only)" at the end of this guide) generates a fresh user key and re-encrypts the whole vault atomically; every device signs out and old backups become invalid. Anything already copied under the leaked key stays decryptable with it, so rotation contains the future, not the past — the steps below still apply. Only if rotation cannot run (for example a legacy attachment encrypted directly under the old key blocks it and cannot be removed first) fall back to moving to a fresh account, which gets a fresh user key.
 
 Containment steps, in order:
 
-1. **Cut off live access first.** Change the master password, revoke sessions and trusted devices, rotate or delete personal API keys, and reset 2FA/recovery codes. This stops new sign-ins; it does not undo the leak itself.
-2. **Assume every item is compromised.** Rotate the actual credentials at their sources — email and financial accounts first, then everything else: passwords, TOTP seeds, passkeys, API keys, SSH keys. Changing only the vault copy changes nothing.
-3. **Move to a fresh account.** Create a new account (on this instance or a fresh instance), export from the old account over a trusted device, import into the new one, and verify item counts and attachments before deleting anything.
-4. **Destroy old ciphertext.** Delete the old account and every backup/export made under the old user key; old archives stay decryptable with the leaked key forever. If the exposure may also have included the backup recovery private key or signer material, generate a new recovery key, re-pin the signer public key, and take fresh backups.
+1. **Rotate the vault encryption key in place** (above), then sign back in on a trusted device and take a fresh backup.
+2. **Cut off live access.** Change the master password, revoke sessions and trusted devices, rotate or delete personal API keys, and reset 2FA/recovery codes. This stops new sign-ins; it does not undo the leak itself.
+3. **Assume every item is compromised.** Rotate the actual credentials at their sources — email and financial accounts first, then everything else: passwords, TOTP seeds, passkeys, API keys, SSH keys. Changing only the vault copy changes nothing.
+4. **Destroy old ciphertext.** Delete every backup/export made under the old user key; old archives stay decryptable with the leaked key forever. If the exposure may also have included the backup recovery private key or signer material, generate a new recovery key, re-pin the signer public key, and take fresh backups.
 5. **If the instance itself was compromised**, also rotate `JWT_SECRET` — rotation alone only invalidates already-signed tokens and does not force re-login, so delete all devices to revoke their sessions (first complete one backup export or read the signer public key to trigger the signer re-seal, per the README upgrade steps) and review `ACCOUNT_ENCRYPTION_KEY` / `BACKUP_SETTINGS_ENCRYPTION_KEY` exposure with the same assumption: anything they protected must be re-issued, not just re-wrapped.
 
-Do not keep using the old account “because the password was changed” — that is exactly the case this section exists to prevent.
+Do not keep using the old user key “because the password was changed” — that is exactly the case this section exists to prevent.
 
 ## 12. Everyday maintenance
 

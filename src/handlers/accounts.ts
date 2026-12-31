@@ -58,7 +58,7 @@ function looksLikeXaesEncString(value: string): boolean {
     && /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value) && isCanonicalEncString(value);
 }
 
-function looksLikeWrappedUserKey(value: string): boolean {
+export function looksLikeWrappedUserKey(value: string): boolean {
   // 16-byte IV, 80-byte encrypted COSE user key and 32-byte HMAC.
   // deep43440 H2: every segment canonical (zero trailing bits).
   return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value)

@@ -92,6 +92,11 @@ export interface BackupFileIntegrityCheckResult {
    * attachments, so the confirm dialog must say so.
    */
   includesAttachments?: boolean | null;
+  /** Manifest skipped-attachment counts (null when unreadable). */
+  skippedPendingAttachments?: number | null;
+  skippedInvalidAttachments?: number | null;
+  /** Manifest innerEncryption marker (null when absent/unreadable). */
+  innerEncryption?: string | null;
 }
 
 /** Shown instead of attempting a server-side restore of a V4 archive. */
@@ -604,6 +609,9 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   attachmentStorage: 'inline' | 'external';
   externalAttachmentCount: number;
   includesAttachments: boolean | null;
+  skippedPendingAttachments: number | null;
+  skippedInvalidAttachments: number | null;
+  innerEncryption: string | null;
   archiveBoundsExceeded: boolean;
 } {
   let signedExportedAt: string | null = null;
@@ -612,6 +620,9 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   let attachmentStorage: 'inline' | 'external' = 'inline';
   let externalAttachmentCount = 0;
   let includesAttachments: boolean | null = null;
+  let skippedPendingAttachments: number | null = null;
+  let skippedInvalidAttachments: number | null = null;
+  let innerEncryption: string | null = null;
   // deep2040: whole-archive precheck from the central directory
   // (the filter sees every entry before anything inflates): entry
   // count, duplicate names and cumulative sizes are bounded like
@@ -660,7 +671,17 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
         attachmentStorage?: unknown;
         attachmentBlobs?: unknown;
         includes?: { attachments?: unknown } | null;
+        skippedPendingAttachments?: unknown;
+        skippedInvalidAttachments?: unknown;
+        innerEncryption?: unknown;
       };
+      const skippedCount = (value: unknown): number | null =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+          ? value : null;
+      skippedPendingAttachments = skippedCount(manifest?.skippedPendingAttachments);
+      skippedInvalidAttachments = skippedCount(manifest?.skippedInvalidAttachments);
+      innerEncryption = typeof manifest?.innerEncryption === 'string'
+        ? manifest.innerEncryption.slice(0, 64) : null;
       // deep49440 C1: only a real boolean counts; anything else
       // stays unknown (null), never guessed as included/excluded.
       if (typeof manifest?.includes?.attachments === 'boolean') {
@@ -692,18 +713,20 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     if (archiveBoundsExceeded) {
       return {
         signedExportedAt: null, manifestExportedAt: null, encryptedV4,
-        attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded,
+        attachmentStorage, externalAttachmentCount, includesAttachments,
+        skippedPendingAttachments, skippedInvalidAttachments, innerEncryption,
+        archiveBoundsExceeded,
       };
     }
   }
-  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded };
+  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, skippedPendingAttachments, skippedInvalidAttachments, innerEncryption, archiveBoundsExceeded };
 }
 
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded } = readLocalArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, skippedPendingAttachments, skippedInvalidAttachments, innerEncryption, archiveBoundsExceeded } = readLocalArchiveExportedAt(bytes);
   if (archiveBoundsExceeded) {
     throw new Error(t('txt_backup_archive_bounds_exceeded'));
   }
@@ -733,6 +756,9 @@ export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: str
     attachmentStorage,
     externalAttachmentCount,
     includesAttachments,
+    skippedPendingAttachments,
+    skippedInvalidAttachments,
+    innerEncryption,
   };
 }
 

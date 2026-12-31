@@ -181,6 +181,29 @@ function buildIntegrityWarningMessage(entry: PendingRestoreIntegrity): string {
   });
 }
 
+// closeout P1-8: local restore confirmations name the manifest
+// completeness warnings the remote inspect already surfaces —
+// skipped attachments (this backup does not contain them) and a
+// missing inner encryption layer (restore uploads plaintext).
+function buildLocalManifestWarnings(result: BackupFileIntegrityCheckResult | null | undefined): string {
+  if (!result) return '';
+  const warnings: string[] = [];
+  if (result.skippedPendingAttachments) {
+    warnings.push(t('txt_backup_warn_skipped_pending', {
+      count: String(result.skippedPendingAttachments),
+    }));
+  }
+  if (result.skippedInvalidAttachments) {
+    warnings.push(t('txt_backup_warn_skipped_invalid', {
+      count: String(result.skippedInvalidAttachments),
+    }));
+  }
+  if (result.innerEncryption !== 'xaes-256-gcm-v1') {
+    warnings.push(t('txt_backup_warn_no_inner_layer'));
+  }
+  return warnings.length ? ` ${warnings.join(' ')}` : '';
+}
+
 function buildExportedAtMessage(result: BackupFileIntegrityCheckResult | null | undefined): string {
   if (!result) return '';
   if (!result.exportedAt) return t('txt_backup_restore_exported_at_unknown');
@@ -1509,7 +1532,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         open={confirmLocalRestoreOpen}
         title={t('txt_backup_import')}
         message={selectedFile
-          ? `${t('txt_backup_selected_file_name', { name: selectedFile.name })} ${buildExportedAtMessage(pendingLocalIntegrity)}`
+          ? `${t('txt_backup_selected_file_name', { name: selectedFile.name })} ${buildExportedAtMessage(pendingLocalIntegrity)}${buildLocalManifestWarnings(pendingLocalIntegrity)}`
           : t('txt_backup_restore_note')}
         confirmText={t('txt_backup_import')}
         cancelText={t('txt_cancel')}
@@ -1578,7 +1601,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         open={confirmIntegrityWarningOpen}
         title={t('txt_backup_restore_checksum_warning_title')}
         message={pendingRestoreIntegrity
-          ? `${buildIntegrityWarningMessage(pendingRestoreIntegrity)} ${buildExportedAtMessage(pendingRestoreIntegrity.result)}${pendingRestoreIntegrity.source === 'remote' && pendingRestoreIntegrity.guidance ? ` ${pendingRestoreIntegrity.guidance}` : ''}`
+          ? `${buildIntegrityWarningMessage(pendingRestoreIntegrity)} ${buildExportedAtMessage(pendingRestoreIntegrity.result)}${pendingRestoreIntegrity.source === 'local' ? buildLocalManifestWarnings(pendingRestoreIntegrity.result) : ''}${pendingRestoreIntegrity.source === 'remote' && pendingRestoreIntegrity.guidance ? ` ${pendingRestoreIntegrity.guidance}` : ''}`
           : t('txt_backup_restore_checksum_warning_message_fallback')}
         variant="warning"
         confirmText={t('txt_backup_restore_checksum_warning_confirm')}

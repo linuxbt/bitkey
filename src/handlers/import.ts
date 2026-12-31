@@ -283,10 +283,12 @@ async function runBatchInChunks(db: D1Database, statements: D1PreparedStatement[
 // doubling everything that already committed, and rows the user has
 // since edited are never overwritten by the retry.
 //
-// The seed is the client's Idempotency-Key header when present (the web
-// vault mints one per selected file + import options and reuses it on
-// retry, which also covers plaintext imports whose re-encrypted payload
-// differs every attempt). Without a header (official Bitwarden clients)
+// The seed is the client's Idempotency-Key header bound to the
+// payload hash when present (the web vault mints one per selected
+// file + import options and reuses it on retry; a retry of the
+// same payload derives the same ids, while the same key with a
+// different payload imports instead of silently skipping).
+// Without a header (official Bitwarden clients)
 // the seed is a hash of the request body: their payload is already
 // encrypted and byte-stable across retries, so the same export
 // re-submitted is a no-op rather than a duplicate copy.
@@ -493,9 +495,17 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   if (idempotencyKeyHeader.length > 200 || /[^\x21-\x7e]/.test(idempotencyKeyHeader)) {
     return errorResponse('Invalid Idempotency-Key header', 400);
   }
+  // closeout P1-7: the header seed also binds the payload hash.
+  // Reusing one Idempotency-Key with a DIFFERENT payload used to
+  // derive the same deterministic ids, so the new items silently
+  // conflict-skipped against the old rows and never imported.
+  // Same key + same payload still derives identical ids (retry
+  // stays a no-op); different payload imports as its own rows.
+  const bodyHash = await sha256Hex(
+    JSON.stringify({ folders, ciphers, folderRelationships }));
   const idempotencySeed = idempotencyKeyHeader
-    ? `key:${idempotencyKeyHeader}`
-    : `body:${await sha256Hex(JSON.stringify({ folders, ciphers, folderRelationships }))}`;
+    ? `key:${idempotencyKeyHeader}:${bodyHash}`
+    : `body:${bodyHash}`;
 
   // Oversized folder names are skipped individually below (deep600):
   // rejecting the whole request let one poison folder abort its chunk

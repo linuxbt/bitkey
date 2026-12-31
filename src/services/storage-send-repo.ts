@@ -368,7 +368,7 @@ function sendDateStillFuturePredicate(column: string): string {
     `OR (length(${value}) = 10 ` +
     `AND ${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ` +
     `AND date(${value}) IS NOT NULL AND unixepoch(${value}, 'subsec') > unixepoch(?, 'subsec')) ` +
-    `OR (${value} GLOB '[0-9]*' AND length(${value}) BETWEEN 10 AND 13 ` +
+    `OR (${value} GLOB '[0-9]*' AND length(${value}) IN (10, 13) ` +
     `AND ${value} NOT GLOB '*[^0-9]*' ` +
     `AND (CASE WHEN length(${value}) <= 10 THEN CAST(${value} AS INTEGER) * 1000 ` +
     `ELSE CAST(${value} AS INTEGER) END) > ?))`;

@@ -2697,6 +2697,7 @@ export default function App() {
         kid: base64ToBytes(session.symMacKey),
       };
       const newKey = generateUserKey();
+      let rotatedRecoveryCode: string | null = null;
       try {
         const payload = await buildRotationPayload({
           ciphers: snapshot.ciphers,
@@ -2732,6 +2733,8 @@ export default function App() {
                   attachments: payload.attachments,
                 }),
               });
+            rotatedRecoveryCode =
+              response.headers.get('X-NodeWarden-New-Recovery-Code');
             if (!response.ok) {
               const detail = await response.json().catch(() => null) as
                 { message?: string } | null;
@@ -2750,6 +2753,12 @@ export default function App() {
         newKey.enc.fill(0);
         newKey.kid.fill(0);
         newKey.encoded.fill(0);
+      }
+      // A recovery code spent as step-up was rotated; the reload
+      // below would swallow the persistent toast authedFetch just
+      // dispatched, so the replacement is shown blocking first.
+      if (rotatedRecoveryCode) {
+        window.alert(t('txt_backup_recovery_code_rotated', { code: rotatedRecoveryCode }));
       }
       // Sessions were revoked server-side; force a fresh login so
       // this client unlocks with the new user key.

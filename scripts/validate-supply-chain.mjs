@@ -1145,10 +1145,19 @@ export function suppressionDirectiveProblems(entries) {
   return problems;
 }
 function rejectUnregisteredSuppressions() {
-  // Scan the code roots (non-test files) for suppression directives.
-  // Test files are excluded: they legitimately quote directive
-  // spellings as fixtures and are never shipped or scanned as sinks.
-  const ROOTS = ['src', 'webapp', 'scripts', 'shared'];
+  // Scan the whole tree (non-test code files) for suppression
+  // directives. closeout P1-10: the old src/webapp/scripts/shared
+  // roots missed .github workflows, root-level files and
+  // migrations, where a directive comment is just as effective.
+  // Only code extensions are read (markdown prose quoting a
+  // directive is not a suppression), root-level build/VCS dirs
+  // are skipped, and test files stay excluded: they legitimately
+  // quote directive spellings as fixtures and are never shipped
+  // or scanned as sinks.
+  const CODE_EXTENSIONS = new Set([
+    '.ts', '.tsx', '.js', '.mjs', '.cjs', '.yml', '.yaml',
+  ]);
+  const SKIP_ROOT_DIRS = new Set(['node_modules', 'dist', '.git', '.wrangler']);
   const entries = [];
   let unreadable = false;
   const walk = (dir, rel) => {
@@ -1158,16 +1167,18 @@ function rejectUnregisteredSuppressions() {
     } catch (error) {
       if (error && error.code === 'ENOENT') return;
       unreadable = true;
-      fail(`suppression scan: could not read ${rel} (${error?.code || error?.message || error}); failing closed`);
+      fail(`suppression scan: could not read ${rel || '.'} (${error?.code || error?.message || error}); failing closed`);
       return;
     }
     for (const dirent of dirents) {
-      const childRel = `${rel}/${dirent.name}`;
+      const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
       if (dirent.isDirectory() && !dirent.isSymbolicLink()) {
-        if (dirent.name !== 'node_modules' && dirent.name !== 'dist') {
+        if (rel !== '' || !SKIP_ROOT_DIRS.has(dirent.name)) {
           walk(path.join(dir, dirent.name), childRel);
         }
-      } else if (dirent.isFile() && !/\.test\.[^.]+$/.test(dirent.name)) {
+      } else if (dirent.isFile()
+        && CODE_EXTENSIONS.has(path.extname(dirent.name).toLowerCase())
+        && !/\.test\.[^.]+$/.test(dirent.name)) {
         try {
           entries.push({ file: childRel, content: readFileSync(path.join(dir, dirent.name), 'utf8') });
         } catch (error) {
@@ -1177,7 +1188,7 @@ function rejectUnregisteredSuppressions() {
       }
     }
   };
-  for (const root of ROOTS) walk(path.join(ROOT, root), root);
+  walk(ROOT, '');
   if (unreadable) return true;
   const problems = suppressionDirectiveProblems(entries);
   for (const problem of problems) fail(problem);

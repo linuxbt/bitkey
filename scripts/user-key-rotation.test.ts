@@ -9,6 +9,8 @@ import {
 } from '../webapp/src/lib/crypto';
 import { buildRotationPayload } from '../webapp/src/lib/user-key-rotation';
 
+const VALID_WRAPPED_KEY = `2.${'A'.repeat(22)}==|${'A'.repeat(107)}=|${'A'.repeat(43)}=`;
+
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
@@ -116,7 +118,7 @@ test('user key rotation: old key cannot decrypt new data, sessions revoked', asy
   const body = {
     masterPasswordHash: 'correct-client-hash',
     expectedRevision: snapshot.revision,
-    newKey: 'new-wrapped-key',
+    newKey: VALID_WRAPPED_KEY,
     ciphers: payload.ciphers,
     folders: payload.folders,
     sends: payload.sends,
@@ -142,7 +144,7 @@ test('user key rotation: old key cannot decrypt new data, sessions revoked', asy
   assert.equal(await decryptStr(folder.name, newKey.enc, newKey.kid), 'folder-secret');
   await assert.rejects(decryptStr(folder.name, oldKey.enc, oldKey.kid));
   const user = sqlite.prepare('SELECT * FROM users WHERE id = ?').get('owner') as any;
-  assert.equal(user.key, 'new-wrapped-key');
+  assert.equal(user.key, VALID_WRAPPED_KEY);
   assert.notEqual(user.security_stamp, 'stamp-1');
   assert.equal(user.api_key, null);
   assert.equal(
@@ -166,7 +168,7 @@ test('user key rotation: partial set and stale revision are refused atomically',
       body: JSON.stringify({
         masterPasswordHash: 'correct-client-hash',
         expectedRevision: snapshot.revision,
-        newKey: 'new-wrapped-key',
+        newKey: VALID_WRAPPED_KEY,
         ciphers: [], folders: [], sends: [], attachments: [],
       }),
     },
@@ -179,7 +181,7 @@ test('user key rotation: partial set and stale revision are refused atomically',
       body: JSON.stringify({
         masterPasswordHash: 'correct-client-hash',
         expectedRevision: '2000-01-01T00:00:00.000Z',
-        newKey: 'new-wrapped-key',
+        newKey: VALID_WRAPPED_KEY,
         ciphers: [{ id: 'c1', name: 'n2', notes: null, data: '{}', key: null }],
         folders: [], sends: [], attachments: [],
       }),

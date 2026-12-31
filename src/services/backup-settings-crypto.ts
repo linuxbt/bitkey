@@ -93,6 +93,24 @@ export const BACKUP_SETTINGS_LOW_ENTROPY_WARNING =
   'replaced with an independent random 32-byte key encoded as standard Base64 and the ' +
   'provider credentials are re-entered.';
 
+/**
+ * closeout P1-4: the settings key is canonically shaped but its
+ * bytes are reused by another server secret in a different
+ * encoding (base64url/hex/raw). Encrypt refuses (deep49440 F4)
+ * while decrypt of existing envelopes still works, so — like the
+ * low-entropy case — a lazy migration rewrite defers and keeps
+ * the old envelope instead of making settings unreadable; an
+ * explicit save still refuses until the key is made independent.
+ */
+export function backupSettingsKeyReusedAcrossEncoding(env: Env): boolean {
+  const encoded = (env.BACKUP_SETTINGS_ENCRYPTION_KEY || '').trim();
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return false;
+  return [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY]
+    .some((other) => typeof other === 'string'
+      && other.trim() !== encoded
+      && serverSecretsShareBytes(other, encoded));
+}
+
 export function backupSettingsKeyLowEntropy(env: Env): boolean {
   // Canonical shape first: a missing/malformed value is a plain
   // invalid key (fail-closed everywhere), not a low-entropy one.

@@ -426,7 +426,7 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
 // LIMITS.performance.importItemLimit (20000) folders+ciphers per import
 // request; previously a larger file simply failed. The client now
 // splits the payload into sequential chunks under that limit. Item
-// count alone is not enough: 5000 items (the chunk cap below) with ~6 KB notes serialize
+// count alone is not enough: 1000 items (the chunk cap below) with ~30 KB notes serialize
 // past the server's 25 MiB JSON body cap (LIMITS.request.maxBodyBytes)
 // and the whole chunk is rejected with 413, importing nothing. Chunks
 // are therefore also bounded by estimated wire bytes: plaintext string
@@ -437,7 +437,10 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
 // cipher keys) and for estimator slack.
 // ---------------------------------------------------------------------------
 
-export const IMPORT_CHUNK_ITEM_LIMIT = 5000;
+// closeout P2: 1000 items per request keeps one import chunk
+// inside the Workers free-plan per-request CPU budget; larger
+// files simply take more sequential chunks.
+export const IMPORT_CHUNK_ITEM_LIMIT = 1000;
 export const IMPORT_CHUNK_BYTE_LIMIT = 20 * 1024 * 1024;
 
 // Estimated size of one payload value in the import request body.

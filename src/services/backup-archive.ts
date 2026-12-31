@@ -392,8 +392,17 @@ function buildBackupFileNameInTimeZone(
   timeZone: string = 'UTC'
 ): string {
   const parts = getDateParts(date, timeZone);
+  // closeout P1-9: second-resolution timestamp + 5-hex checksum
+  // prefix collided for two backups in the same second (same
+  // content prefix, or a 20-bit prefix birthday), and the later
+  // upload silently overwrote the earlier archive on the
+  // destination. A random segment sits BEFORE the checksum
+  // suffix so extractBackupFileChecksumPrefix and the filename
+  // recency parser keep matching unchanged.
+  const random = Array.from(crypto.getRandomValues(new Uint8Array(6)),
+    (byte) => byte.toString(16).padStart(2, '0')).join('');
   const suffix = checksumPrefix ? `_${checksumPrefix}` : '';
-  return `bitkey_backup_${parts}${suffix}.zip`;
+  return `bitkey_backup_${parts}_${random}${suffix}.zip`;
 }
 
 export function extractBackupFileChecksumPrefix(fileName: string): string | null {
@@ -980,6 +989,30 @@ export async function parseBackupArchive(
   }
   if (zipped['db.json'] && zipped['db.inner']) {
     throw new Error('Backup archive contains both db.json and db.inner; refusing to restore');
+  }
+  // closeout P1-9: the manifest innerEncryption marker and the
+  // actual payload entry must agree. A marker claiming an inner
+  // layer over a plaintext db.json (or db.inner with no marker)
+  // is a misbuilt/forged archive: warnings and key gates key off
+  // the marker, decryption keys off the entry, and the two
+  // disagreeing silently downgrades the restore's guarantees.
+  {
+    let marker: unknown;
+    try {
+      marker = (JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+        innerEncryption?: unknown;
+      })?.innerEncryption;
+    } catch {
+      marker = undefined; // manifest JSON error surfaces below
+    }
+    const markedInner = marker === BACKUP_INNER_ENCRYPTION_ID;
+    if (marker !== undefined && !markedInner) {
+      throw new Error('Backup archive manifest declares an unknown inner encryption layer; refusing to restore');
+    }
+    if (markedInner !== !!zipped['db.inner']) {
+      throw new Error(
+        'Backup archive manifest innerEncryption marker does not match its db.json/db.inner payload; refusing to restore');
+    }
   }
   let dbBytes = zipped['db.json'];
   if (!dbBytes && zipped['db.inner']) {

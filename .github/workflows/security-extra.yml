@@ -307,8 +307,9 @@ jobs:
       # fail explicitly on unsuppressed ERROR-level results. WARNING/INFO
       # findings stay advisory in the Security tab (p/default is noisy at
       # those levels); reviewed false positives are suppressed in source
-      # with `// nosemgrep: <rule-id>` plus a reason, which keeps them out
-      # of the SARIF results and therefore out of this gate. Runs after
+      # with a Semgrep suppression directive naming the rule, plus a
+      # reason, which keeps them out of the SARIF results and
+      # therefore out of this gate. Runs after
       # the SARIF upload so findings are visible even on a failing run.
       # No hashFiles guard: a missing SARIF must fail this gate closed
       # (the open() below throws), not skip it green.
@@ -346,10 +347,10 @@ jobs:
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               by_id = {r.get("id"): r for r in rules}
               for result in run.get("results", []):
-                  # deep122640 F6: only a standing suppression skips
-                  # the gate; status "rejected" gates again (absent
-                  # status defaults to accepted).
-                  if any(isinstance(s, dict) and s.get("status") != "rejected"
+                  # deep122640 F6 + closeout P1-10: only a standing
+                  # suppression skips the gate — status absent
+                  # (defaults to accepted) or "accepted" only.
+                  if any(isinstance(s, dict) and s.get("status") in (None, "accepted")
                          for s in result.get("suppressions") or []):
                       continue
                   # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
@@ -502,10 +503,10 @@ jobs:
                   sys.exit(1)
               rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               for result in run.get("results", []):
-                  # deep122640 F6: only a standing suppression skips
-                  # the gate; status "rejected" gates again (absent
-                  # status defaults to accepted).
-                  if any(isinstance(s, dict) and s.get("status") != "rejected"
+                  # deep122640 F6 + closeout P1-10: only a standing
+                  # suppression skips the gate — status absent
+                  # (defaults to accepted) or "accepted" only.
+                  if any(isinstance(s, dict) and s.get("status") in (None, "accepted")
                          for s in result.get("suppressions") or []):
                       continue
                   # deep3240: rule.id/ruleIndex fallback (see CodeQL gate).

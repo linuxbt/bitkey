@@ -2533,6 +2533,26 @@ export async function verifyRemoteBackupArchiveSignature(
         'Backup archive is missing manifest.json or a db.json/db.inner within the ' +
         'restore size limit; its signature cannot be verified');
     }
+    // closeout P1-9: manifest innerEncryption marker must match
+    // the payload entry (see parseBackupArchive); fail the
+    // precheck here so no step-up/quota is spent on it.
+    {
+      let marker: unknown;
+      try {
+        marker = (JSON.parse(new TextDecoder().decode(files['manifest.json'])) as {
+          innerEncryption?: unknown;
+        })?.innerEncryption;
+      } catch {
+        return fail('Backup archive manifest is malformed');
+      }
+      if (marker !== undefined && marker !== 'xaes-256-gcm-v1') {
+        return fail('Backup archive manifest declares an unknown inner encryption layer; refusing to restore');
+      }
+      if ((marker === 'xaes-256-gcm-v1') !== !!files['db.inner']) {
+        return fail(
+          'Backup archive manifest innerEncryption marker does not match its db.json/db.inner payload; refusing to restore');
+      }
+    }
     if (!files['signature.json']) {
       return fail('Backup archive is not signed; signed archives are required');
     }
@@ -4922,10 +4942,22 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
     return errorResponse('Signer public key is too large', 400);
   }
   try {
-    const { validateTrustedBackupSignerPin } = await import('../services/backup-v4');
-    await validateTrustedBackupSignerPin(keyId, String(body?.publicKey || ''));
+    const {
+      validateTrustedBackupSignerPin,
+      BACKUP_SIGNER_PIN_MAIN_PUBLIC_KEY_BYTES,
+      BACKUP_SIGNER_PIN_SLH_PUBLIC_KEY_BYTES,
+    } = await import('../services/backup-v4');
+    // closeout P0-2: slot discipline — main slot is the 2592-byte
+    // ML-DSA-87 leg, SLH slot the 64-byte SLH-DSA leg, and the two
+    // legs must be different keys.
+    await validateTrustedBackupSignerPin(
+      keyId, String(body?.publicKey || ''), BACKUP_SIGNER_PIN_MAIN_PUBLIC_KEY_BYTES);
     if (hasSlhLeg) {
-      await validateTrustedBackupSignerPin(slhKeyId, String(body?.slhPublicKey || ''));
+      if (slhKeyId.toLowerCase() === keyId.toLowerCase()) {
+        throw new Error('The ML-DSA and SLH-DSA signer legs must be different keys');
+      }
+      await validateTrustedBackupSignerPin(
+        slhKeyId, String(body?.slhPublicKey || ''), BACKUP_SIGNER_PIN_SLH_PUBLIC_KEY_BYTES);
     }
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Signer pin is invalid', 400);

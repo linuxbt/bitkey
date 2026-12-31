@@ -1162,11 +1162,35 @@ async function proveLegacySignerRow(
  *   envelope). Proof failure fails closed.
  * Returns the signer with its unsealed private key.
  */
+/**
+ * closeout P1-3: epoch-0 upgrade crash window. The legacy upgrade
+ * writes the trust-anchor state (epoch N, subject = keyId) BEFORE
+ * updating the signer row; a crash between the two left state
+ * authenticated for this keyId while the row still reads epoch 0,
+ * and every later load refused it as rolled back — bricking the
+ * signer. When the recorded state is MAC-authenticated, its
+ * subject is exactly this row's keyId, and the row is still
+ * epoch 0, the row may prove itself (pre-epoch MAC or sealed-pair
+ * proof) and then be backfilled to the state epoch. Anti-rollback
+ * is intact: after a reset the subject is the NEW keyId, so a
+ * replayed epoch-0 row of the old key never matches.
+ */
+async function signerEpochZeroHealEpoch(
+  env: Env, row: BackupSignerRow
+): Promise<number | null> {
+  if ((Number(row.epoch) || 0) !== 0 || !row.key_id) return null;
+  const state = await readTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER);
+  if (!state?.authenticated || state.subject !== row.key_id
+      || !(state.epoch > 0)) return null;
+  return state.epoch;
+}
+
 async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<BackupSignerKey> {
   // Anti-rollback (deep600 #14): a replayed pre-reset row carries a
   // valid MAC and a provable sealed pair, but its epoch/subject no
   // longer matches the recorded state. Refuse before any proof.
-  if (!await trustAnchorStateMatches(
+  const healEpoch = await signerEpochZeroHealEpoch(env, row);
+  if (healEpoch === null && !await trustAnchorStateMatches(
     env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, row.key_id)) {
     throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
   }
@@ -1193,9 +1217,11 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
     // Upgrade legacy rows in place: assign an epoch + MAC (and record
     // the state) once the pair has proved itself.
     if (!hasMac || opened.needsRewrap || (Number(row.epoch) || 0) === 0) {
-      const epoch = (Number(row.epoch) || 0) > 0
+      // Heal path backfills exactly the recorded state epoch; a
+      // fresh legacy upgrade (no state yet) takes the next epoch.
+      const epoch = healEpoch ?? ((Number(row.epoch) || 0) > 0
         ? Number(row.epoch)
-        : await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_SIGNER, 0);
+        : await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_SIGNER, 0));
       const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope, epoch });
       if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
       await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, row.key_id);
@@ -1733,8 +1759,13 @@ export async function resetBackupSignerKey(
   // signer key they confirm out of band via the trusted-signer flow.
   if (existing?.key_id && previousKeyId && previousPublicKey) {
     let proven = false;
+    // closeout P1-3: same epoch-0 heal window — the recorded
+    // state vouches for this keyId, so the previous key may still
+    // prove itself (MAC / sealed pair) for pinning before reset
+    // moves the subject to the new key.
     if (await trustAnchorStateMatches(
-      env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0, existing.key_id)) {
+      env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0, existing.key_id)
+      || await signerEpochZeroHealEpoch(env, existing) !== null) {
       if (await signerRowAuthenticated(env, existing)) {
         proven = true;
       } else if (!String(existing.mac || '').trim()) {
@@ -1984,6 +2015,12 @@ export async function listTrustedBackupSignerKeys(
   return authenticated;
 }
 
+/** Exact public-key sizes for the two pin slots (closeout P0-2). */
+export const BACKUP_SIGNER_PIN_MAIN_PUBLIC_KEY_BYTES =
+  BACKUP_DSA_PARAMS['ML-DSA-87'].publicKeyBytes;
+export const BACKUP_SIGNER_PIN_SLH_PUBLIC_KEY_BYTES =
+  BACKUP_SLH_PARAMS.publicKeyBytes;
+
 /**
  * Pure pin-payload validation (no DB): the handler runs this before
  * consuming the single-use step-up proof, addTrustedBackupSignerKey
@@ -1991,7 +2028,8 @@ export async function listTrustedBackupSignerKeys(
  */
 export async function validateTrustedBackupSignerPin(
   keyId: string,
-  publicKey: string
+  publicKey: string,
+  expectedPublicKeyBytes?: number
 ): Promise<{ fingerprint: string; normalizedPublicKey: string }> {
   const normalizedKeyId = String(keyId || '').trim();
   const normalizedPublicKey = String(publicKey || '').trim();
@@ -2011,6 +2049,17 @@ export async function validateTrustedBackupSignerPin(
   if (!dsa && publicKeyBytes.byteLength !== BACKUP_SLH_PARAMS.publicKeyBytes) {
     const allowed = Object.entries(BACKUP_DSA_PARAMS).map(([alg, p]) => `${alg}=${p.publicKeyBytes}`).join(', ');
     throw new Error(`Signer public key must be one of: ${allowed}, ${BACKUP_SLH_ALG}=${BACKUP_SLH_PARAMS.publicKeyBytes} bytes`);
+  }
+  // closeout P0-2: slot discipline. A pin request carries two
+  // named slots (ML-DSA main, SLH-DSA second); a 64-byte key in
+  // the main slot (or a 2592-byte key in the SLH slot) pins the
+  // wrong leg and silently leaves the other leg unpinned, so
+  // dual archives then fail restore — or worse, a single-leg pin
+  // set reads as dual coverage. Enforce the exact slot size.
+  if (expectedPublicKeyBytes !== undefined
+      && publicKeyBytes.byteLength !== expectedPublicKeyBytes) {
+    throw new Error(
+      `Signer public key for this slot must be exactly ${expectedPublicKeyBytes} bytes`);
   }
   // The keyId is defined as the SHA-256 fingerprint of the public key and
   // is recomputed server-side: a pin whose keyId does not bind to its key
@@ -2152,12 +2201,18 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
   // a MAC). Anything else — invalid MAC, swapped public key, envelope
   // that no longer unseals after secret rotation — is NOT trusted for
   // verification; the admin pins the signer key out of band instead.
-  if (!await trustAnchorStateMatches(
-    env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, keyId)) {
+  const stateMatches = await trustAnchorStateMatches(
+    env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, keyId);
+  // closeout P1-3: an epoch-0 row whose recorded state already
+  // vouches for this keyId goes through the proving load below,
+  // which backfills the row epoch instead of ignoring it forever.
+  const healable = !stateMatches
+    && await signerEpochZeroHealEpoch(env, row) !== null;
+  if (!stateMatches && !healable) {
     console.warn('Ignoring rolled-back backup signer row (stale epoch); pin the signer key or reset it', { keyId });
     return null;
   }
-  if (String(row.mac || '').trim()) {
+  if (stateMatches && String(row.mac || '').trim()) {
     if (!await signerRowAuthenticated(env, row)) {
       console.warn('Ignoring unauthenticated backup signer row (invalid MAC); pin the signer key or reset it', { keyId });
       return null;
@@ -2687,10 +2742,38 @@ export async function verifyRemoteAttachmentIndexSignature(
   const candidates: Array<{ keyId: string; publicKey: string }> = [];
   const ownSigner = await readExistingSignerPublicKey(env).catch(() => null);
   if (ownSigner) candidates.push(ownSigner);
-  const ownSlhSigner = dual ? await readExistingSlhSignerPublicKey(env).catch(() => null) : null;
+  const ownSlhSigner = await readExistingSlhSignerPublicKey(env).catch(() => null);
   if (ownSlhSigner) candidates.push(ownSlhSigner);
-  for (const pinned of await listTrustedBackupSignerKeys(env).catch(() => [])) {
+  const pinnedKeys = await listTrustedBackupSignerKeys(env).catch(() => []);
+  for (const pinned of pinnedKeys) {
     candidates.push({ keyId: pinned.keyId, publicKey: pinned.publicKey });
+  }
+  if (!dual) {
+    // closeout P0-2: once this instance has an SLH-DSA signer row
+    // (dual era) or a pinned 64-byte SLH leg, a single-signed
+    // index is a downgrade — an attacker who can forge/replay the
+    // ML-DSA leg alone (or replay a pre-upgrade index) must not
+    // get its contents trusted for skip/prune decisions. Refusing
+    // here routes the caller into the existing unauthenticated
+    // rebuild path, which re-registers from signed archives and
+    // skips that round's prune. A genuinely old index on an
+    // instance with no SLH signer/pin still verifies below.
+    let hasSlhSignerRow = !!ownSlhSigner;
+    if (!hasSlhSignerRow) {
+      const row = await env.DB.prepare(
+        `SELECT key_id FROM ${BACKUP_SIGNER_SLH_KEY_TABLE} WHERE singleton = 1`
+      ).first<{ key_id: string }>().catch(() => null);
+      hasSlhSignerRow = !!String(row?.key_id || '').trim();
+    }
+    const hasSlhPin = pinnedKeys.some((pinned) => {
+      try {
+        return base64UrlToBytes(pinned.publicKey).byteLength
+          === BACKUP_SLH_PARAMS.publicKeyBytes;
+      } catch {
+        return false;
+      }
+    });
+    if (hasSlhSignerRow || hasSlhPin) return false;
   }
   let mlOk = false;
   for (const candidate of candidates) {

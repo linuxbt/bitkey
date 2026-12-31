@@ -35,6 +35,7 @@ const ENC_STRING = /^(?:7\.[A-Za-z0-9+/=]+|2\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+\|
 async function transformText(
   value: string | null | undefined,
   oldKey: XaesKeyParts, newKey: XaesKeyParts,
+  required = false,
 ): Promise<string | null> {
   if (value == null) return null;
   if (!ENC_STRING.test(value)) return value;
@@ -42,6 +43,16 @@ async function transformText(
     const plain = await decryptStr(value, oldKey.enc, oldKey.kid);
     return await encryptStr(plain, newKey.enc, newKey.kid);
   } catch {
+    // closeout P0-1: a cipher with no item key encrypts its fields
+    // directly under the user key, so an undecryptable field there
+    // is not item-key material — leaving it would strand it under
+    // the old key. Abort the whole rotation instead.
+    if (required) {
+      throw new Error(
+        'A vault item without an item key has a field that does not '
+        + 'decrypt under the current user key; rotation aborted, '
+        + 'repair or delete that item first');
+    }
     return value; // item/send-key field; untouched
   }
 }
@@ -49,19 +60,20 @@ async function transformText(
 async function transformJsonText(
   value: unknown,
   oldKey: XaesKeyParts, newKey: XaesKeyParts,
+  required = false,
 ): Promise<unknown> {
   if (typeof value === 'string') {
-    return transformText(value, oldKey, newKey);
+    return transformText(value, oldKey, newKey, required);
   }
   if (Array.isArray(value)) {
     const out: unknown[] = [];
-    for (const entry of value) out.push(await transformJsonText(entry, oldKey, newKey));
+    for (const entry of value) out.push(await transformJsonText(entry, oldKey, newKey, required));
     return out;
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = await transformJsonText(v, oldKey, newKey);
+      out[k] = await transformJsonText(v, oldKey, newKey, required);
     }
     return out;
   }
@@ -70,9 +82,10 @@ async function transformJsonText(
 
 async function transformData(
   data: string, oldKey: XaesKeyParts, newKey: XaesKeyParts,
+  required = false,
 ): Promise<string> {
   const parsed = JSON.parse(data) as unknown;
-  return JSON.stringify(await transformJsonText(parsed, oldKey, newKey));
+  return JSON.stringify(await transformJsonText(parsed, oldKey, newKey, required));
 }
 
 export async function buildRotationPayload(input: {
@@ -94,15 +107,26 @@ export async function buildRotationPayload(input: {
       key = await rewrapKeyString(cipher.key, oldKey.enc, oldKey.kid, newKey.enc, newKey.kid);
       if (!key) throw new Error(`Cipher ${cipher.id} key does not unwrap under the current user key`);
     }
+    const directUserKeyFields = !cipher.key;
     ciphers.push({
       id: cipher.id,
-      name: await transformText(cipher.name, oldKey, newKey),
-      notes: await transformText(cipher.notes, oldKey, newKey),
-      data: await transformData(cipher.data, oldKey, newKey),
+      name: await transformText(cipher.name, oldKey, newKey, directUserKeyFields),
+      notes: await transformText(cipher.notes, oldKey, newKey, directUserKeyFields),
+      data: await transformData(cipher.data, oldKey, newKey, directUserKeyFields),
       key,
     });
   }
   for (const attachment of input.attachmentRows) {
+    // closeout P0-1: a legacy attachment with no attachment key
+    // has its blob encrypted directly under the user key. The
+    // blob is not part of this transform, so rotating would
+    // strand it under the old key forever. Abort and say so.
+    if (!attachment.key) {
+      throw new Error(
+        'A legacy attachment without an attachment key is encrypted '
+        + 'directly under the current user key and cannot be rotated '
+        + 'in place; download it, delete it, rotate, then re-upload');
+    }
     let attachmentKey: string | null = null;
     if (attachment.key) {
       // Usually item-key wrapped (stays); user-key wrapped rewraps.

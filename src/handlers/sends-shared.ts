@@ -547,8 +547,12 @@ function responseSendData(send: Send, type: SendType): Record<string, unknown> {
 // private update handler compares stored dates through the same
 // parser instead of Date.parse, which read epoch rows as NaN.
 export function sendDeletionEpochMs(raw: string): number | null {
-  if (!/^\d{10,13}$/.test(raw)) return null;
-  return raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
+  // closeout P1-5: only 10-digit (seconds) and 13-digit (ms)
+  // epochs are dates. An 11/12-digit value read as ms lands in
+  // 1973 and made the row instantly purge-due; it is unparseable
+  // instead (and explicitly spared by isSendDeletionDue below).
+  if (!/^(?:\d{10}|\d{13})$/.test(raw)) return null;
+  return raw.length === 10 ? Number(raw) * 1000 : Number(raw);
 }
 
 // Stored Send date (ISO or legacy epoch seconds/ms) as epoch ms;
@@ -621,6 +625,10 @@ export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boole
   // order below already tiers them as not-due, so purging them
   // here would contradict the batch order.
   if (Number.isNaN(deletionMs) && /^\d{4}-\d{2}-\d{2}[Tt ]/.test(raw)) return false;
+  // closeout P1-5: an 11/12-digit stamp is not an epoch this
+  // system writes; spare it like the invalid-calendar typo above
+  // instead of letting the garbage-date fail-closed rule purge it.
+  if (/^\d{11,12}$/.test(raw)) return false;
   return Number.isNaN(deletionMs) || nowMs >= deletionMs;
 }
 
@@ -725,9 +733,12 @@ const SEND_PURGE_SELECTION =
   `(${SEND_DELETION_DUE_ISO} OR date(${SEND_DELETION_DATE_NORM}) IS NULL)`;
 const SEND_PURGE_ORDER_BY =
   `ORDER BY CASE WHEN ${SEND_DELETION_DUE_ISO} THEN 0 ` +
-  `WHEN (length(${SEND_DELETION_DATE_NORM}) BETWEEN 10 AND 13 AND ${SEND_DELETION_DATE_NORM} NOT GLOB '*[^0-9]*' ` +
+  `WHEN (length(${SEND_DELETION_DATE_NORM}) IN (10, 13) AND ${SEND_DELETION_DATE_NORM} NOT GLOB '*[^0-9]*' ` +
   `AND CASE WHEN length(${SEND_DELETION_DATE_NORM}) <= 10 THEN CAST(${SEND_DELETION_DATE_NORM} AS INTEGER) * 1000 ELSE CAST(${SEND_DELETION_DATE_NORM} AS INTEGER) END > ?) ` +
-  `OR (${SEND_DELETION_DATE_NORM} GLOB ${SEND_DELETION_DATE_GLOB} AND date(${SEND_DELETION_DATE_NORM}) IS NULL) THEN 2 ` +
+  `OR (${SEND_DELETION_DATE_NORM} GLOB ${SEND_DELETION_DATE_GLOB} AND date(${SEND_DELETION_DATE_NORM}) IS NULL) ` +
+  // closeout P1-5: spared 11/12-digit stamps sort last like the
+  // other not-due shapes, so they cannot starve the batch.
+  `OR (length(${SEND_DELETION_DATE_NORM}) IN (11, 12) AND ${SEND_DELETION_DATE_NORM} NOT GLOB '*[^0-9]*') THEN 2 ` +
   'ELSE 1 END, deletion_date ASC';
 export async function purgeExpiredSendsForUser(
   env: Env,

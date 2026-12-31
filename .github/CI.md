@@ -62,9 +62,11 @@ seeing new rules and CVEs. Bump them by hand:
   trailing `// lgtm[<rule-id>]` comment on the sink line itself — and
   register the reason in
   `.github/codeql-exclusions.yml`. The gate skips SARIF results carrying
-  a standing suppression in `suppressions[]` (a suppression whose
-  `status` is `rejected` does not skip the gate; absent `status`
-  counts as accepted), and the dismiss-alerts step closes the alert on the
+  a standing suppression in `suppressions[]` (only an absent
+  `status`, which counts as accepted, or `status: accepted` skips
+  the gate; `rejected`, `underReview` or any other status gates
+  again — the same whitelist applies to the Semgrep and Scorecard
+  gates), and the dismiss-alerts step closes the alert on the
   default branch. Dismissing only in the GitHub UI is not enough: the
   gate cannot see UI dismissals and will fail until the suppression
   lives in source. Either form alone has left alerts open before;

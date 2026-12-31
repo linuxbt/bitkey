@@ -289,16 +289,18 @@ async function importBody() {
 
 test('retrying an import with the same idempotency key does not double folders or ciphers', async (ctx) => {
   const f = await importFixture(ctx);
-  const first = await f.runImport(await importBody(), { 'Idempotency-Key': 'attempt-1' });
+  const body = await importBody();
+  const first = await f.runImport(body, { 'Idempotency-Key': 'attempt-1' });
   assert.equal(first.status, 200, await first.clone().text());
   assert.equal(first.headers.get('X-Import-Inserted-Items'), '3');
   assert.equal(first.headers.get('X-Import-Replayed-Items'), '0');
   const firstMap = (await first.json() as any).cipherMap;
   assert.deepEqual(f.counts(), { folders: 1, ciphers: 2 });
 
-  // A plaintext-import retry re-encrypts, so the body differs; the key
-  // alone must still deduplicate it.
-  const retry = await f.runImport(await importBody(), { 'Idempotency-Key': 'attempt-1' });
+  // closeout P1-7: the seed binds key + body hash, so an identical
+  // body retry deduplicates; a different payload under the same key
+  // imports instead of silently skipping (see next test).
+  const retry = await f.runImport(body, { 'Idempotency-Key': 'attempt-1' });
   assert.equal(retry.status, 200);
   assert.equal(retry.headers.get('X-Import-Inserted-Items'), '0');
   assert.equal(retry.headers.get('X-Import-Replayed-Items'), '3');
@@ -322,7 +324,7 @@ test('partial import failure retry inserts only the missing rows and preserves e
   f.sqlite.prepare("UPDATE ciphers SET name = 'edited-name' WHERE id = ?").run(rows[1].id);
   assert.deepEqual(f.counts(), { folders: 1, ciphers: 1 });
 
-  const retry = await f.runImport(await importBody(), { 'Idempotency-Key': 'attempt-partial' });
+  const retry = await f.runImport(body, { 'Idempotency-Key': 'attempt-partial' });
   assert.equal(retry.status, 200);
   assert.equal(retry.headers.get('X-Import-Inserted-Items'), '1', 'only the missing cipher is inserted');
   assert.deepEqual(f.counts(), { folders: 1, ciphers: 2 });
@@ -342,4 +344,17 @@ test('official-client import without a key deduplicates an identical body and re
   const badKey = await f.runImport(body, { 'Idempotency-Key': 'x'.repeat(201) });
   assert.equal(badKey.status, 400);
   assert.deepEqual(f.counts(), { folders: 1, ciphers: 2 });
+});
+
+test('same idempotency key with a different payload imports instead of skipping', async (ctx) => {
+  const f = await importFixture(ctx);
+  const first = await f.runImport(await importBody(), { 'Idempotency-Key': 'attempt-1' });
+  assert.equal(first.status, 200);
+  assert.deepEqual(f.counts(), { folders: 1, ciphers: 2 });
+  // A re-encrypted (or genuinely different) payload under the same
+  // key is a new import, never a silent replay of the old rows.
+  const second = await f.runImport(await importBody(), { 'Idempotency-Key': 'attempt-1' });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('X-Import-Inserted-Items'), '3');
+  assert.deepEqual(f.counts(), { folders: 2, ciphers: 4 });
 });

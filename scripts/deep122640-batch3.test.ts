@@ -389,8 +389,8 @@ test('F6: SARIF gates skip only standing suppressions, rejected gates again', ()
       `${gate.name}: rejected suppression must gate`);
     assert.equal(runSarifGate(gate, [{ kind: 'inSource', status: 'accepted' }]), 0,
       `${gate.name}: accepted suppression skips`);
-    assert.equal(runSarifGate(gate, [{ kind: 'inSource', status: 'underReview' }]), 0,
-      `${gate.name}: underReview suppression skips`);
+    assert.equal(runSarifGate(gate, [{ kind: 'inSource', status: 'underReview' }]), 1,
+      `${gate.name}: underReview suppression gates (whitelist: absent/accepted only)`);
     assert.equal(runSarifGate(gate, [{ kind: 'inSource' }]), 0,
       `${gate.name}: absent status defaults to accepted`);
     assert.equal(runSarifGate(gate, [

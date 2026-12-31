@@ -39,7 +39,7 @@ test('11: chunked import cannot mount an ambiguous id-only ZIP attachment on a g
     name: `Item ${i}`,
   }));
   const payload: any = { ciphers, folders: [], folderRelationships: [] };
-  assert.equal(chunkImportPayload(payload).length, 2);
+  assert.equal(chunkImportPayload(payload).length, 6); // 1000/chunk (closeout P2)
   const bytes = new Uint8Array([1, 2, 3]);
   const attachments = [
     { sourceCipherId: 'dup-id', sourceCipherIndex: null, fileName: 'ambiguous.txt', bytes },

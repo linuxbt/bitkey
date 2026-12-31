@@ -11,7 +11,8 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-hub';
 import { readAccountSignatures } from '../../shared/account-signatures';
-import { clearStaleKeyWrappings } from './accounts';
+import { looksLikeWrappedUserKey } from './accounts';
+import { revisionBumpStatement } from '../services/storage-revision-repo';
 
 // POST /api/accounts/key-management/rotate-user-key
 //
@@ -24,15 +25,16 @@ import { clearStaleKeyWrappings } from './accounts';
 //  - the submitted id sets must exactly equal the stored sets
 //    (ciphers, folders, sends, attachments) — a partial transform
 //    would leave rows encrypted under the old key forever;
-//  - expectedRevision must match, and a config-row guard inside
-//    the D1 batch aborts the whole batch if the revision moved
-//    between the check and the write (concurrent client write);
+//  - expectedRevision must match, and a per-request nonce
+//    config-row guard inside the D1 batch aborts the whole batch
+//    if the revision, security stamp, status or wrapped key moved
+//    between the check and the write (concurrent rotation or
+//    password change);
 //  - one D1 batch updates every row plus the users row (new
 //    wrapped key, rewrapped private key/signatures, new security
-//    stamp, api key cleared); batch failure rolls back all of it;
-//  - afterwards refresh/trusted tokens are deleted and stale
-//    device/passkey wrappings of the old key are cleared (residue
-//    is audit-flagged, mirroring POST /api/accounts/keys).
+//    stamp, api key cleared), deletes refresh/trusted tokens,
+//    clears stale device/passkey wrappings of the old key, and
+//    bumps the revision; batch failure rolls back all of it.
 
 interface RotatedCipher { id: string; name: string | null; notes: string | null; data: string; key: string | null }
 interface RotatedFolder { id: string; name: string }
@@ -103,6 +105,20 @@ export async function handleRotateUserKey(
   if (newKey === user.key) {
     return errorResponse('New user key must differ from the current key', 400);
   }
+  // closeout P0-1: a malformed wrapped key would brick the account
+  // at next unlock (the old key is gone once the batch commits), so
+  // the same shape gate as POST /api/accounts/keys applies here.
+  if (!looksLikeWrappedUserKey(newKey)) {
+    return errorResponse('New user key is not a valid encrypted string', 400);
+  }
+  // An existing account private key is wrapped under the old user
+  // key; keeping it (or resubmitting it unchanged) leaves key
+  // material the new user key cannot unwrap. It must be rewrapped
+  // and resubmitted, exactly like account signatures below.
+  if (user.privateKey && (!newPrivateKey || newPrivateKey === user.privateKey)) {
+    return errorResponse(
+      'Account private key must be rewrapped under the new user key and resubmitted', 400);
+  }
   let nextSignatures = user.accountSignatures;
   if (body.signatures !== undefined) {
     const signatures = readAccountSignatures(body.signatures);
@@ -151,17 +167,13 @@ export async function handleRotateUserKey(
     return errorResponse('Rotation payload is invalid', 400);
   }
 
-  const stepUpResult: TwoFactorStepUpResult = {};
-  const masterPasswordHash = boundedString(body.masterPasswordHash, 4096);
-  const auth = new AuthService(env);
-  const passwordValid = !!masterPasswordHash
-    && await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
-  if (!passwordValid) return errorResponse('Invalid password', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
-    return attachRotatedRecoveryCode(
-      errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
-  }
-
+  // closeout P0-1: the id-set / revision precheck runs BEFORE the
+  // password and step-up proof are consumed — a stale snapshot is a
+  // plain 409 the client retries after sync, and must not burn the
+  // single-use TOTP/recovery code. This is the authenticated
+  // owner's own vault, so the mismatch reveals nothing they cannot
+  // already sync. The in-batch guard below remains the atomic
+  // authority; this is only the cheap early refusal.
   const db = primaryConsistentDb(env.DB);
   const idsOf = async (sql: string): Promise<string[]> => {
     const result = await db.prepare(sql).bind(userId).all<{ id: string }>();
@@ -177,28 +189,58 @@ export async function handleRotateUserKey(
   ]);
   if (!sameIdSet(ciphers, cipherIds) || !sameIdSet(folders, folderIds)
       || !sameIdSet(sends, sendIds) || !sameIdSet(attachments, attachmentIds)) {
-    return attachRotatedRecoveryCode(errorResponse(
-      'Rotation set does not match the stored vault; sync and retry', 409), stepUpResult);
+    return errorResponse(
+      'Rotation set does not match the stored vault; sync and retry', 409);
   }
   if (revision !== expectedRevision) {
-    return attachRotatedRecoveryCode(errorResponse(
-      'Vault changed since the rotation snapshot; sync and retry', 409), stepUpResult);
+    return errorResponse(
+      'Vault changed since the rotation snapshot; sync and retry', 409);
+  }
+
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const masterPasswordHash = boundedString(body.masterPasswordHash, 4096);
+  const auth = new AuthService(env);
+  const passwordValid = !!masterPasswordHash
+    && await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
+  if (!passwordValid) return errorResponse('Invalid password', 400);
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   const now = new Date().toISOString();
   const newStamp = generateUUID();
-  const guardKey = `user-key-rotation-guard:${userId}`;
-  // Guard row: pre-inserted, deleted inside the batch only when the
-  // revision still matches; the following re-insert then conflicts
-  // (PK) and rolls the whole batch back if it did not.
-  await db.prepare('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)')
-    .bind(guardKey, expectedRevision).run();
+  // closeout P0-1: the guard key is unique per request. The old
+  // shared per-user key let a concurrent rotation (or password
+  // change) delete/replace this request's guard row, after which
+  // the in-batch DELETE matched 0 rows, the re-INSERT succeeded,
+  // every cipher row was overwritten with transforms of the OLD
+  // key, and the users CAS matched 0 rows — yet the batch
+  // committed and reported 200, bricking the vault. With a nonce
+  // guard only this request can delete it, and the delete
+  // predicate re-checks the full pre-state (revision, security
+  // stamp, active status, old wrapped key) inside the batch: any
+  // concurrent commit makes the DELETE a no-op, the re-INSERT
+  // conflicts on the surviving guard row, and D1 rolls the whole
+  // batch back.
+  const guardKey = `user-key-rotation-guard:${userId}:${generateUUID()}`;
+  try {
+    await db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
+      .bind(guardKey, expectedRevision).run();
+  } catch {
+    return attachRotatedRecoveryCode(errorResponse(
+      'Rotation aborted without changes; sync and retry', 409), stepUpResult);
+  }
   const statements: D1PreparedStatement[] = [
     db.prepare(
       `DELETE FROM config WHERE key = ?
        AND EXISTS (SELECT 1 FROM user_revisions
-                   WHERE user_id = ? AND revision_date = ?)`,
-    ).bind(guardKey, userId, expectedRevision),
+                   WHERE user_id = ? AND revision_date = ?)
+       AND EXISTS (SELECT 1 FROM users
+                   WHERE id = ? AND security_stamp = ?
+                     AND status = 'active' AND key = ?)`,
+    ).bind(guardKey, userId, expectedRevision,
+      userId, user.securityStamp, user.key),
     db.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
       .bind(guardKey, 'consumed'),
     db.prepare('DELETE FROM config WHERE key = ?').bind(guardKey),
@@ -222,41 +264,64 @@ export async function handleRotateUserKey(
   }
   for (const attachment of attachments) {
     statements.push(db.prepare(
-      'UPDATE attachments SET file_name = ?, key = ? WHERE id = ?',
-    ).bind(attachment.fileName, attachment.key, attachment.id));
+      `UPDATE attachments SET file_name = ?, key = ?
+       WHERE id = ? AND cipher_id IN
+         (SELECT id FROM ciphers WHERE user_id = ?)`,
+    ).bind(attachment.fileName, attachment.key, attachment.id, userId));
   }
   statements.push(db.prepare(
     `UPDATE users SET key = ?, private_key = ?, account_signatures = ?,
        security_stamp = ?, api_key = NULL, user_key_id = NULL, updated_at = ?
-     WHERE id = ? AND security_stamp = ?`,
+     WHERE id = ? AND security_stamp = ? AND status = 'active' AND key = ?`,
   ).bind(
     newKey,
     newPrivateKey ?? user.privateKey,
     nextSignatures ? JSON.stringify(nextSignatures) : null,
-    newStamp, now, userId, user.securityStamp,
+    newStamp, now, userId, user.securityStamp, user.key,
   ));
+  // Session revocation, old-key wrapping clearance and the
+  // revision bump ride the SAME batch (closeout P0-1): a crash
+  // between commit and the old post-commit cleanup left refresh/
+  // trusted tokens and device/passkey wrappings of the leaked key
+  // alive, and the paged device clear (500+1) left residue past
+  // the page. One SQL statement per surface clears all rows.
+  statements.push(db.prepare(
+    'DELETE FROM refresh_tokens WHERE user_id = ?').bind(userId));
+  statements.push(db.prepare(
+    'DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ?').bind(userId));
+  statements.push(db.prepare(
+    `UPDATE devices SET encrypted_user_key = NULL,
+       encrypted_public_key = NULL, encrypted_private_key = NULL,
+       updated_at = ?
+     WHERE user_id = ? AND (encrypted_user_key IS NOT NULL
+       OR encrypted_public_key IS NOT NULL
+       OR encrypted_private_key IS NOT NULL)`,
+  ).bind(now, userId));
+  statements.push(db.prepare(
+    `UPDATE webauthn_credentials SET encrypted_user_key = NULL,
+       encrypted_public_key = NULL, encrypted_private_key = NULL,
+       encrypted_direct_user_key = NULL, mlkem_public_key = NULL,
+       mlkem_encrypted_private_key = NULL,
+       mlkem_encrypted_user_key = NULL, supports_prf = 0,
+       updated_at = ?
+     WHERE user_id = ? AND purpose = 'login'`,
+  ).bind(now, userId));
+  const revisionStatementIndex = statements.length;
+  statements.push(revisionBumpStatement(db, userId, now));
 
+  let batchResults: Array<{ results?: Array<{ revision_date?: string }> }>;
   try {
-    await db.batch(statements);
+    batchResults = await db.batch(statements) as typeof batchResults;
   } catch (error) {
+    // Failure cleanup deletes only this request's nonce guard.
     await db.prepare('DELETE FROM config WHERE key = ?').bind(guardKey)
       .run().catch(() => null);
     return attachRotatedRecoveryCode(errorResponse(
       'Rotation aborted without changes; sync and retry', 409), stepUpResult);
   }
 
-  // Post-commit: revoke sessions and clear old-key wrappings.
-  let staleWrappingClearFailed = false;
-  try {
-    await storage.deleteRefreshTokensByUserId(userId);
-    await storage.deleteTrustedTwoFactorTokensByUserId(userId);
-    const stale = await clearStaleKeyWrappings(storage, userId);
-    if (stale.residue > 0) staleWrappingClearFailed = true;
-  } catch (error) {
-    staleWrappingClearFailed = true;
-    console.error('Failed to clear stale key wrappings after user key rotation:', error);
-  }
-  const revisionDate = await storage.updateRevisionDate(userId);
+  const revisionDate = batchResults[revisionStatementIndex]?.results?.[0]?.revision_date
+    || await storage.updateRevisionDate(userId);
   notifyUserLogout(env, userId);
   notifyUserVaultSync(env, userId, revisionDate, null);
   await writeAuditEvent(storage, {
@@ -272,7 +337,6 @@ export async function handleRotateUserKey(
       rotatedSends: sends.length,
       rotatedAttachments: attachments.length,
       sessionsRevoked: true,
-      ...(staleWrappingClearFailed ? { reason: 'stale_wrapping_clear_failed' } : {}),
       ...auditRequestMetadata(request),
     },
   }).catch(() => null);

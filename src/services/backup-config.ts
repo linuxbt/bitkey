@@ -4,6 +4,7 @@ import { StorageService } from './storage';
 import {
   BackupSettingsKeyError,
   backupSettingsKeyLowEntropy,
+  backupSettingsKeyReusedAcrossEncoding,
   decryptBackupSettingsRuntime,
   encryptBackupSettingsEnvelope,
   parseBackupSettingsEnvelope,
@@ -849,10 +850,10 @@ export function redactBackupSettingsSecrets(settings: BackupSettings): BackupSet
   };
 }
 
-async function replaceBackupSettings(db: D1Database, previous: string, encrypted: string): Promise<void> {
+async function replaceBackupSettings(db: D1Database, previous: string, encrypted: string): Promise<boolean> {
   const updated = await db.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
     .bind(encrypted, BACKUP_SETTINGS_CONFIG_KEY, previous).run();
-  if (!updated.meta.changes) throw new Error('Backup settings changed during migration, retry');
+  return !!updated.meta.changes;
 }
 
 /** A concurrent save/retire won the race; the caller should retry. */
@@ -1006,13 +1007,36 @@ async function readBackupSettingsSnapshot(
     try {
       const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);
       if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
-      await replaceBackupSettings(env.DB, raw, upgraded);
-      currentRaw = upgraded;
+      if (await replaceBackupSettings(env.DB, raw, upgraded)) {
+        currentRaw = upgraded;
+      } else {
+        // closeout P1-4: CAS lost — a concurrent reader already
+        // migrated (or an admin saved). Re-read the stored
+        // envelope; when it decrypts to the same plaintext this
+        // read simply adopts it instead of failing the load.
+        // A different plaintext is a real concurrent edit and
+        // keeps the retry error.
+        const stored = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
+        let storedPlaintext: string | null = null;
+        if (stored && stored !== raw) {
+          try {
+            storedPlaintext = await decryptBackupSettingsRuntime(stored, env);
+          } catch {
+            storedPlaintext = null;
+          }
+        }
+        if (!stored || storedPlaintext !== plaintext) {
+          throw new Error('Backup settings changed during migration, retry');
+        }
+        currentRaw = stored;
+      }
     } catch (error) {
-      // Only the low-entropy refusal is deferred; a missing/malformed
-      // key keeps the established fail-closed migration behavior.
+      // Only the low-entropy / cross-encoding-reuse refusals are
+      // deferred; a missing/malformed key keeps the established
+      // fail-closed migration behavior.
       if (!(error instanceof BackupSettingsKeyError)
-        || !backupSettingsKeyLowEntropy(env)) throw error;
+        || !(backupSettingsKeyLowEntropy(env)
+          || backupSettingsKeyReusedAcrossEncoding(env))) throw error;
     }
   }
   return { settings, raw: currentRaw };

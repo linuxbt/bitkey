@@ -231,13 +231,13 @@ test('15: payload over the per-request limit is chunked, folder rides every chun
       assert.equal(chunk.payload.folders[rel.value].name, 'A');
     }
   }
-  // Real limit: 5001 ciphers split into 2 chunks.
+  // Real limit: 5001 ciphers split into 6 chunks (1000/chunk).
   const big: any = {
     ciphers: Array.from({ length: 5001 }, (_, i) => ({ type: 1, name: `I${i}` })),
     folders: [], folderRelationships: [],
   };
   const bigChunks = chunkImportPayload(big);
-  assert.equal(bigChunks.length, 2);
+  assert.equal(bigChunks.length, 6);
   assert.ok(bigChunks.every((c) => c.payload.ciphers.length <= LIMITS.performance.importItemLimit));
 });
 

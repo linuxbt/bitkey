@@ -63,7 +63,8 @@ type MasterPasswordPromptAction =
   | 'enablePasskeyDirectUnlock'
   | 'deletePasskey'
   | 'relaxLockTimeout'
-  | 'relaxSessionTimeoutAction';
+  | 'relaxSessionTimeoutAction'
+  | 'enableOfflineUnlock';
 
 const LOCK_TIMEOUT_OPTIONS = [
   { value: 1, labelKey: 'txt_timeout_1_minute' },
@@ -168,6 +169,8 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [totpEnableSubmitting, setTotpEnableSubmitting] = useState(false);
   const changePasswordInFlightRef = useRef(false);
   const [changePasswordSubmitting, setChangePasswordSubmitting] = useState(false);
+  const rotateUserKeyInFlightRef = useRef(false);
+  const [rotateUserKeySubmitting, setRotateUserKeySubmitting] = useState(false);
   const [stepUpCode, setStepUpCode] = useState('');
   const [pendingLockTimeout, setPendingLockTimeout] = useState<0 | 1 | 5 | 15 | 30 | null>(null);
   // Lock generation captured when the sensitive prompt opened. If the
@@ -407,6 +410,14 @@ export default function SettingsPage(props: SettingsPageProps) {
         await props.onVerifyMasterPassword(props.profile.email, masterPassword);
         if (!stillUnlocked()) return;
         props.onSessionTimeoutActionChange('lock');
+      } else if (masterPasswordPrompt === 'enableOfflineUnlock') {
+        // Enabling offline unlock persists an unlockable copy on
+        // this device — a security relaxation a stolen unlocked
+        // session must not make alone. Same master-password proof
+        // as relaxing auto-lock; disabling stays free.
+        await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (!stillUnlocked()) return;
+        setOfflineUnlock(setOfflineUnlockEnabled(props.profile.email, true));
       } else if (masterPasswordPrompt === 'deletePasskey') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
         await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, snapshotStepUpCode);
@@ -507,6 +518,8 @@ export default function SettingsPage(props: SettingsPageProps) {
             ? t('txt_add_account_passkey')
             : masterPasswordPrompt === 'relaxLockTimeout' || masterPasswordPrompt === 'relaxSessionTimeoutAction'
               ? t('txt_session_timeout')
+            : masterPasswordPrompt === 'enableOfflineUnlock'
+              ? t('txt_offline_unlock_opt_in')
             : masterPasswordPrompt === 'enablePasskeyDirectUnlock'
               ? t('txt_enable_passkey_direct_unlock')
               : masterPasswordPrompt === 'deletePasskey'
@@ -880,9 +893,16 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule">
                 <label className="field">
                   <span><input autoComplete="off" type="checkbox" checked={offlineUnlock} onChange={(event) => {
+                    if (event.currentTarget.checked) {
+                      // Proof first (see enableOfflineUnlock branch);
+                      // the checkbox stays on the persisted state
+                      // until the prompt succeeds.
+                      openMasterPasswordPrompt('enableOfflineUnlock');
+                      return;
+                    }
                     // deep55440 F1: render the persisted state, not
                     // the requested one, when storage is blocked.
-                    setOfflineUnlock(setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked));
+                    setOfflineUnlock(setOfflineUnlockEnabled(props.profile.email, false));
                   }} /> {t('txt_offline_unlock_opt_in')}</span>
                 </label>
                 <div className="field-help">{t('txt_offline_unlock_opt_in_help')}</div>
@@ -963,10 +983,25 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  disabled={changePasswordSubmitting || !currentPassword}
+                  disabled={changePasswordSubmitting || rotateUserKeySubmitting || !currentPassword}
                   onClick={() => {
+                    if (rotateUserKeyInFlightRef.current) return;
                     if (!window.confirm(t('txt_rotate_user_key_confirm'))) return;
-                    void props.onRotateUserKey(currentPassword, stepUpCode);
+                    rotateUserKeyInFlightRef.current = true;
+                    setRotateUserKeySubmitting(true);
+                    const snapshotStepUpCode = stepUpCode;
+                    setStepUpCode('');
+                    void (async () => {
+                      try {
+                        await props.onRotateUserKey(currentPassword, snapshotStepUpCode);
+                      } catch (error) {
+                        props.onNotify?.('error',
+                          `${t('txt_rotate_user_key_failed')}${error instanceof Error && error.message ? ` ${error.message}` : ''}`);
+                      } finally {
+                        rotateUserKeyInFlightRef.current = false;
+                        setRotateUserKeySubmitting(false);
+                      }
+                    })();
                   }}
                 >
                   <KeyRound size={14} className="btn-icon" />

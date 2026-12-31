@@ -162,11 +162,12 @@ test('tamper: inner byte, outer byte, manifest, signature, transplant all reject
   innerTampered['db.inner'][innerTampered['db.inner'].length - 1] ^= 1;
   await assert.rejects(parseBackupArchive(zipSync(innerTampered), f.env), /signature does not match/);
 
-  // Manifest tamper (strip innerEncryption marker): signature first.
+  // Manifest tamper (strip innerEncryption marker): the marker /
+  // payload consistency check refuses before signature work.
   const manifest = JSON.parse(new TextDecoder().decode(restored['manifest.json']));
   delete manifest.innerEncryption;
   const manifestTampered = { ...restored, 'manifest.json': new TextEncoder().encode(JSON.stringify(manifest)) };
-  await assert.rejects(parseBackupArchive(zipSync(manifestTampered), f.env), /signature does not match/);
+  await assert.rejects(parseBackupArchive(zipSync(manifestTampered), f.env), /innerEncryption marker does not match/);
 
   // Transplant db.inner into a second archive (same key, different manifest).
   const archive2 = await buildBackupArchive(f.env, new Date(Date.now() + 60_000), { includeAttachments: false });
