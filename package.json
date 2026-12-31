@@ -136,7 +136,7 @@
   "dependencies": {
     "@noble/hashes": "^2.4.0",
     "@noble/post-quantum": "0.8.0",
-    "@simplewebauthn/server": "^13.3.2",
+    "@simplewebauthn/server": "^14.2.0",
     "@tanstack/react-query": "^5.104.0",
     "@zip.js/zip.js": "^2.22.0",
     "cbor-x": "^1.6.9",
