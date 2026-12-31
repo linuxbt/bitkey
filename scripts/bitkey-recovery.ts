@@ -848,12 +848,16 @@ async function assertBackupArchiveSignature(
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
-  // closeout3: legacy single-signature archive while the signer key
-  // file carries an SLH leg — warn like the server does.
-  if (!slhSignatureKeyId && (pinned.slhPublicKey || pinned.slhKeyId)) {
-    return 'This is a legacy single-signature (v4) archive, but the signer '
-      + 'key file carries a dual-signature SLH-DSA leg: it verifies under '
-      + 'the ML-DSA leg only and carries no second-leg signature protection.';
+  // BK-01 (strict): legacy single-signature archives are refused
+  // outright, whatever legs the signer key file carries — same
+  // policy as the server. Old single-signed backups must be
+  // replaced with fresh dual-signed ones.
+  if (!slhSignatureKeyId) {
+    throw new Error(
+      'Legacy single-signature (v4) backup archive refused: only '
+      + 'dual-signed (ML-DSA-87 + SLH-DSA, v5) archives are '
+      + 'accepted. Take a fresh dual-signed backup and decrypt '
+      + 'that instead.');
   }
   return null;
 }
@@ -863,7 +867,7 @@ async function assertBackupArchiveSignature(
 export async function assertPlaintextRestoreSignature(
   files: Record<string, Uint8Array>,
   signerKeyJson: string,
-): Promise<{ signerKeyId: string }> {
+): Promise<{ signerKeyId: string; warning: string | null }> {
   const signatureBytes = files['signature.json'];
   if (!signatureBytes) {
     throw new Error('Backup archive is not signed; signed archives are required');
@@ -900,7 +904,16 @@ export async function assertPlaintextRestoreSignature(
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
-  return { signerKeyId: signature.signerKeyId };
+  // BK-01 (strict): same policy as the server and the decrypt
+  // path above.
+  if (!slhSignatureKeyId) {
+    throw new Error(
+      'Legacy single-signature (v4) backup archive refused: only '
+      + 'dual-signed (ML-DSA-87 + SLH-DSA, v5) archives are '
+      + 'accepted. Take a fresh dual-signed backup and restore '
+      + 'that instead.');
+  }
+  return { signerKeyId: signature.signerKeyId, warning: null };
 }
 
 

@@ -2569,44 +2569,29 @@ export async function verifyPlaintextSignatureFromHashes(
     keyId: row.keyId,
     publicKey: row.publicKey,
   }));
-  // Legacy single-signature archive while a dual (SLH) pin exists:
-  // it still verifies under the pinned ML leg (old backups must
-  // stay restorable), but say so explicitly — the archive carries
-  // no second-leg protection the admin pinned for.
-  const singleSignatureWarning = async (): Promise<string | null> => {
-    if (schemeKind !== 'v4') return null;
-    // closeout3: warn when EITHER an SLH leg is pinned OR this
-    // instance's own SLH signer exists — the old check only looked
-    // at pins, so an unpinned dual instance restored legacy
-    // single-signature archives with no warning at all.
-    if (await readExistingSlhSignerPublicKey(env).catch(() => null)) {
-      return 'This is a legacy single-signature (v4) archive, but this '
-        + 'instance has a dual-signature SLH-DSA signer leg: it verifies '
-        + 'under the ML-DSA leg only and carries no '
-        + 'second-leg signature protection.';
-    }
-    for (const pin of pinnedKeys) {
-      try {
-        if (base64UrlToBytes(pin.publicKey).byteLength
-            === BACKUP_SLH_PARAMS.publicKeyBytes) {
-          return 'This is a legacy single-signature (v4) archive, but a '
-            + 'dual-signature SLH-DSA signer leg is pinned: it verifies '
-            + 'under the pinned ML-DSA leg only and carries no '
-            + 'second-leg signature protection.';
-        }
-      } catch { /* unparseable pin cannot be an SLH leg */ }
-    }
-    return null;
-  };
+  // BK-01 (strict): legacy v4 single-signed archives are refused
+  // outright on every restore path, whether or not dual signature
+  // is configured yet. Accepting one would let an attacker who can
+  // forge/replay the ML-DSA leg alone reconstruct a well-formed v4
+  // archive and bypass the SLH leg; there is no migration
+  // exception — old single-signed backups must be replaced with
+  // fresh dual-signed ones.
+  if (schemeKind === 'v4') {
+    throw new Error(
+      'Legacy single-signature (v4) backup archive refused: only '
+      + 'dual-signed (ML-DSA-87 + SLH-DSA, v5) archives can be '
+      + 'restored. Take a fresh dual-signed backup and restore '
+      + 'that instead.');
+  }
   if (pinnedKeys.length) {
-    // Pinned keys are the admin-held offline trust anchor. Legacy v4:
-    // any one pinned ML-DSA key. Dual v5: BOTH legs must verify
+    // Pinned keys are the admin-held offline trust anchor. Dual
+    // v5 (the only restorable scheme): BOTH legs must verify
     // against pinned keys (one per leg) — a pinned ML-DSA key alone
     // never authorizes a dual archive, and vice versa.
     if (!await verifyLegs(pinnedKeys, pinnedKeys)) {
       throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
     }
-    return singleSignatureWarning();
+    return null;
   }
   const ownSigner = await readExistingSignerPublicKey(env);
   const ownSlhSigner = schemeKind === 'v5' ? await readExistingSlhSignerPublicKey(env) : null;
@@ -2616,7 +2601,7 @@ export async function verifyPlaintextSignatureFromHashes(
   if (!await verifyLegs([ownSigner], ownSlhSigner ? [ownSlhSigner] : [])) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
-  return singleSignatureWarning();
+  return null;
 }
 
 /**
@@ -2728,6 +2713,12 @@ export async function verifyBackupArchiveManifestSignatureDetailed(
     ? await readExistingSlhSignerPublicKey(env).catch(() => null) : null;
   const mlCandidates = pinnedKeys.length ? pinnedKeys : (ownSigner ? [ownSigner] : []);
   const slhCandidates = pinnedKeys.length ? pinnedKeys : (ownSlhSigner ? [ownSlhSigner] : []);
+  // BK-01 (strict): same policy as restore — a legacy v4 archive
+  // never re-registers, so it cannot re-enter the registry (and
+  // retention decisions) through the rebuild path.
+  if (schemeKind === 'v4') {
+    return { verified: null, authFailure: false };
+  }
   let mlOk = false;
   for (const candidate of mlCandidates) {
     const publicKeyBytes = await trustedKeyBytes(candidate, signerKeyId);

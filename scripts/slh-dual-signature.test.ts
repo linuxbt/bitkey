@@ -29,7 +29,8 @@ import type { Env } from '../src/types';
 // slh-dual: backup archives are dual-signed ML-DSA-87 +
 // SLH-DSA-SHA2-256f (scheme bitkey-v4-sig-v5). Both legs must
 // verify (AND); stripping the SLH leg and relabelling as legacy v4
-// fails; legacy v4 archives still restore.
+// fails; BK-01 (strict): a genuine legacy v4 archive is refused
+// outright on every restore path, dual configured or not.
 
 async function fixture(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -157,6 +158,7 @@ test('tampering either leg fails; missing second leg fails', async (ctx) => {
     (sig: any) => { sig.signature = flip(sig.signature); },
     (sig: any) => { sig.secondSignature.signature = flip(sig.secondSignature.signature); },
     (sig: any) => { delete sig.secondSignature; },
+    (sig: any) => { delete sig.signature; },
     (sig: any) => { sig.secondSignature.signerKeyId = '0'.repeat(64); },
     (sig: any) => { sig.signedFields.slhSignerKeyId = '0'.repeat(64); },
     (sig: any) => { sig.signedFields.signatureSuite = 'ML-DSA-87'; },
@@ -171,8 +173,8 @@ test('tampering either leg fails; missing second leg fails', async (ctx) => {
   }
 });
 
-test('legacy v4 single-signed archive still verifies', async (ctx) => {
-  const { env, pair } = await fixture(ctx);
+test('BK-01: legacy v4 refused outright, dual configured or not', async (ctx) => {
+  const { sqlite, env, pair } = await fixture(ctx);
   const { files } = await plaintextFiles(env, pair);
   // Re-sign the same payload the legacy way with the instance signer.
   const signer = await ensureBackupSignerKey(env);
@@ -197,7 +199,15 @@ test('legacy v4 single-signed archive still verifies', async (ctx) => {
       ...files,
       'signature.json': new TextEncoder().encode(JSON.stringify(legacy)),
     };
-    await assertPlaintextRestoreSignature(env, legacyFiles);
+    // Building the archive created this instance's SLH signer, so
+    // dual signature is configured: the genuine legacy v4 archive
+    // is a downgrade and must be refused (BK-01), on the restore
+    // path and on the registry-rebuild manifest check alike.
+    await assert.rejects(
+      assertPlaintextRestoreSignature(env, legacyFiles),
+      /Legacy single-signature \(v4\) backup archive refused/);
+    assert.equal(await verifyBackupArchiveManifestSignature(
+      env, legacyFiles['manifest.json'], legacyFiles['signature.json']), null);
     // Legacy scheme carrying v5 fields is confusion and must fail.
     const confused = {
       ...legacyFiles,
@@ -207,6 +217,21 @@ test('legacy v4 single-signed archive still verifies', async (ctx) => {
       })),
     };
     await assert.rejects(assertPlaintextRestoreSignature(env, confused));
+    // Strict policy: even with no SLH signer row and no SLH pin
+    // (pre-dual instance), and even with only an SLH pin, the v4
+    // archive is refused — no migration exception.
+    const exported = await getBackupSignerPublicKeyExport(env);
+    assert.ok(exported?.slhKeyId && exported.slhPublicKey);
+    sqlite.prepare('DELETE FROM backup_signer_slh_key WHERE singleton = 1').run();
+    await assert.rejects(
+      assertPlaintextRestoreSignature(env, legacyFiles),
+      /Legacy single-signature \(v4\) backup archive refused/);
+    assert.equal(await verifyBackupArchiveManifestSignature(
+      env, legacyFiles['manifest.json'], legacyFiles['signature.json']), null);
+    await addTrustedBackupSignerKey(env, exported.slhKeyId, exported.slhPublicKey);
+    await assert.rejects(
+      assertPlaintextRestoreSignature(env, legacyFiles),
+      /Legacy single-signature \(v4\) backup archive refused/);
   } finally {
     signer.privateKey.fill(0);
   }
@@ -329,4 +354,37 @@ test('recovery CLI verifies dual archive with dual pin file, rejects ML-only pin
     keyId: exported.keyId, publicKey: exported.publicKey, alg: exported.alg,
   });
   await assert.rejects(cliAssertPlaintext(files, mlOnlyPin), /SLH-DSA/);
+  // BK-01 CLI side (strict): a genuine legacy v4 archive is
+  // refused with a dual signer file and with a pre-dual
+  // (ML-only) signer file alike.
+  const signer = await ensureBackupSignerKey(env);
+  try {
+    const current = JSON.parse(new TextDecoder().decode(files['signature.json']));
+    const signedFields = {
+      keyId: current.signedFields.keyId,
+      signerKeyId: signer.keyId,
+      exportedAt: current.signedFields.exportedAt,
+      dbJsonHash: current.signedFields.dbJsonHash,
+      archiveManifestHash: current.signedFields.archiveManifestHash,
+      attachmentsHash: current.signedFields.attachmentsHash,
+    };
+    const legacyFiles = {
+      ...files,
+      'signature.json': new TextEncoder().encode(JSON.stringify({
+        scheme: BACKUP_SIGNATURE_SCHEME,
+        alg: signer.alg,
+        signerKeyId: signer.keyId,
+        signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
+        signedFields,
+      })),
+    };
+    await assert.rejects(
+      cliAssertPlaintext(legacyFiles, dualPin),
+      /Legacy single-signature \(v4\) backup archive refused/);
+    await assert.rejects(
+      cliAssertPlaintext(legacyFiles, mlOnlyPin),
+      /Legacy single-signature \(v4\) backup archive refused/);
+  } finally {
+    signer.privateKey.fill(0);
+  }
 });

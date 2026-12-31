@@ -11,7 +11,15 @@ import { buildBackupArchive } from '../src/services/backup-archive';
 import { registerBackupPublicKey, addTrustedBackupSignerKey, assertPlaintextRestoreSignature, sealSignerPrivateKeyForTest } from '../src/services/backup-v4';
 import { exportPublicKey } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
-import { BACKUP_SIGNATURE_SCHEME, buildAttachmentsDigestInput, generateBackupSignerKey, signBackupDigest } from '../src/crypto/backup-signing.js';
+import {
+  BACKUP_SIGNATURE_SCHEME_V5,
+  BACKUP_SIGNATURE_SUITE,
+  buildAttachmentsDigestInput,
+  generateBackupSignerKey,
+  generateBackupSlhSignerKey,
+  signBackupDualDigestMlDsa,
+  signBackupDualDigestSlh,
+} from '../src/crypto/backup-signing.js';
 import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
 import { LIMITS } from '../src/config/limits';
 import type { Attachment, Cipher, Env, Send } from '../src/types';
@@ -106,6 +114,7 @@ test('cipher total serialized size is capped', async (ctx) => {
 test('pinned signer match is sufficient even when instance signer differs', async (ctx) => {
   const f = await fixture(ctx);
   const archiveSigner = await generateBackupSignerKey();
+  const archiveSlhSigner = await generateBackupSlhSignerKey();
   const instanceSigner = await generateBackupSignerKey();
   // Instance already generated its own signer (the fresh-instance trap).
   f.sqlite.exec(`CREATE TABLE IF NOT EXISTS backup_signer_key (
@@ -129,22 +138,30 @@ test('pinned signer match is sufficient even when instance signer differs', asyn
     dbJsonHash: sha(dbJson),
     archiveManifestHash: sha(manifest),
     attachmentsHash: sha(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
+    signatureSuite: BACKUP_SIGNATURE_SUITE,
+    slhSignerKeyId: archiveSlhSigner.keyId,
   };
   const files: Record<string, Uint8Array> = {
     'manifest.json': manifest,
     'db.json': dbJson,
     'signature.json': new TextEncoder().encode(JSON.stringify({
-      scheme: BACKUP_SIGNATURE_SCHEME,
+      scheme: BACKUP_SIGNATURE_SCHEME_V5,
       alg: archiveSigner.alg,
       signerKeyId: archiveSigner.keyId,
-      signature: signBackupDigest(archiveSigner.privateKey, signedFields, archiveSigner.alg),
+      signature: signBackupDualDigestMlDsa(archiveSigner.privateKey, signedFields),
+      secondSignature: {
+        alg: archiveSlhSigner.alg,
+        signerKeyId: archiveSlhSigner.keyId,
+        signature: signBackupDualDigestSlh(archiveSlhSigner.privateKey, signedFields),
+      },
       signedFields,
     })),
   };
   // No pin: instance signer differs -> rejected.
   await assert.rejects(assertPlaintextRestoreSignature(f.env, files), /instance signer/);
-  // Pin the archive signer: OR logic accepts despite different instance signer.
+  // Pin both archive signer legs: pins accept despite different instance signer.
   await addTrustedBackupSignerKey(f.env, archiveSigner.keyId, bytesToBase64Url(archiveSigner.publicKey));
+  await addTrustedBackupSignerKey(f.env, archiveSlhSigner.keyId, bytesToBase64Url(archiveSlhSigner.publicKey));
   await assertPlaintextRestoreSignature(f.env, files);
 });
 

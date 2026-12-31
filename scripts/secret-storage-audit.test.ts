@@ -17,11 +17,14 @@ import {
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { createHash } from 'node:crypto';
 import {
-  BACKUP_SIGNATURE_SCHEME,
+  BACKUP_SIGNATURE_SCHEME_V5,
+  BACKUP_SIGNATURE_SUITE,
   BACKUP_SIGNATURE_ALG,
   buildAttachmentsDigestInput,
   generateBackupSignerKey,
-  signBackupDigest,
+  generateBackupSlhSignerKey,
+  signBackupDualDigestMlDsa,
+  signBackupDualDigestSlh,
   type BackupSignature,
 } from '../src/crypto/backup-signing';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
@@ -234,6 +237,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     passphrase
   ));
   const signer = await generateBackupSignerKey();
+  const slhSigner = await generateBackupSlhSignerKey();
 
   const dbJson = new TextEncoder().encode(JSON.stringify({ users: [{ id: 'u1', role: 'admin', status: 'active' }], config: [] }));
   const outerManifest = new TextEncoder().encode(JSON.stringify({
@@ -254,15 +258,25 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     dbJsonHash: sha256Hex(dbJson),
     archiveManifestHash: sha256Hex(outerManifest),
     attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
+    signatureSuite: BACKUP_SIGNATURE_SUITE,
+    slhSignerKeyId: slhSigner.keyId,
   };
   const signatureJson = new TextEncoder().encode(JSON.stringify({
-    scheme: BACKUP_SIGNATURE_SCHEME,
+    scheme: BACKUP_SIGNATURE_SCHEME_V5,
     alg: BACKUP_SIGNATURE_ALG,
     signerKeyId: signer.keyId,
-    signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
+    signature: signBackupDualDigestMlDsa(signer.privateKey, signedFields),
+    secondSignature: {
+      alg: slhSigner.alg,
+      signerKeyId: slhSigner.keyId,
+      signature: signBackupDualDigestSlh(slhSigner.privateKey, signedFields),
+    },
     signedFields,
   } satisfies BackupSignature));
-  const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) });
+  const signerKeyJson = JSON.stringify({
+    keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey),
+    slhKeyId: slhSigner.keyId, slhPublicKey: bytesToBase64Url(slhSigner.publicKey),
+  });
   const goodZip = zipSync({ 'manifest.json': outerManifest, 'db.enc': container, 'signature.json': signatureJson });
 
   // Untampered restore succeeds.

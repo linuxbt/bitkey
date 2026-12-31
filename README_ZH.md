@@ -305,7 +305,7 @@ FROM config WHERE key = 'backup.settings.v1';
 
 实例备份为 V4：`db.enc` 用你的 ML-KEM-1024 + P-384 混合恢复公钥加密（XAES-256-GCM 分块），并认证 `manifest.json`；`signature.json` 由实例的 ML-DSA-87 + SLH-DSA-SHA2-256f 双签密钥签署，服务端恢复时会双验。清单本身未加密，附件标识、大小和数量等元数据可见。附件保留客户端加密格式，包含附件时会在签名前写入归档。
 
-Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87，备份归档双签 ML-DSA-87 + SLH-DSA-SHA2-256f（两腿都必须验过；存量单签归档照常恢复）。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
+Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87，备份归档双签 ML-DSA-87 + SLH-DSA-SHA2-256f（两腿都必须验过；存量单签归档一律按降级拒绝，需重新做双签备份）。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
 
 旧的明文 `db.json` 备份不能直接导入此版本，未签名的归档也会被拒绝。升级前请保留原实例和可信备份，升级后生成 V4 备份并验证恢复。恢复需要离线保存的恢复私钥与签名公钥，两步验证数据会按目标实例的 `ACCOUNT_ENCRYPTION_KEY` 重新加密。
 
@@ -352,7 +352,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 
 **还原下载的 V4 归档（远程备份同理）**：
 
-先导出备份签名公钥。每份新 V4 归档都由 ML-DSA-87 + SLH-DSA-SHA2-256f 双签，恢复 CLI 没有带两腿的固定签名公钥文件就拒绝解密（升级后重新导出一次；存量单签归档仍以 ML-DSA 腿验签）：
+先导出备份签名公钥。每份新 V4 归档都由 ML-DSA-87 + SLH-DSA-SHA2-256f 双签，恢复 CLI 没有带两腿的固定签名公钥文件就拒绝解密（升级后重新导出一次；存量单签归档一律拒绝，需重新做双签备份）：
 
 1. 在网页端打开**管理设置 → 备份中心 → 备份签名密钥**，导出签名公钥（`GET /api/admin/backup/signer-public-key`），并在同一面板点**固定刚导出的公钥**（或粘贴离线保存的 `backup-signer-public.json` 后点**固定签名公钥**），输入主密码（及 step-up 验证码）确认。把文件保存为 `$HOME\BitkeyRecovery\backup-signer-public.json`，连同 key ID 与恢复文件一起离线保存。
 2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。

@@ -94,8 +94,9 @@ All notable changes to Bitkey are recorded here. Version history before
   (ML-KEM-1024 + P-384 + XAES-256-GCM), container formatVersion 3
   with HKDF-SHA512 key derivation, dual-signed with ML-DSA-87 +
   SLH-DSA-SHA2-256f (both legs must verify; legacy single-signed
-  archives remain restorable, and a single-signed remote attachment
-  index is refused once an SLH signer/pin exists). Signer private-key
+  archives are refused outright as a downgrade on every restore
+  path, and a single-signed remote attachment index is refused
+  once an SLH signer/pin exists). Signer private-key
   seals and the backup-settings envelope are AAD-bound. The Worker
   holds only backup public keys, and recovery private keys stay
   offline with the operator.

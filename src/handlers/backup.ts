@@ -3917,8 +3917,8 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         : 0)
       : null;
     const warnings: string[] = [];
-    // Verified-with-warning (legacy single-signature archive under
-    // a dual pin) surfaces too, not only verification failures.
+    // Verified-with-warning surfaces too, not only verification
+    // failures (BK-01: legacy v4 archives fail verification).
     if (signaturePrecheck.warning) {
       warnings.push(signaturePrecheck.warning);
     }

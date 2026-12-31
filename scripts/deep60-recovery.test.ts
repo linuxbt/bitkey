@@ -39,9 +39,13 @@ import {
 } from '../src/handlers/accounts';
 import {
   BACKUP_SIGNATURE_SCHEME,
+  BACKUP_SIGNATURE_SCHEME_V5,
+  BACKUP_SIGNATURE_SUITE,
   buildAttachmentsDigestInput,
   generateBackupSignerKey,
-  signBackupDigest,
+  generateBackupSlhSignerKey,
+  signBackupDualDigestMlDsa,
+  signBackupDualDigestSlh,
 } from '../src/crypto/backup-signing.js';
 import { exportPublicKey, serializeRecoveryFile } from '../src/crypto/backup-v4/index.js';
 import { base64UrlToBytes, bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
@@ -231,9 +235,11 @@ test('3. signer reset recovers from sealing-secret rotation; previous signer not
   // Backup signing works again under the new secret.
   const adopted = await ensureBackupSignerKey(rotatedEnv);
   assert.equal(adopted.keyId, reset.keyId);
-  // After the admin manually pins the previous signer (out-of-band
-  // confirmed), its old archives verify again (OR logic).
+  // After the admin manually pins the previous signer legs
+  // (out-of-band confirmed), its old dual archives verify again.
+  const firstSlh = await generateBackupSlhSignerKey();
   await addTrustedBackupSignerKey(rotatedEnv, first.keyId, bytesToBase64Url(first.publicKey));
+  await addTrustedBackupSignerKey(rotatedEnv, firstSlh.keyId, bytesToBase64Url(firstSlh.publicKey));
   const manifest = new TextEncoder().encode('{"formatVersion":4}');
   const dbJson = new TextEncoder().encode('{"users":[]}');
   const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -244,15 +250,22 @@ test('3. signer reset recovers from sealing-secret rotation; previous signer not
     dbJsonHash: sha(dbJson),
     archiveManifestHash: sha(manifest),
     attachmentsHash: sha(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
+    signatureSuite: BACKUP_SIGNATURE_SUITE,
+    slhSignerKeyId: firstSlh.keyId,
   };
   await assertPlaintextRestoreSignature(rotatedEnv, {
     'manifest.json': manifest,
     'db.json': dbJson,
     'signature.json': new TextEncoder().encode(JSON.stringify({
-      scheme: BACKUP_SIGNATURE_SCHEME,
+      scheme: BACKUP_SIGNATURE_SCHEME_V5,
       alg: first.alg,
       signerKeyId: first.keyId,
-      signature: signBackupDigest(first.privateKey, signedFields, first.alg),
+      signature: signBackupDualDigestMlDsa(first.privateKey, signedFields),
+      secondSignature: {
+        alg: firstSlh.alg,
+        signerKeyId: firstSlh.keyId,
+        signature: signBackupDualDigestSlh(firstSlh.privateKey, signedFields),
+      },
       signedFields,
     })),
   });

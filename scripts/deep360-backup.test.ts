@@ -29,8 +29,10 @@ import {
   encryptBackupV4Payload,
   ensureBackupSignerKey,
   getActiveBackupPublicKey,
+  getBackupSignerPublicKeyExport,
   listTrustedBackupSignerKeys,
   registerBackupPublicKey,
+  signBackupArchiveDual,
 } from '../src/services/backup-v4';
 import { putBlobObject } from '../src/services/blob-store';
 import { StorageService } from '../src/services/storage';
@@ -166,26 +168,23 @@ async function asExternalArchive(
     sizeBytes: attachmentBytes.byteLength, sha256Hex: sha256Hex(attachmentBytes),
   }];
   const manifestBytes = enc.encode(JSON.stringify(manifest, null, 2));
-  const signer = await ensureBackupSignerKey(f.env);
   const activeKey = await getActiveBackupPublicKey(f.env);
   const entries = form === 'manifest-bound'
     ? [{ name: 'attachments/c1/a1.bin', sha256Hex: sha256Hex(attachmentBytes) }]
     : [];
-  const signedFields = {
+  // BK-01: dual-sign (legacy v4 archives are refused outright);
+  // the two forms under test are the attachmentsHash bindings.
+  const { signature } = await signBackupArchiveDual(f.env, {
     keyId: activeKey!.keyId,
-    signerKeyId: signer.keyId,
     exportedAt: manifest.exportedAt,
     dbJsonHash: sha256Hex(plainFiles['db.json']),
     archiveManifestHash: sha256Hex(manifestBytes),
     attachmentsHash: sha256Hex(enc.encode(buildAttachmentsDigestInput(entries))),
-  };
+  });
   const files: Record<string, Uint8Array> = {
     'manifest.json': manifestBytes,
     'db.json': plainFiles['db.json'],
-    'signature.json': enc.encode(JSON.stringify({
-      scheme: BACKUP_SIGNATURE_SCHEME, alg: signer.alg, signerKeyId: signer.keyId,
-      signature: signBackupDigest(signer.privateKey, signedFields, signer.alg), signedFields,
-    })),
+    'signature.json': enc.encode(JSON.stringify(signature)),
   };
   if (merged) files['attachments/c1/a1.bin'] = attachmentBytes;
   return files;
@@ -226,9 +225,7 @@ test('MH2 CLI: decrypt warns when external blobs missing, merges verified blobs,
     'db.enc': dbEnc,
     'signature.json': externalFiles['signature.json'],
   });
-  const signer = await ensureBackupSignerKey(f.env);
-  const { bytesToBase64Url } = await import('../src/crypto/backup-v4/base64.js');
-  const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) });
+  const signerKeyJson = JSON.stringify(await getBackupSignerPublicKeyExport(f.env));
   const recoveryFile = serializeRecoveryFile(await encryptHybridPrivateKeyFile({
     mlkemPrivateKey: f.pair.mlkemSecretKey,
     ecdhPrivateKey: f.pair.ecdhPrivateKey,

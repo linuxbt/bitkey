@@ -26,6 +26,7 @@ import {
   getActiveBackupPublicKey,
   registerBackupPublicKey,
   retireBackupPublicKey,
+  signBackupArchiveDual,
 } from '../src/services/backup-v4';
 import { putBlobObject } from '../src/services/blob-store';
 import { StorageService } from '../src/services/storage';
@@ -480,25 +481,19 @@ test('8: legacy external blob without manifest hash restores with explicit warni
   delete manifest.attachmentBlobs[0].sha256Hex;
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2));
   const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
-  const signer = await ensureBackupSignerKey(f.env);
-  const signedFields = {
+  // BK-01: re-sign dual (legacy v4 archives are refused outright);
+  // the legacy aspect under test is only the missing blob hash.
+  const { signature: dualSignature } = await signBackupArchiveDual(f.env, {
     keyId: signature.signedFields.keyId,
-    signerKeyId: signer.keyId,
     exportedAt: signature.signedFields.exportedAt,
     dbJsonHash: sha256Hex(files['db.json']),
     archiveManifestHash: sha256Hex(manifestBytes),
     attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
-  };
+  });
   const legacyArchive = zipSync({
     'manifest.json': manifestBytes,
     'db.json': files['db.json'],
-    'signature.json': new TextEncoder().encode(JSON.stringify({
-      scheme: BACKUP_SIGNATURE_SCHEME,
-      alg: signer.alg,
-      signerKeyId: signer.keyId,
-      signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
-      signedFields,
-    }, null, 2)),
+    'signature.json': new TextEncoder().encode(JSON.stringify(dualSignature, null, 2)),
   });
 
   const result = await importRemoteBackupArchiveBytes(
