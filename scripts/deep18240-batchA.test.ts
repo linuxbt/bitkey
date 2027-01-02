@@ -94,6 +94,8 @@ function fixture(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   ctx.mock.method(StorageService.prototype, 'getDevice', async (_userId: string, id: string) => {
     const found = devices.get(id) ?? null;
     if (!found && id === 'unknown-device') {

@@ -47,6 +47,8 @@ function mockAuditCapture(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => {});
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   return audits;
 }
 
@@ -311,6 +313,8 @@ function stepUpStorage(overrides: Record<string, unknown> = {}) {
     getConfigValue: async () => null,
     pruneAuditLogs: async () => {},
     pruneAuditLogsToMax: async () => {},
+    pruneAuditLogsWithStatus: async () => ({ pruned: 0, truncated: false }),
+    pruneAuditLogsToMaxWithStatus: async () => ({ pruned: 0, truncated: false }),
     ...overrides,
   } as unknown as StorageService;
 }

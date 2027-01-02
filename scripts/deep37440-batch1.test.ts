@@ -98,6 +98,9 @@ test('A1: 2FA passkey index delete rechecks the list after step-up', async (ctx)
   const remove = ctx.mock.method(
     StorageService.prototype, 'deleteAccountPasskeyCredential', async () => true);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   const response = await handleDeleteTwoFactorWebAuthn(
     new Request('https://vault.test/api/two-factor/webauthn', {
@@ -420,6 +423,8 @@ test('G-ML3: sampled audit write failure rolls back window and count', async (ct
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   const env = { DB: {} } as Env;
   const event = {
     actorUserId: 'owner', action: 'auth.login.failed',

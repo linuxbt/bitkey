@@ -265,6 +265,8 @@ test('deep43440 C6: send_access alias conflicts refuse before budget', async (ct
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => {});
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   let budgetCalls = 0;
   ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => {
     budgetCalls += 1;

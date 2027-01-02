@@ -79,6 +79,8 @@ function baseUser(overrides: Partial<User> = {}): User {
 function mockAudit(ctx: test.TestContext): void {
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
 }
 
 test('password hint responses do not disclose account existence or hints', async (ctx) => {
@@ -557,6 +559,8 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   ctx.mock.method(StorageService.prototype, 'setConfigValue', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
 
   const code = '0123456789abcdef0123456789abcdef01234567';
   // Stored rows carry SHA-256(code); the opaque list id is that hash.

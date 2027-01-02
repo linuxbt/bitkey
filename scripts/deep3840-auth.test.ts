@@ -27,6 +27,8 @@ function mockAudit(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => {});
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
 }
 
 async function currentTotpCode(secret: string): Promise<string> {
@@ -205,7 +207,9 @@ test('deep3840: client_credentials guard delete refuses revoked issuance, no Key
   assert.equal(refusedBody.Key, undefined);
   assert.equal(refusedBody.PrivateKey, undefined);
   assert.equal(refusedBody.refresh_token, undefined);
-  const guard = captured.at(-1)!;
+  // Filter to the guard statement: opportunistic audit prune SQL
+  // must never be mistaken for it (CI flaky, 2027-01-02).
+  const guard = captured.filter((c) => c.sql.includes('DELETE FROM refresh_tokens')).at(-1)!;
   assert.match(guard.sql, /DELETE FROM refresh_tokens WHERE token = \? AND NOT \(EXISTS \(SELECT 1 FROM users/);
   assert.match(guard.sql, /status = 'active' AND security_stamp = \? AND api_key = \?/);
   const expectedKey = `sha256:${createHash('sha256').update('refresh-3840').digest('hex')}`;
@@ -218,7 +222,7 @@ test('deep3840: client_credentials guard delete refuses revoked issuance, no Key
   const okBody = await ok.json() as Record<string, unknown>;
   assert.equal(okBody.Key, 'wrapped-key');
   assert.equal(okBody.refresh_token, 'refresh-3840');
-  const deviceGuard = captured.at(-1)!;
+  const deviceGuard = captured.filter((c) => c.sql.includes('DELETE FROM refresh_tokens')).at(-1)!;
   assert.match(deviceGuard.sql, /EXISTS \(SELECT 1 FROM devices WHERE user_id = \? AND device_identifier = \? AND banned = 0 AND session_stamp = \?\)/);
   assert.deepEqual(deviceGuard.binds.slice(-3), [user.id, 'dev-3840', 'dev-stamp-3840']);
 });

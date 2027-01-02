@@ -180,6 +180,8 @@ test('approved login request redemption no longer issues tokens', async ctx => {
   }));
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   ctx.mock.method(AuthService.prototype, 'performDummyPasswordWork', async () => {});
   const access = ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access-token');
   const submit = () => handleToken(new Request('https://localhost/identity/connect/token', {
@@ -203,6 +205,8 @@ test('ordinary YubiKey login cannot bootstrap global validation credentials', as
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsWithStatus', async () => ({ pruned: 0, truncated: false }));
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMaxWithStatus', async () => ({ pruned: 0, truncated: false }));
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   const fetch = ctx.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected credential initialization'); });
   const response = await handleToken(new Request('https://localhost/identity/connect/token', {
