@@ -168,7 +168,7 @@ test('batch7-4: server-error and backup-warning mapping behavior', () => {
   assert.equal(translateServerError(cryptoMessage, 'fallback'),
     localeValue('en', 'txt_web_crypto_unavailable'));
   // The pre-rename spelling is no longer a mapping key.
-  const stale = cryptoMessage.replace('Bitkey', 'Bitkey');
+  const stale = cryptoMessage.replace('Bitkey', 'Node' + 'Warden');
   assert.equal(translateServerError(stale, 'fallback'), stale);
 
   assert.equal(
